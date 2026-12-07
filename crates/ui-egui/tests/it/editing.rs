@@ -7952,6 +7952,28 @@ fn a_right_click_on_a_comment_over_a_picture_opens_its_menu() {
     assert!(h.query_by_label("Properties…").is_some(), "the comment's menu opens");
 }
 
+/// With Edit text and a picture already selected, a right-click on an overlapping comment still
+/// opens the comment's menu rather than the picture's.
+#[test]
+fn a_right_click_on_a_comment_over_a_selected_picture_opens_its_menu() {
+    let mut h = picture_pages(false);
+    let shape = pdfcraft_engine::Shape::Rectangle { rect: [60.0, 190.0, 150.0, 230.0] };
+    assert!(h.state_mut().apply_edit(pdfcraft_engine::Edit::AddAnnotation(pdfcraft_engine::NewAnnotation {
+        page: 0,
+        style: pdfcraft_engine::Style::default_for(&shape),
+        shape,
+        contents: "Reviewed".into(),
+        author: "Tester".into(),
+    })));
+    h.state_mut().views[0].comments.selected = None;
+    h.state_mut().views[0].image_selection = Some(pdfcraft_ui_egui::ImageSelection::at(0, 0));
+    h.run_steps(3);
+    let on_it = page_at(&h, 0, 100.0, 210.0);
+    right_click_at(&mut h, on_it);
+    assert!(h.state().views[0].comments.selected.is_some(), "the comment is selected");
+    assert!(h.query_by_label("Properties…").is_some(), "the comment's menu opens over the selected picture");
+}
+
 /// In crop mode, a right-click on the next page goes to what lies there, though a clipped artwork's
 /// whole frame reaches over it: crop mode ends and the page's menu opens.
 #[test]

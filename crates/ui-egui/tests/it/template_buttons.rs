@@ -174,3 +174,134 @@ fn a_long_stamp_list_scrolls_inside_the_window() {
     let last = h.get_by_label("Person 59").rect();
     assert!(last.max.y <= window, "scrolled into the window: {last:?}");
 }
+
+/// Minimal A4 PDF with a paragraph spanning the middle of the page where a placed stamp lands.
+fn text_under_stamp_pdf() -> Vec<u8> {
+    let content = b"BT /F1 18 Tf 260 420 Td (Invoice total due right here on the page) Tj ET";
+    let objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        [format!("<< /Length {} >>\nstream\n", content.len()).as_bytes(), content.as_slice(), b"\nendstream"].concat(),
+    ];
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = vec![0usize];
+    for (idx, obj) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", idx + 1).as_bytes());
+        out.extend_from_slice(obj);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    for off in &offsets[1..] {
+        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes());
+    out
+}
+
+/// Dragging a selected stamp from a point overlapping a text paragraph (including the paragraph's
+/// edge) must move the stamp rather than grabbing or rewrapping the paragraph.
+#[test]
+fn a_selected_stamp_over_text_drags_the_stamp_not_the_paragraph() {
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).with_step_dt(0.25).build_eframe(move |_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.templates = synthetic();
+        app.open_bytes("invoice.pdf", None, text_under_stamp_pdf()).unwrap();
+        app
+    });
+    crate::support::settle(&mut h);
+
+    h.get_by_label(STAMP_TIP).click();
+    h.run_steps(2);
+    h.get_by_label("Anna Muster").click();
+    h.run_steps(4);
+    crate::support::settle(&mut h);
+
+    let stamp_rect = |h: &Harness<'static, PdfCraftApp>| {
+        let s = h.state();
+        s.session.get(s.views[0].id).unwrap().added()[0].content.rect()
+    };
+    let para_rect = |h: &Harness<'static, PdfCraftApp>| {
+        let s = h.state();
+        s.session.get(s.views[0].id).unwrap().text_blocks(0)[0].rect
+    };
+
+    let before_stamp = stamp_rect(&h);
+    let before_para = para_rect(&h);
+    // Find a point inside both the stamp and the text paragraph (near the paragraph's left edge
+    // if it overlaps, or the overlap center).
+    let ox0 = before_stamp[0].max(before_para[0]);
+    let oy0 = before_stamp[1].max(before_para[1]);
+    let ox1 = before_stamp[2].min(before_para[2]);
+    let oy1 = before_stamp[3].min(before_para[3]);
+    assert!(ox1 > ox0 && oy1 > oy0, "stamp {before_stamp:?} must overlap text paragraph {before_para:?}");
+
+    let to_screen = |h: &Harness<'static, PdfCraftApp>, x: f64, y: f64| {
+        let s = h.state();
+        let ph = s.session.get(s.views[0].id).unwrap().info.pages[0].height;
+        let pw = s.session.get(s.views[0].id).unwrap().info.pages[0].width;
+        let page = s.views[0].page_screen_rect(0).expect("on screen");
+        let k = page.width() / pw;
+        page.min + egui::vec2(x as f32 * k, (ph - y as f32) * k)
+    };
+
+    let drag = |h: &mut Harness<'static, PdfCraftApp>, grab: egui::Pos2, delta: egui::Vec2| {
+        let to = grab + delta;
+        h.hover_at(grab);
+        h.run_steps(1);
+        h.drag_at(grab);
+        h.run_steps(1);
+        for k in 1..=6 {
+            h.hover_at(grab + delta * (k as f32 / 6.0));
+            h.run_steps(1);
+        }
+        h.drop_at(to);
+        h.run_steps(4);
+    };
+
+    // First drag starting in the middle of the paragraph body overlapping the stamp.
+    let body_grab = to_screen(&h, (ox0 + ox1) * 0.5, (oy0 + oy1) * 0.5);
+    drag(&mut h, body_grab, egui::vec2(-30.0, 20.0));
+    let mid_stamp = stamp_rect(&h);
+    assert!(
+        mid_stamp[0] < before_stamp[0] - 5.0 && mid_stamp[1] < before_stamp[1] - 5.0,
+        "selected stamp must move when dragged from paragraph body: {before_stamp:?} -> {mid_stamp:?}"
+    );
+    assert_eq!(para_rect(&h), before_para, "text paragraph must stay untouched when dragging from its body");
+
+    // Second drag starting right on the paragraph's left edge (`Layer::Handle` rewrap grip).
+    let edge_ox0 = mid_stamp[0].max(before_para[0]);
+    let edge_oy0 = mid_stamp[1].max(before_para[1]);
+    let edge_oy1 = mid_stamp[3].min(before_para[3]);
+    assert!(edge_oy1 > edge_oy0 && edge_ox0 < mid_stamp[2], "stamp {mid_stamp:?} still overlaps paragraph edge {before_para:?}");
+    let edge_grab = to_screen(&h, edge_ox0 + 1.0, (edge_oy0 + edge_oy1) * 0.5);
+    drag(&mut h, edge_grab, egui::vec2(-25.0, 20.0));
+    let after_stamp = stamp_rect(&h);
+    assert!(
+        after_stamp[0] < mid_stamp[0] - 5.0 && after_stamp[1] < mid_stamp[1] - 5.0,
+        "selected stamp must move when dragged from paragraph edge: {mid_stamp:?} -> {after_stamp:?}"
+    );
+    assert_eq!(para_rect(&h), before_para, "text paragraph must stay untouched when dragging from its edge");
+
+    // Once the stamp is unselected by clicking empty page, clicking on the text paragraph still opens it.
+    let blank = to_screen(&h, 60.0, 750.0);
+    h.hover_at(blank);
+    h.run_steps(1);
+    h.drag_at(blank);
+    h.run_steps(1);
+    h.drop_at(blank);
+    h.run_steps(2);
+    assert!(h.state().views[0].image_selection.is_none());
+    let text_pt = to_screen(&h, (before_para[0] + before_para[2]) * 0.5, (before_para[1] + before_para[3]) * 0.5);
+    h.hover_at(text_pt);
+    h.run_steps(1);
+    h.drag_at(text_pt);
+    h.run_steps(1);
+    h.drop_at(text_pt);
+    h.run_steps(3);
+    assert!(h.state().views[0].line_editor.is_some(), "unselected stamp must still let text above it be edited");
+}

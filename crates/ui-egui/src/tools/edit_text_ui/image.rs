@@ -647,7 +647,9 @@ fn crop_part(xf: &PageXform, info: &DocInfo, page: usize, image: Option<&pdfcraf
 
 /// The picture under `p` (its shape, not only its box; for the selected one, its frame, a hole in it
 /// included): a click selects it, a drag moves the selected one. On the text layer, asked before
-/// the paragraphs: editable text on top of a picture takes the press.
+/// the paragraphs: editable text on top of an unselected picture takes the press, while
+/// `PageHits::hits` yields closed paragraphs to the currently selected picture so it can be dragged
+/// over text without changing annotation or context-menu priority.
 pub(crate) fn body_hit(xf: &PageXform, page: usize, info: &DocInfo, images: &[pdfcraft_engine::PageImage], view: &DocView, p: Pos2) -> Option<Hit> {
     if !xf.rect.contains(p) {
         return None;
