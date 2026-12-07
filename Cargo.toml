@@ -153,9 +153,9 @@ codegen-units = 1
 
 # Vendored, patched third-party crates (see vendor/README.md). Each patch is meant to go upstream.
 [patch.crates-io]
-hayro-interpret = { git = "https://github.com/outragedevs/craft-libs.git", rev = "b5e18e57331c980481aca6f3029ddc40ca434e73" }
-hayro = { git = "https://github.com/outragedevs/craft-libs.git", rev = "b5e18e57331c980481aca6f3029ddc40ca434e73" }
-hayro-syntax = { git = "https://github.com/outragedevs/craft-libs.git", rev = "b5e18e57331c980481aca6f3029ddc40ca434e73" }
+hayro-interpret = { git = "https://github.com/outragedevs/craft-libs.git", rev = "7d7d65e8cc82e05fdca9ceb9d9314cf163bfc815" }
+hayro = { git = "https://github.com/outragedevs/craft-libs.git", rev = "7d7d65e8cc82e05fdca9ceb9d9314cf163bfc815" }
+hayro-syntax = { git = "https://github.com/outragedevs/craft-libs.git", rev = "7d7d65e8cc82e05fdca9ceb9d9314cf163bfc815" }
 hayro-cmap = { git = "https://github.com/storytold/craft-libs", rev = "9eb02be84f21898e247daeb2af5827c9fe85a3a0" }
 hayro-postscript = { git = "https://github.com/storytold/craft-libs", rev = "e7873217287876f76a045550369c90a541693c33" }
 hayro-jbig2 = { git = "https://github.com/storytold/craft-libs", rev = "9eb02be84f21898e247daeb2af5827c9fe85a3a0" }
@@ -190,4 +190,4 @@ winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457
 # a TIFF page from a list of the file's directories made, and counted, once. The crates it is
 # built with come with it.
 [patch."https://github.com/storytold/craft-libs"]
-craft-image-codecs = { git = "https://github.com/outragedevs/craft-libs.git", rev = "b5e18e57331c980481aca6f3029ddc40ca434e73" }
+craft-image-codecs = { git = "https://github.com/outragedevs/craft-libs.git", rev = "7d7d65e8cc82e05fdca9ceb9d9314cf163bfc815" }
