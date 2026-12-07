@@ -428,7 +428,7 @@ fn idle_and_skipped_workers_release_source_without_parsing() {
         // A dropped pool disconnects this channel. Running synchronously makes this check
         // deterministic even when a worker starts after the pool has already been replaced.
         drop(wake_tx);
-        worker(0, bytes, shared.clone(), wake_rx, out, Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        worker(0, bytes, shared.clone(), wake_rx, out, Arc::new(std::sync::atomic::AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         assert_eq!(shared.parses.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert!(source.upgrade().is_none(), "retired workers release their source bytes");
         if skipped {
@@ -12049,9 +12049,27 @@ fn watchdog_still_recovers_blocked_worker_when_park_is_requested() {
     };
     assert!(recovered.error.is_none(), "replacement worker rendered page 0 privately");
     assert_eq!(*lock(&pool.replacements_left), 0);
-    // Clean up the gated thread so the test exits cleanly.
+    // While the watchdog-retired thread is still alive, parking is declined and
+    // `park_status` reports `BlockedByRetired` so callers register a one-shot exit notifier
+    // instead of spinning a 1 Hz repaint loop.
+    assert!(!pool.park());
+    assert_eq!(pool.park_status(), ParkStatus::BlockedByRetired);
+    let (tx, rx) = std::sync::mpsc::channel();
+    pool.notify_when_retired_exit(move || {
+        let _ = tx.send(());
+    });
+    assert!(rx.try_recv().is_err(), "notifier must wait until the retired thread exits");
+    // Once the retired thread finishes, the one-shot notifier fires and the pool can park.
     release.wait();
     finished.wait();
+    rx.recv_timeout(std::time::Duration::from_secs(5)).expect("retired worker exit must fire one-shot notifier");
+    assert_eq!(pool.park_status(), ParkStatus::Parkable);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !pool.park() {
+        assert!(std::time::Instant::now() < deadline, "pool did not park after retired OS thread terminated");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(pool.park_status(), ParkStatus::Idle);
 }
 
 #[test]

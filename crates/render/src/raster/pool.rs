@@ -83,6 +83,9 @@ pub(super) struct Shared {
     /// can receive its answer (the pool was dropped, or the watchdog gave up on the render).
     /// Lock `busy` first when holding both.
     pub(super) stop: Mutex<Vec<Arc<std::sync::atomic::AtomicBool>>>,
+    /// Optional one-shot callback invoked when a stopped/retired worker exits, so callers that
+    /// declined to poll on a live retired thread still get a single wakeup to park once it finishes.
+    on_retired_exit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Test hook: hold one worker at the render boundary until the test releases it.
     #[cfg(test)]
     pub(super) render_gates: Mutex<Vec<RenderGate>>,
@@ -298,6 +301,42 @@ impl PoolParser {
     }
 }
 
+/// Parking readiness of a [`RenderPool`] for a hidden background tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParkStatus {
+    /// Already parked, running inline, or no active workers left to park.
+    Idle,
+    /// Active workers exist and are not blocked by a still-running watchdog-retired worker
+    /// (including the brief teardown window after a retired worker's exit guard has already fired).
+    Parkable,
+    /// At least one watchdog-retired worker is still running inside its render loop and has not
+    /// reached exit yet; callers should wait for [`RenderPool::notify_when_retired_exit`] instead
+    /// of polling periodically.
+    BlockedByRetired,
+}
+
+pub(super) struct WorkerHandle {
+    join: JoinHandle<()>,
+    exited: Arc<AtomicBool>,
+}
+
+impl WorkerHandle {
+    /// Whether the OS thread has actually terminated (used for thread-cap and `park()` accounting).
+    fn is_finished(&self) -> bool {
+        self.join.is_finished()
+    }
+
+    /// Whether the worker is still inside its loop before running [`WorkerExitGuard`].
+    fn is_running(&self) -> bool {
+        !self.exited.load(Ordering::Acquire) && !self.join.is_finished()
+    }
+
+    #[cfg(test)]
+    pub(super) fn join(self) -> std::thread::Result<()> {
+        self.join.join()
+    }
+}
+
 #[derive(Default)]
 struct ParkState {
     parked: bool,
@@ -307,7 +346,7 @@ struct ParkState {
     resume_threads: usize,
     /// Workers withheld during a constrained `unpark()` while draining threads were still running.
     deferred_threads: usize,
-    parked_workers: Vec<JoinHandle<()>>,
+    parked_workers: Vec<WorkerHandle>,
 }
 
 /// Renders pages on worker threads, most urgent request first.
@@ -332,7 +371,7 @@ pub struct RenderPool {
     pub(super) results: ResultReceiver,
     pub(super) results_tx: Arc<WorkQueue>,
     bytes: Arc<Vec<u8>>,
-    pub(super) _workers: Mutex<Vec<JoinHandle<()>>>,
+    pub(super) _workers: Mutex<Vec<WorkerHandle>>,
     stuck_after: std::time::Duration,
     pub(super) replacements_left: Mutex<usize>,
     pub(super) retired_workers: Mutex<usize>,
@@ -393,10 +432,15 @@ impl RenderPool {
         };
         let (wtx, wrx) = sync_channel::<()>(1);
         let (shared, out, bytes) = (self.shared.clone(), self.results_tx.clone(), self.bytes.clone());
-        match std::thread::Builder::new().name(format!("pdfcraft-render-{id}")).spawn(move || worker(id, bytes, shared, wrx, out, stop)) {
-            Ok(h) => {
+        let exited = Arc::new(AtomicBool::new(false));
+        let worker_exited = exited.clone();
+        match std::thread::Builder::new()
+            .name(format!("pdfcraft-render-{id}"))
+            .spawn(move || worker(id, bytes, shared, wrx, out, stop, worker_exited))
+        {
+            Ok(join) => {
                 lock(&self.wake).push(wtx);
-                lock(&self._workers).push(h);
+                lock(&self._workers).push(WorkerHandle { join, exited });
                 true
             }
             Err(e) => {
@@ -554,19 +598,42 @@ impl RenderPool {
         true
     }
 
-    /// Whether the pool has any non-retired worker threads (used by callers deciding whether to
-    /// retry parking a background tab).
-    pub fn has_active_workers(&self) -> bool {
+    /// Single atomic parking-readiness check for a hidden background tab.
+    pub fn park_status(&self) -> ParkStatus {
         if self.is_inline() {
-            return false;
+            return ParkStatus::Idle;
         }
         let ps = lock(&self.park_state);
         if ps.parked {
-            return false;
+            return ParkStatus::Idle;
         }
-        let workers = lock(&self._workers).len();
+        let workers = lock(&self._workers);
         let retired = *lock(&self.retired_workers);
-        workers > retired || ps.deferred_threads > 0
+        let active = workers.len().saturating_sub(retired);
+        if active == 0 && ps.deferred_threads == 0 {
+            return ParkStatus::Idle;
+        }
+        let running = workers.iter().filter(|h| h.is_running()).count();
+        if running > active { ParkStatus::BlockedByRetired } else { ParkStatus::Parkable }
+    }
+
+    /// Register a one-shot callback invoked when a stopped/retired worker exits, so an idle UI
+    /// window gets a single wakeup to retry [`Self::park`] without periodic polling. If no retired
+    /// worker is still running by the time the callback is installed, invokes it immediately.
+    pub fn notify_when_retired_exit(&self, f: impl FnOnce() + Send + 'static) {
+        {
+            let mut slot = lock(&self.shared.on_retired_exit);
+            if slot.is_some() {
+                return;
+            }
+            *slot = Some(Box::new(f));
+        }
+        if self.park_status() != ParkStatus::BlockedByRetired {
+            let cb = lock(&self.shared.on_retired_exit).take();
+            if let Some(cb) = cb {
+                cb();
+            }
+        }
     }
 
     fn ensure_workers(&self) -> bool {
@@ -830,7 +897,7 @@ impl RenderPool {
         let mut handles = std::mem::take(&mut lock(&self.park_state).parked_workers);
         handles.extend(std::mem::take(&mut *lock(&self._workers)));
         drop(self);
-        Retiring(handles)
+        Retiring(handles.into_iter().map(|h| h.join).collect())
     }
 }
 
@@ -936,6 +1003,24 @@ fn finish_worker_busy(shared: &Shared, id: usize, panicked: bool, config_valid: 
     slots.get_mut(id).is_none_or(|slot| slot.take().is_none())
 }
 
+struct WorkerExitGuard {
+    shared: Arc<Shared>,
+    stop: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        self.exited.store(true, Ordering::Release);
+        if self.stop.load(Ordering::Acquire) {
+            let cb = lock(&self.shared.on_retired_exit).take();
+            if let Some(cb) = cb {
+                cb();
+            }
+        }
+    }
+}
+
 pub(super) fn worker(
     id: usize,
     bytes: Arc<Vec<u8>>,
@@ -943,7 +1028,9 @@ pub(super) fn worker(
     wake: Receiver<()>,
     out: Arc<WorkQueue>,
     stop: Arc<std::sync::atomic::AtomicBool>,
+    exited: Arc<AtomicBool>,
 ) {
+    let _exit_guard = WorkerExitGuard { shared: shared.clone(), stop: stop.clone(), exited };
     let warnings = Arc::new(Mutex::new(Vec::new()));
     // A local cell keeps Pdf borrows used by RenderCache stable. Drop both on an
     // epoch change/panic before publishing an error or taking another request.
