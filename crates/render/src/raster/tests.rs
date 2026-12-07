@@ -12235,11 +12235,28 @@ fn render_pool_shares_decoded_images_across_workers_and_releases_on_park() {
         "<< /Type /XObject /Subtype /Image /Width 32 /Height 32 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>",
         compressed.len()
     );
-    let pdf = image_cache_pdf("q 120 0 0 60 5 5 cm /A Do Q", "<< /XObject << /A 5 0 R >> >>", &[(&dict, &compressed)]);
+    let mut raw2 = Vec::with_capacity(32 * 32 * 3);
+    for i in 0..(32 * 32) {
+        raw2.push(((i * 3) & 0xff) as u8);
+        raw2.push(120);
+        raw2.push((i & 0xff) as u8);
+    }
+    let mut z2 = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    z2.write_all(&raw2).unwrap();
+    let compressed2 = z2.finish().unwrap();
+    let dict2 = format!(
+        "<< /Type /XObject /Subtype /Image /Width 32 /Height 32 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>",
+        compressed2.len()
+    );
+    let pdf = image_cache_pdf(
+        "q 50 0 0 50 5 5 cm /A Do Q q 50 0 0 50 65 5 cm /B Do Q",
+        "<< /XObject << /A 5 0 R /B 6 0 R >> >>",
+        &[(&dict, &compressed), (&dict2, &compressed2)],
+    );
 
     let pool = RenderPool::new(Arc::new(pdf), 2, RenderConfig::default());
 
-    // First render (preview) warms the pool-shared decoded image cache.
+    // First render (preview) warms the pool-shared decoded image cache with both images.
     let preview_req = RenderRequest { page: 0, kind: RequestKind::Pixels, tile: None, scale: 1.0, tag: 1, preview: true };
     pool.set_queue(vec![preview_req]);
     let preview = receive_before_deadline(&pool);
@@ -12249,7 +12266,7 @@ fn render_pool_shares_decoded_images_across_workers_and_releases_on_park() {
         ParserState::Ready(Some((_, cache))) => cache.clone(),
         _ => panic!("expected ready shared parser with cache"),
     };
-    assert_eq!(shared_cache.decoded_image_decodes(), 1);
+    assert_eq!(shared_cache.decoded_image_decodes(), 2);
 
     // Follow with two concurrent final renders at different scales/tiles across both workers:
     // both workers must hit the shared decoded-image cache without re-decoding.
@@ -12261,10 +12278,12 @@ fn render_pool_shares_decoded_images_across_workers_and_releases_on_park() {
     let r2 = receive_before_deadline(&pool);
     assert!(r1.error.is_none(), "{:?}", r1.error);
     assert!(r2.error.is_none(), "{:?}", r2.error);
-    assert_eq!(shared_cache.decoded_image_decodes(), 1, "preview + multi-worker finals must decode image only once");
+    assert_eq!(shared_cache.decoded_image_decodes(), 2, "preview + multi-worker finals must decode each image only once");
 
     // Parking releases the shared parser and its decoded-image cache; resuming allocates a fresh
-    // cache instead of retaining the old one.
+    // cache instead of retaining the old one. Render only a tile covering `/A` (left half) after
+    // resuming so a fresh cache records 1 decode whereas a retained pre-park cache would still
+    // report 2.
     pool.set_queue(Vec::new());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !pool.park() {
@@ -12273,12 +12292,20 @@ fn render_pool_shares_decoded_images_across_workers_and_releases_on_park() {
     }
     assert!(matches!(lock(&pool.shared.parser.inner).state, ParserState::Parked));
 
-    pool.set_queue(vec![RenderRequest { page: 0, kind: RequestKind::Pixels, tile: None, scale: 1.0, tag: 4, preview: false }]);
+    pool.set_queue(vec![RenderRequest {
+        page: 0,
+        kind: RequestKind::Pixels,
+        tile: Some(Tile { x: 0, y: 0, w: 60, h: 70 }),
+        scale: 1.0,
+        tag: 4,
+        preview: false,
+    }]);
     let after_park = receive_before_deadline(&pool);
     assert!(after_park.error.is_none(), "{:?}", after_park.error);
     let resumed_cache = match &lock(&pool.shared.parser.inner).state {
         ParserState::Ready(Some((_, cache))) => cache.clone(),
         _ => panic!("expected resumed shared parser with fresh cache"),
     };
+    assert_eq!(shared_cache.decoded_image_decodes(), 2, "pre-park cache must no longer be used");
     assert_eq!(resumed_cache.decoded_image_decodes(), 1, "resumed pool must start with a fresh decoded-image cache");
 }
