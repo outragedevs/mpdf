@@ -77,7 +77,7 @@ x86_64-pc-windows-msvc -p pdfcraft` and its behaviour is checked on Windows with
 ## mPDF's craft-libs fork: rendering fixes, image-cache sharing and a TIFF page opener
 
 `hayro`, `hayro-interpret`, `hayro-syntax` and `craft-image-codecs` resolve to outragedevs/craft-libs
-`b5e18e57331c980481aca6f3029ddc40ca434e73` (branch `mpdf/render-fixes`), which is
+`7d7d65e8cc82e05fdca9ceb9d9314cf163bfc815` (branch `mpdf/render-fixes`), which is
 storytold/craft-libs `9eb02be84f21898e247daeb2af5827c9fe85a3a0`, the revision `craft-pdf` and
 the other Hayro packages stay pinned to, plus the commits below. The first three restore what the
 reader vendored here until 0.21.1 did and the shared one no longer does; the fork's
@@ -95,6 +95,7 @@ for multi-worker rendering.
 | `d9c8319cf` | craft-image-codecs `codecs/tiff/decode.rs`, `codecs/tiff_ifd.rs` | `TiffBands::open_counted` is `open_listed` for a caller that has counted the list's pages: `open_listed` counts them for the `MorePages` warning of every page it opens, going over the whole list each time. Test: `codecs::tiff::decode::tests::pages_opened_with_their_count_given_do_not_count_the_list_again` |
 | `568e38254`, `39225c027` | hayro `lib.rs`, `renderer.rs`; hayro-interpret `types.rs`, `cache.rs`, `context.rs`, `interpret/mod.rs`, `x_object.rs`; craft-prepress `flatten/pdf.rs` | Zero-copy `Arc<Vec<u8>>` image buffers, O(log N) LRU eviction in `DecodedImageCache`, preview/final decode sharing, `SharedInterpreterCache` + `RenderCache::with_shared` / `InterpreterCache::with_shared`, and bounded object/outline caches. Tests: `cache::tests::*` in `hayro-interpret`, `shared_interpreter_cache_shares_image_decode_across_threads_and_preview_final` in `craft-pdf`, and `render_pool_shares_decoded_images_across_workers_and_releases_on_park` in `pdfcraft-render` |
 | `0c13dcc03`, `b5e18e573` | hayro `lib.rs`; hayro-interpret `x_object.rs` | Check `InterpreterSettings::cancelled` at entry and right after `interpret_page` to skip `vello_cpu::render_to_buffer` on cancelled renders, and elide the no-op transparency group wrapper in `draw_image_xobject` for plain full-opacity Normal-blend images outside knockout groups. Tests: `cancelled_render_skips_vello_rasterization` and `plain_image_elides_noop_transparency_group_but_keeps_needed_groups` in `craft-pdf` |
+| `f88c48b4c`, `7d7d65e8c` | hayro `renderer.rs` | Render solid-color and patterned stencils directly from 1-channel luma (`draw_solid_stencil` + 256-entry premultiplied RGBA LUT) without allocating a full-resolution RGB fill buffer; crop tiled downscaled (`area_shrink_rect`) and zoomed-in image draws to `visible_raster_rect`; replace per-pixel float premultiplication with exact integer `premul_u8`. Tests: `premul_u8_matches_alpha_color_for_all_256x256_pairs`, `area_shrink_rect_matches_full_shrink_bit_for_bit` in `hayro`, and `tiled_scan_and_stencil_renders_match_full_page_with_no_seams` in `craft-pdf` |
 
 No asset and no licence file differs from the storytold revision. `craft-image-codecs` is a git
 dependency, so the crates of the repository it is built with (`craft-dds`, `craft-jpeg`,
