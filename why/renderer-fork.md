@@ -1,9 +1,10 @@
 # Why two renderer crates and the image codecs come from our own fork of craft-libs
 
-**Decision:** mPDF builds `hayro-interpret` and `hayro-syntax` from `outragedevs/craft-libs`,
-branch `mpdf/render-fixes`: the revision upstream pins for `craft-pdf`, plus our rendering fixes.
-Since 2026-12-01 `craft-image-codecs` comes from the same branch too (below). Every other crate
-of craft-libs stays on upstream's pin. Approved by the owner on 2026-11-30.
+**Decision:** mPDF builds `hayro`, `hayro-interpret` and `hayro-syntax` from `outragedevs/craft-libs`,
+branch `mpdf/render-fixes`: the revision upstream pins for `craft-pdf`, plus our rendering fixes
+and RDS raster optimizations. Since 2026-12-01 `craft-image-codecs` comes from the same branch too
+(below). Every other crate of craft-libs stays on upstream's pin. Approved by the owner on
+2026-11-30 (and extended to `hayro` for Phase 5 RDS optimizations on 2026-12-07).
 
 **Why:** v0.22.0 moved the renderer out of this repository into craft-libs, and three behaviours
 the v0.21.1 renderer had did not make the move: Type 3 text in clip-only mode drew as filled

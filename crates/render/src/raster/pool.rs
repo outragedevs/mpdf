@@ -1,7 +1,7 @@
 use super::{
     Arc, AssertUnwindSafe, AtomicRenderStats, InterpreterCache, InterpreterSettings, JoinHandle, Mutex, Ordering, PageRenderer, Pdf, Pixels,
-    RenderCache, RenderConfig, RenderRequest, RenderStats, RenderedPage, RequestFailureKey, RequestKind, ResultReceiver, Stopwatch, SyncSender,
-    WorkQueue, catch_unwind, finish, panic_message, parse, render_page, take_warnings, warning_settings,
+    RenderCache, RenderConfig, RenderRequest, RenderStats, RenderedPage, RequestFailureKey, RequestKind, ResultReceiver, SharedInterpreterCache,
+    Stopwatch, SyncSender, WorkQueue, catch_unwind, finish, panic_message, parse, render_page, take_warnings, warning_settings,
 };
 use super::{AtomicBool, Receiver, sync_channel};
 
@@ -155,7 +155,7 @@ pub(super) enum ParserState {
         /// Set when the pool parks mid-parse so the completed `Pdf` is dropped instead of pinned.
         release_after: bool,
     },
-    Ready(Option<Arc<Pdf>>),
+    Ready(Option<(Arc<Pdf>, SharedInterpreterCache)>),
     /// A page failed after initialization: isolate subsequent work per worker.
     Private,
     /// Retired before it became ready (defensive: parsing is not timed, and only a shared
@@ -182,8 +182,9 @@ pub(super) struct PoolParser {
 }
 
 pub(super) enum AcquiredParser {
-    /// Shared parser for the current password generation (may be `None` when parsing failed).
-    Shared(Option<Arc<Pdf>>, Arc<AtomicBool>),
+    /// Shared parser and decoded-image/object cache for the current password generation (may be
+    /// `None` when parsing failed).
+    Shared(Option<(Arc<Pdf>, SharedInterpreterCache)>, Arc<AtomicBool>),
     /// Shared parser was retired; fall back to a per-worker private parser.
     Private,
     /// Shared parser failed terminally before becoming ready; report parse error without retrying.
@@ -200,7 +201,7 @@ impl PoolParser {
                 return AcquiredParser::Retry;
             }
             match &inner.state {
-                ParserState::Ready(pdf) => return AcquiredParser::Shared(pdf.clone(), inner.valid.clone()),
+                ParserState::Ready(ready) => return AcquiredParser::Shared(ready.clone(), inner.valid.clone()),
                 ParserState::Private => return AcquiredParser::Private,
                 ParserState::Failed => return AcquiredParser::Failed,
                 ParserState::Loading { .. } => {
@@ -218,7 +219,7 @@ impl PoolParser {
         drop(inner);
         // Parsing cannot hold the lifecycle mutex: watchdog/drop must remain nonblocking.
         // Even a panic in initialization publishes one terminal failure and wakes waiters.
-        let pdf = catch_unwind(AssertUnwindSafe(load)).ok().flatten().map(Arc::new);
+        let ready = catch_unwind(AssertUnwindSafe(load)).ok().flatten().map(|pdf| (Arc::new(pdf), SharedInterpreterCache::new()));
         let mut inner = lock(&self.inner);
         let result = if inner.generation != generation {
             // Password changed while parsing: leave the newer generation's state untouched.
@@ -226,8 +227,8 @@ impl PoolParser {
         } else {
             match &inner.state {
                 ParserState::Loading { release_after: false } => {
-                    inner.state = ParserState::Ready(pdf.clone());
-                    AcquiredParser::Shared(pdf, valid)
+                    inner.state = ParserState::Ready(ready.clone());
+                    AcquiredParser::Shared(ready, valid)
                 }
                 ParserState::Loading { release_after: true } => {
                     inner.state = ParserState::Empty;
@@ -894,8 +895,12 @@ fn acquire_worker_pdf<'a>(
             || stop.load(Ordering::Acquire)
             || matches!(wake.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected))
     }) {
-        AcquiredParser::Shared(pdf, parser_valid) => {
-            Some(WorkerEpoch { pdf, cache: RenderCache::new(), text_cache: InterpreterCache::new(), parser_valid: Some(parser_valid), password })
+        AcquiredParser::Shared(ready, parser_valid) => {
+            let (pdf, cache, text_cache) = match ready {
+                Some((pdf, shared_cache)) => (Some(pdf), RenderCache::with_shared(&shared_cache), InterpreterCache::with_shared(&shared_cache)),
+                None => (None, RenderCache::new(), InterpreterCache::new()),
+            };
+            Some(WorkerEpoch { pdf, cache, text_cache, parser_valid: Some(parser_valid), password })
         }
         AcquiredParser::Failed => {
             Some(WorkerEpoch { pdf: None, cache: RenderCache::new(), text_cache: InterpreterCache::new(), parser_valid: None, password })

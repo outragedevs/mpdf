@@ -74,16 +74,17 @@ any platform. `--lib` is needed because the README's doctest includes
 `examples/utils/winit_app.rs`, which the published package does not ship. The backend itself is compiled for Windows by `cargo xwin check --target
 x86_64-pc-windows-msvc -p pdfcraft` and its behaviour is checked on Windows with the CPU renderer.
 
-## mPDF's craft-libs fork: three rendering fixes and a TIFF page opener
+## mPDF's craft-libs fork: rendering fixes, image-cache sharing and a TIFF page opener
 
-`hayro-interpret`, `hayro-syntax` and `craft-image-codecs` resolve to outragedevs/craft-libs
-`d9c8319cf555eb11a33dba68e2cbf1190e8c5e82` (branch `mpdf/render-fixes`), which is
+`hayro`, `hayro-interpret`, `hayro-syntax` and `craft-image-codecs` resolve to outragedevs/craft-libs
+`39225c02749462d0664c97acfddb01c7a628c4ce` (branch `mpdf/render-fixes`), which is
 storytold/craft-libs `9eb02be84f21898e247daeb2af5827c9fe85a3a0`, the revision `craft-pdf` and
-the other Hayro packages stay pinned to, plus five commits. The first three restore what the
+the other Hayro packages stay pinned to, plus the commits below. The first three restore what the
 reader vendored here until 0.21.1 did and the shared one no longer does; the fork's
-`vendor/README.craft-reader.md` records them under "mPDF patches". The last two let a TIFF
+`vendor/README.craft-reader.md` records them under "mPDF patches". The next two let a TIFF
 page be opened from a list of the file's directories made, and counted, once
-(`why/renderer-fork.md`).
+(`why/renderer-fork.md`), and the later commits add the shared zero-copy LRU decoded-image cache
+for multi-worker rendering.
 
 | Commit | Files | Change |
 |---|---|---|
@@ -92,6 +93,7 @@ page be opened from a list of the file's directories made, and counted, once
 | `52d200ab8` | hayro-syntax `page.rs`, hayro-interpret `x_object.rs` | A form without `/Resources` nested in a form reads named `/Properties` from the page (ISO 32000-2 §7.8.3). Tests: `it::named_form_properties` |
 | `a88253914` | craft-image-codecs `codecs/tiff/decode.rs` | `TiffBands::open_listed` opens a page from a `TiffInfo` already made, checked as `TiffBands::open` checks it, without listing the file's directories again. Tests: `it::tiff_bands::a_page_opened_from_a_list_is_the_same_page_without_listing_again`, `it::tiff_bands::a_list_that_does_not_fit_the_bytes_is_refused_or_read_as_the_file_stands` |
 | `d9c8319cf` | craft-image-codecs `codecs/tiff/decode.rs`, `codecs/tiff_ifd.rs` | `TiffBands::open_counted` is `open_listed` for a caller that has counted the list's pages: `open_listed` counts them for the `MorePages` warning of every page it opens, going over the whole list each time. Test: `codecs::tiff::decode::tests::pages_opened_with_their_count_given_do_not_count_the_list_again` |
+| `568e38254`, `39225c027` | hayro `lib.rs`, `renderer.rs`; hayro-interpret `types.rs`, `cache.rs`, `context.rs`, `interpret/mod.rs`, `x_object.rs`; craft-prepress `flatten/pdf.rs` | Zero-copy `Arc<Vec<u8>>` image buffers, O(log N) LRU eviction in `DecodedImageCache`, preview/final decode sharing, `SharedInterpreterCache` + `RenderCache::with_shared` / `InterpreterCache::with_shared`, and bounded object/outline caches. Tests: `cache::tests::*` in `hayro-interpret`, `shared_interpreter_cache_shares_image_decode_across_threads_and_preview_final` in `craft-pdf`, and `render_pool_shares_decoded_images_across_workers_and_releases_on_park` in `pdfcraft-render` |
 
 No asset and no licence file differs from the storytold revision. `craft-image-codecs` is a git
 dependency, so the crates of the repository it is built with (`craft-dds`, `craft-jpeg`,
