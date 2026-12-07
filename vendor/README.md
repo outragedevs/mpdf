@@ -77,7 +77,7 @@ x86_64-pc-windows-msvc -p pdfcraft` and its behaviour is checked on Windows with
 ## mPDF's craft-libs fork: rendering fixes, image-cache sharing and a TIFF page opener
 
 `hayro`, `hayro-interpret`, `hayro-syntax` and `craft-image-codecs` resolve to outragedevs/craft-libs
-`39225c02749462d0664c97acfddb01c7a628c4ce` (branch `mpdf/render-fixes`), which is
+`b5e18e57331c980481aca6f3029ddc40ca434e73` (branch `mpdf/render-fixes`), which is
 storytold/craft-libs `9eb02be84f21898e247daeb2af5827c9fe85a3a0`, the revision `craft-pdf` and
 the other Hayro packages stay pinned to, plus the commits below. The first three restore what the
 reader vendored here until 0.21.1 did and the shared one no longer does; the fork's
@@ -94,6 +94,7 @@ for multi-worker rendering.
 | `a88253914` | craft-image-codecs `codecs/tiff/decode.rs` | `TiffBands::open_listed` opens a page from a `TiffInfo` already made, checked as `TiffBands::open` checks it, without listing the file's directories again. Tests: `it::tiff_bands::a_page_opened_from_a_list_is_the_same_page_without_listing_again`, `it::tiff_bands::a_list_that_does_not_fit_the_bytes_is_refused_or_read_as_the_file_stands` |
 | `d9c8319cf` | craft-image-codecs `codecs/tiff/decode.rs`, `codecs/tiff_ifd.rs` | `TiffBands::open_counted` is `open_listed` for a caller that has counted the list's pages: `open_listed` counts them for the `MorePages` warning of every page it opens, going over the whole list each time. Test: `codecs::tiff::decode::tests::pages_opened_with_their_count_given_do_not_count_the_list_again` |
 | `568e38254`, `39225c027` | hayro `lib.rs`, `renderer.rs`; hayro-interpret `types.rs`, `cache.rs`, `context.rs`, `interpret/mod.rs`, `x_object.rs`; craft-prepress `flatten/pdf.rs` | Zero-copy `Arc<Vec<u8>>` image buffers, O(log N) LRU eviction in `DecodedImageCache`, preview/final decode sharing, `SharedInterpreterCache` + `RenderCache::with_shared` / `InterpreterCache::with_shared`, and bounded object/outline caches. Tests: `cache::tests::*` in `hayro-interpret`, `shared_interpreter_cache_shares_image_decode_across_threads_and_preview_final` in `craft-pdf`, and `render_pool_shares_decoded_images_across_workers_and_releases_on_park` in `pdfcraft-render` |
+| `0c13dcc03`, `b5e18e573` | hayro `lib.rs`; hayro-interpret `x_object.rs` | Check `InterpreterSettings::cancelled` at entry and right after `interpret_page` to skip `vello_cpu::render_to_buffer` on cancelled renders, and elide the no-op transparency group wrapper in `draw_image_xobject` for plain full-opacity Normal-blend images outside knockout groups. Tests: `cancelled_render_skips_vello_rasterization` and `plain_image_elides_noop_transparency_group_but_keeps_needed_groups` in `craft-pdf` |
 
 No asset and no licence file differs from the storytold revision. `craft-image-codecs` is a git
 dependency, so the crates of the repository it is built with (`craft-dds`, `craft-jpeg`,

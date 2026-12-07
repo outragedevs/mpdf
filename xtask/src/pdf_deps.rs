@@ -12,7 +12,7 @@ const SHARED_REV: &str = "9eb02be84f21898e247daeb2af5827c9fe85a3a0";
 /// come from it, with the crates of [`FORK_COMPANIONS`]; a pinned package that is not named
 /// there is still refused from any source but storytold's.
 const FORK_URL: &str = "https://github.com/outragedevs/craft-libs.git";
-const FORK_REV: &str = "39225c02749462d0664c97acfddb01c7a628c4ce";
+const FORK_REV: &str = "b5e18e57331c980481aca6f3029ddc40ca434e73";
 const FORK_PACKAGES: &[&str] = &["hayro", "hayro-interpret", "hayro-syntax", "craft-image-codecs"];
 /// The craft-libs crates `craft-image-codecs` is built with: a package of a git repository
 /// takes the repository's other crates from the same revision, so they come from the fork with
@@ -114,7 +114,7 @@ mod tests {
     const STORYTOLD: &str =
         "git+https://github.com/storytold/craft-libs?rev=9eb02be84f21898e247daeb2af5827c9fe85a3a0#9eb02be84f21898e247daeb2af5827c9fe85a3a0";
     const FORK: &str =
-        "git+https://github.com/outragedevs/craft-libs.git?rev=39225c02749462d0664c97acfddb01c7a628c4ce#39225c02749462d0664c97acfddb01c7a628c4ce";
+        "git+https://github.com/outragedevs/craft-libs.git?rev=b5e18e57331c980481aca6f3029ddc40ca434e73#b5e18e57331c980481aca6f3029ddc40ca434e73";
 
     /// The graph the gate accepts, with `sources` overriding a package's source by name.
     fn metadata(root: &Path, sources: &[(&str, &str)]) -> Value {
