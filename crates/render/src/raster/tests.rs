@@ -46,7 +46,7 @@ fn shared_parser_is_lazy_and_initializes_once_under_contention() {
                     },
                     || false,
                 ) {
-                    AcquiredParser::Shared(Some(pdf), _) => pdf,
+                    AcquiredParser::Shared(Some((pdf, _)), _) => pdf,
                     _ => panic!("expected shared pdf"),
                 }
             })
@@ -9802,7 +9802,7 @@ fn soft_masks_handed_keyed(width: u32, height: u32, mask: &[u8], sizes: &[(u32, 
             let [a, b, c, d, ..] = transform.as_coeffs();
             let target = ((a.hypot(b) * f64::from(image.width())).ceil() as u32, (c.hypot(d) * f64::from(image.height())).ceil() as u32);
             if let Image::Raster(r) = image {
-                r.with_rgba(|_, alpha| self.0.extend(alpha.map(|a| (a.width, a.height, a.data))), Some(target));
+                r.with_rgba(|_, alpha| self.0.extend(alpha.map(|a| (a.width, a.height, (*a.data).clone()))), Some(target));
             }
         }
         fn pop_clip_path(&mut self) {}
@@ -12216,4 +12216,96 @@ fn watchdog_timeout_after_set_config_does_not_blacklist_or_fail_new_config() {
 
     gate.release.wait();
     gate.finished.wait();
+}
+
+#[test]
+fn render_pool_shares_decoded_images_across_workers_and_releases_on_park() {
+    use std::io::Write;
+
+    let mut raw = Vec::with_capacity(32 * 32 * 3);
+    for i in 0..(32 * 32) {
+        raw.push((i & 0xff) as u8);
+        raw.push(((i >> 2) & 0xff) as u8);
+        raw.push(200);
+    }
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    z.write_all(&raw).unwrap();
+    let compressed = z.finish().unwrap();
+    let dict = format!(
+        "<< /Type /XObject /Subtype /Image /Width 32 /Height 32 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>",
+        compressed.len()
+    );
+    let mut raw2 = Vec::with_capacity(32 * 32 * 3);
+    for i in 0..(32 * 32) {
+        raw2.push(((i * 3) & 0xff) as u8);
+        raw2.push(120);
+        raw2.push((i & 0xff) as u8);
+    }
+    let mut z2 = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    z2.write_all(&raw2).unwrap();
+    let compressed2 = z2.finish().unwrap();
+    let dict2 = format!(
+        "<< /Type /XObject /Subtype /Image /Width 32 /Height 32 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>",
+        compressed2.len()
+    );
+    let pdf = image_cache_pdf(
+        "q 50 0 0 50 5 5 cm /A Do Q q 50 0 0 50 65 5 cm /B Do Q",
+        "<< /XObject << /A 5 0 R /B 6 0 R >> >>",
+        &[(&dict, &compressed), (&dict2, &compressed2)],
+    );
+
+    let pool = RenderPool::new(Arc::new(pdf), 2, RenderConfig::default());
+
+    // First render (preview) warms the pool-shared decoded image cache with both images.
+    let preview_req = RenderRequest { page: 0, kind: RequestKind::Pixels, tile: None, scale: 1.0, tag: 1, preview: true };
+    pool.set_queue(vec![preview_req]);
+    let preview = receive_before_deadline(&pool);
+    assert!(preview.error.is_none(), "{:?}", preview.error);
+
+    let shared_cache = match &lock(&pool.shared.parser.inner).state {
+        ParserState::Ready(Some((_, cache))) => cache.clone(),
+        _ => panic!("expected ready shared parser with cache"),
+    };
+    assert_eq!(shared_cache.decoded_image_decodes(), 2);
+
+    // Follow with two concurrent final renders at different scales/tiles across both workers:
+    // both workers must hit the shared decoded-image cache without re-decoding.
+    let req_a = RenderRequest { page: 0, kind: RequestKind::Pixels, tile: None, scale: 1.0, tag: 2, preview: false };
+    let req_b =
+        RenderRequest { page: 0, kind: RequestKind::Pixels, tile: Some(Tile { x: 0, y: 0, w: 120, h: 60 }), scale: 2.0, tag: 3, preview: false };
+    pool.set_queue(vec![req_a, req_b]);
+    let r1 = receive_before_deadline(&pool);
+    let r2 = receive_before_deadline(&pool);
+    assert!(r1.error.is_none(), "{:?}", r1.error);
+    assert!(r2.error.is_none(), "{:?}", r2.error);
+    assert_eq!(shared_cache.decoded_image_decodes(), 2, "preview + multi-worker finals must decode each image only once");
+
+    // Parking releases the shared parser and its decoded-image cache; resuming allocates a fresh
+    // cache instead of retaining the old one. Render only a tile covering `/A` (left half) after
+    // resuming so a fresh cache records 1 decode whereas a retained pre-park cache would still
+    // report 2.
+    pool.set_queue(Vec::new());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !pool.park() {
+        assert!(std::time::Instant::now() < deadline, "pool did not park in time");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(matches!(lock(&pool.shared.parser.inner).state, ParserState::Parked));
+
+    pool.set_queue(vec![RenderRequest {
+        page: 0,
+        kind: RequestKind::Pixels,
+        tile: Some(Tile { x: 0, y: 0, w: 60, h: 70 }),
+        scale: 1.0,
+        tag: 4,
+        preview: false,
+    }]);
+    let after_park = receive_before_deadline(&pool);
+    assert!(after_park.error.is_none(), "{:?}", after_park.error);
+    let resumed_cache = match &lock(&pool.shared.parser.inner).state {
+        ParserState::Ready(Some((_, cache))) => cache.clone(),
+        _ => panic!("expected resumed shared parser with fresh cache"),
+    };
+    assert_eq!(shared_cache.decoded_image_decodes(), 2, "pre-park cache must no longer be used");
+    assert_eq!(resumed_cache.decoded_image_decodes(), 1, "resumed pool must start with a fresh decoded-image cache");
 }

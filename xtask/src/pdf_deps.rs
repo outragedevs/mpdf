@@ -12,8 +12,8 @@ const SHARED_REV: &str = "9eb02be84f21898e247daeb2af5827c9fe85a3a0";
 /// come from it, with the crates of [`FORK_COMPANIONS`]; a pinned package that is not named
 /// there is still refused from any source but storytold's.
 const FORK_URL: &str = "https://github.com/outragedevs/craft-libs.git";
-const FORK_REV: &str = "d9c8319cf555eb11a33dba68e2cbf1190e8c5e82";
-const FORK_PACKAGES: &[&str] = &["hayro-interpret", "hayro-syntax", "craft-image-codecs"];
+const FORK_REV: &str = "39225c02749462d0664c97acfddb01c7a628c4ce";
+const FORK_PACKAGES: &[&str] = &["hayro", "hayro-interpret", "hayro-syntax", "craft-image-codecs"];
 /// The craft-libs crates `craft-image-codecs` is built with: a package of a git repository
 /// takes the repository's other crates from the same revision, so they come from the fork with
 /// it. The fork does not change them. Nothing else may resolve to the fork.
@@ -114,7 +114,7 @@ mod tests {
     const STORYTOLD: &str =
         "git+https://github.com/storytold/craft-libs?rev=9eb02be84f21898e247daeb2af5827c9fe85a3a0#9eb02be84f21898e247daeb2af5827c9fe85a3a0";
     const FORK: &str =
-        "git+https://github.com/outragedevs/craft-libs.git?rev=d9c8319cf555eb11a33dba68e2cbf1190e8c5e82#d9c8319cf555eb11a33dba68e2cbf1190e8c5e82";
+        "git+https://github.com/outragedevs/craft-libs.git?rev=39225c02749462d0664c97acfddb01c7a628c4ce#39225c02749462d0664c97acfddb01c7a628c4ce";
 
     /// The graph the gate accepts, with `sources` overriding a package's source by name.
     fn metadata(root: &Path, sources: &[(&str, &str)]) -> Value {
@@ -150,7 +150,7 @@ mod tests {
     #[test]
     fn only_the_named_packages_may_come_from_the_fork() {
         let root = Path::new("/repo");
-        for name in ["craft-pdf", "hayro", "hayro-jbig2", "hayro-cmap"] {
+        for name in ["craft-pdf", "hayro-jbig2", "hayro-cmap"] {
             let error = validate(root, &metadata(root, &[(name, FORK)])).unwrap_err();
             assert!(error.starts_with(&format!("{name}: expected")), "{error}");
         }

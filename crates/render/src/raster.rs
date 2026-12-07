@@ -1,7 +1,8 @@
 //! Background page rasterization.
 //!
-//! A `RenderPool` parses lazily once and shares that immutable parser between workers. Render
-//! caches stay worker-local. Requests carry a caller tag that is echoed back.
+//! A `RenderPool` parses lazily once and shares that immutable parser and its decoded-image/object
+//! cache between workers; per-worker font/outline caches stay worker-local. Requests carry a caller
+//! tag that is echoed back.
 //!
 //! **Robustness:** every page render runs under `catch_unwind`. A panic inside the renderer on a
 //! malformed page yields an error and permanently retires the pool's shared parser generation.
@@ -23,7 +24,7 @@ use work_queue::{ResultReceiver, WorkQueue};
 
 use craft_pdf::interpret::font::{FontData, FontQuery};
 use craft_pdf::interpret::hayro_cmap::CidFamily;
-use craft_pdf::interpret::{ExtendedWarning, InterpreterCache, InterpreterSettings, InterpreterWarning};
+use craft_pdf::interpret::{ExtendedWarning, InterpreterCache, InterpreterSettings, InterpreterWarning, SharedInterpreterCache};
 use craft_pdf::raster::{self as shared_raster, Options as RasterOptions, RenderCache};
 use craft_pdf::syntax::Pdf;
 #[cfg(test)]
@@ -505,6 +506,7 @@ pub struct PageRenderer {
     bytes: Arc<Vec<u8>>,
     config: RenderConfig,
     pdf: Option<Pdf>,
+    shared_cache: SharedInterpreterCache,
     settings: InterpreterSettings,
     stats: RenderStats,
 }
@@ -513,21 +515,29 @@ impl PageRenderer {
     pub fn new(bytes: Arc<Vec<u8>>, config: RenderConfig) -> Self {
         let pdf = parse(&bytes, config.password.as_deref());
         let settings = config.settings();
-        Self { bytes, config, pdf, settings, stats: RenderStats { parser_builds: 1, ..RenderStats::default() } }
+        Self {
+            bytes,
+            config,
+            pdf,
+            shared_cache: SharedInterpreterCache::new(),
+            settings,
+            stats: RenderStats { parser_builds: 1, ..RenderStats::default() },
+        }
     }
 
     pub fn page_count(&self) -> usize {
         self.pdf.as_ref().map(|p| p.pages().len()).unwrap_or(0)
     }
 
-    /// Update rendering settings in place, preserving the parsed `Pdf` when the password did not
-    /// change.
+    /// Update rendering settings in place, preserving the parsed `Pdf` and decoded-image cache
+    /// when the password did not change.
     pub(crate) fn set_config(&mut self, config: RenderConfig) {
         let password_changed = self.config.password != config.password;
         self.settings = config.settings();
         self.config = config;
         if password_changed {
             self.pdf = parse(&self.bytes, self.config.password.as_deref());
+            self.shared_cache = SharedInterpreterCache::new();
             self.stats.parser_builds += 1;
         }
     }
@@ -549,14 +559,15 @@ impl PageRenderer {
                 config: &self.config,
                 settings: &self.settings,
                 stats: &mut self.stats,
-                cache: RenderCache::new(),
-                text_cache: InterpreterCache::new(),
+                cache: RenderCache::with_shared(&self.shared_cache),
+                text_cache: InterpreterCache::with_shared(&self.shared_cache),
                 panicked: &mut panicked,
             };
             f(&mut session)
         };
         if panicked {
             self.pdf = parse(&self.bytes, self.config.password.as_deref());
+            self.shared_cache = SharedInterpreterCache::new();
             self.stats.parser_builds += 1;
         }
         out
