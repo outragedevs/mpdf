@@ -1063,6 +1063,46 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("Previous page ({key})", "Vorherige Seite ({key})"),
     ("Next page ({key})", "Nächste Seite ({key})"),
     ("Read mode ({key})", "Lesemodus ({key})"),
+    // Save as non-editable PDF (`fixed_pdf_ui.rs`).
+    ("Save as non-editable PDF…", "Als nicht bearbeitbares PDF speichern…"),
+    ("Save as non-editable PDF (300 DPI)", "Als nicht bearbeitbares PDF speichern (300 DPI)"),
+    ("Save as non-editable PDF", "Nicht bearbeitbares PDF speichern"),
+    (
+        "Every page is saved as a 300 DPI image so text, numbers, cover sheets and stamps cannot be edited or moved. The open document stays unchanged.",
+        "Jede Seite wird als 300-DPI-Bild gespeichert, damit Text, Zahlen, Deckblätter und Stempel nicht mehr bearbeitet oder verschoben werden können. Das geöffnete Dokument bleibt unverändert.",
+    ),
+    ("Also lock document permissions (permissions password)", "Zusätzlich mit Bearbeitungsschutz versehen (Berechtigungspasswort)"),
+    (
+        "Not required — pages are already fixed as 300 DPI images. Some portals (e.g. banks, ELSTER) reject password-protected PDFs.",
+        "Nicht erforderlich – die Seiten sind bereits als 300-DPI-Bilder fixiert. Manche Portale (z. B. Banken, ELSTER) lehnen passwortgeschützte PDFs ab.",
+    ),
+    ("Permissions password (optional)", "Berechtigungspasswort (optional)"),
+    ("Leave empty for a random password", "Leer lassen für ein zufälliges Passwort"),
+    (
+        "Opening the PDF remains password-free. Printing stays allowed; editing and copying are blocked.",
+        "Das Öffnen des PDFs bleibt ohne Passwort möglich. Drucken bleibt erlaubt; Bearbeiten und Kopieren sind gesperrt.",
+    ),
+    ("Creating non-editable PDF…", "Nicht bearbeitbares PDF wird erstellt…"),
+    ("Creating non-editable PDF… {d} of {t}", "Nicht bearbeitbares PDF wird erstellt… {d} von {t}"),
+    ("Saved non-editable PDF: {name} ({size})", "Nicht bearbeitbares PDF gespeichert: {name} ({size})"),
+    ("Couldn't save non-editable PDF: {e}", "Nicht bearbeitbares PDF konnte nicht gespeichert werden: {e}"),
+    (
+        "Choose a new file name — overwriting an open document would replace the editable original.",
+        "Bitte wählen Sie einen neuen Dateinamen – das Überschreiben eines geöffneten Dokuments würde das bearbeitbare Original ersetzen.",
+    ),
+    (
+        "A non-editable PDF is already being created. Wait for it to finish before starting another.",
+        "Ein nicht bearbeitbares PDF wird bereits erstellt. Bitte warten Sie, bis der Vorgang abgeschlossen ist.",
+    ),
+    (" — check pages {pages} (rendering warnings)", " – bitte Seiten {pages} prüfen (Darstellungshinweise)"),
+    (
+        "The target file changed while creating the non-editable PDF, so nothing was overwritten. Please save again.",
+        "Die Zieldatei wurde während der Erstellung geändert, daher wurde nichts überschrieben. Bitte speichern Sie erneut.",
+    ),
+    (
+        "A non-editable PDF is still being created — wait a moment before closing.",
+        "Ein nicht bearbeitbares PDF wird noch erstellt – bitte warten Sie einen Moment vor dem Schließen.",
+    ),
 ];
 
 /// This fork's German for plural wordings ([`trn`]) no catalog has as a plural: the English

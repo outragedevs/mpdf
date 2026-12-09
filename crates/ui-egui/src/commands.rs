@@ -203,6 +203,14 @@ impl PdfCraftApp {
             "file.save_as" => {
                 self.save_active(SaveTarget::As);
             }
+            "file.save_fixed" => {
+                if self.fixed_pdf_job.is_some() {
+                    self.notify_tr("A non-editable PDF is already being created. Wait for it to finish before starting another.");
+                } else {
+                    self.fixed_pdf_draft = Default::default();
+                    self.dialog = Some(Dialog::SaveFixed);
+                }
+            }
             "file.close" => {
                 if let Some(i) = active {
                     self.request_close_tab(i);

@@ -305,3 +305,128 @@ fn a_selected_stamp_over_text_drags_the_stamp_not_the_paragraph() {
     h.run_steps(3);
     assert!(h.state().views[0].line_editor.is_some(), "unselected stamp must still let text above it be edited");
 }
+
+const FIXED_TIP: &str = "Save as non-editable PDF (300 DPI)";
+
+/// Clicking the 3rd button opens Save as non-editable PDF with permissions lock off by default,
+/// bakes Deckblatt + Stempel into a flat PDF with zero text/fields, and leaves the open tab untouched.
+#[test]
+fn save_fixed_pdf_button_dialog_defaults_and_writes_flat_pdf() {
+    let dir = std::env::temp_dir().join(format!("pdfcraft-ui-fixed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("form_fixiert.pdf");
+
+    let mut h = harness(Some(synthetic()));
+    // Place cover + stamp first, matching the office workflow.
+    h.get_by_label(COVER_TIP).click();
+    h.run_steps(3);
+    h.get_by_label(STAMP_TIP).click();
+    h.run_steps(2);
+    h.get_by_label("Anna Muster").click();
+    h.run_steps(3);
+    assert_eq!(undo_label(&h).as_deref(), Some("Add image"));
+
+    // Open the non-editable PDF dialog from the 3rd button.
+    h.state_mut().fixed_pdf_path_override = Some(out.to_string_lossy().into_owned());
+    h.get_by_label(FIXED_TIP).click();
+    h.run_steps(3);
+    assert_eq!(h.state().dialog, Some(pdfcraft_ui_egui::Dialog::SaveFixed));
+    assert!(!h.state().fixed_pdf_draft.lock_permissions, "permissions lock must be off by default");
+    assert!(h.query_by_label_contains("Not required").is_some(), "helper note must explain that permissions password is not required");
+
+    // Click "Save as…" and verify the generated PDF is flat and the open tab stays untouched.
+    h.get_by_label("Save as…").click();
+    h.run_steps(4);
+    assert!(out.exists(), "fixed PDF must be written to {}", out.display());
+    assert_eq!(undo_label(&h).as_deref(), Some("Add image"), "open document must remain untouched");
+    assert!(h.state().session.get(h.state().views[0].id).unwrap().dirty, "open document stays dirty");
+
+    let bytes = std::fs::read(&out).unwrap();
+    let mut check = pdfcraft_engine::Session::new();
+    let id = check.open("form_fixiert.pdf", None, std::sync::Arc::new(bytes.clone()), None).unwrap();
+    let doc = check.get(id).unwrap();
+    assert!(!doc.info.encrypted);
+    assert!(doc.info.fields.is_empty(), "form fields must be baked away");
+    assert!(doc.info.annotations.is_empty(), "annotations must be baked away");
+    let mut renderer = pdfcraft_render::PageRenderer::new(std::sync::Arc::new(bytes), Default::default());
+    let txt = renderer.render(pdfcraft_render::RenderRequest { page: 0, kind: pdfcraft_render::RequestKind::Text, scale: 1.0, ..Default::default() });
+    assert!(txt.text.is_none_or(|t| t.plain_text().trim().is_empty()), "fixed PDF must contain no extractable text");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Enabling the optional permissions checkbox writes an AES-256 permissions-locked PDF that opens
+/// without a password, forbids edits/copying, and immediately clears the typed password draft.
+#[test]
+fn save_fixed_pdf_optional_permissions_lock_encrypts_and_clears_password() {
+    let dir = std::env::temp_dir().join(format!("pdfcraft-ui-fixed-lock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("form_locked_fixiert.pdf");
+
+    let mut h = harness(Some(Templates::default()));
+    // Even without template pictures compiled in, the fixed-PDF button is available.
+    h.state_mut().fixed_pdf_path_override = Some(out.to_string_lossy().into_owned());
+    h.get_by_label(FIXED_TIP).click();
+    h.run_steps(3);
+    assert_eq!(h.state().dialog, Some(pdfcraft_ui_egui::Dialog::SaveFixed));
+
+    h.get_by_label("Also lock document permissions (permissions password)").click();
+    h.run_steps(2);
+    assert!(h.state().fixed_pdf_draft.lock_permissions);
+    h.state_mut().fixed_pdf_draft.permissions_password = "kanzlei-secret".into();
+    h.run_steps(2);
+
+    h.get_by_label("Save as…").click();
+    h.run_steps(4);
+    assert!(h.state().fixed_pdf_draft.permissions_password.is_empty(), "password draft must be cleared after saving");
+    assert!(!h.state().fixed_pdf_draft.lock_permissions, "checkbox resets after closing");
+
+    let bytes = std::fs::read(&out).unwrap();
+    let mut check = pdfcraft_engine::Session::new();
+    let id = check.open("form_locked_fixiert.pdf", None, std::sync::Arc::new(bytes), None).unwrap();
+    let doc = check.get(id).unwrap();
+    assert!(doc.info.encrypted);
+    let perms = doc.permissions().expect("must have permissions");
+    assert!(!perms.owner);
+    assert!(perms.print_high_quality());
+    assert!(!perms.modify());
+    assert!(!perms.copy());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Overwriting an open document's source path with a non-editable copy is refused cleanly and
+/// leaves the original file on disk untouched.
+#[test]
+fn save_fixed_pdf_refuses_to_overwrite_open_source_document() {
+    let dir = std::env::temp_dir().join(format!("pdfcraft-ui-fixed-overwrite-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src_path = dir.join("original.pdf");
+    let orig_bytes = include_bytes!("../data/form.pdf").to_vec();
+    std::fs::write(&src_path, &orig_bytes).unwrap();
+    let src_str = src_path.to_string_lossy().into_owned();
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).with_step_dt(0.25).build_eframe({
+        let src_str = src_str.clone();
+        let orig_bytes = orig_bytes.clone();
+        move |_cc| {
+            let mut app = PdfCraftApp::new();
+            app.set_option("language", "en").unwrap();
+            app.open_bytes("original.pdf", Some(src_str), orig_bytes).unwrap();
+            app
+        }
+    });
+    crate::support::settle(&mut h);
+
+    h.state_mut().fixed_pdf_path_override = Some(src_str);
+    h.get_by_label(FIXED_TIP).click();
+    h.run_steps(3);
+    h.get_by_label("Save as…").click();
+    h.run_steps(4);
+
+    assert_eq!(std::fs::read(&src_path).unwrap(), orig_bytes, "open source file must never be overwritten");
+    let _ = std::fs::remove_dir_all(&dir);
+}

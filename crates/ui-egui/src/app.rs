@@ -214,6 +214,7 @@ impl PdfCraftApp {
             pickers: Default::default(),
             pick_override: None,
             export_dir_override: None,
+            fixed_pdf_path_override: None,
             split_draft: SplitDraft::default(),
             extract_draft: ExtractDraft::default(),
             rotate_draft: RotateDraft::default(),
@@ -321,6 +322,8 @@ impl PdfCraftApp {
             unmarked_page: Default::default(),
             export_draft: Default::default(),
             export_status: None,
+            fixed_pdf_draft: Default::default(),
+            fixed_pdf_job: None,
             signature: None,
             initials: None,
             signature_draft: Default::default(),
@@ -995,6 +998,7 @@ impl PdfCraftApp {
             }
         }
         self.poll_export();
+        self.poll_fixed_pdf();
         self.auto_ocr_scanned_page();
         self.poll_ocr();
         self.poll_optimize();

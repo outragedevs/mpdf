@@ -116,6 +116,7 @@ const FILE: &[&str] = &[
     SEP,
     "file.save",
     "file.save_as",
+    "file.save_fixed",
     "file.revert",
     SEP,
     "file.close",

@@ -38,6 +38,9 @@ pub(crate) fn discard_inactive_password_drafts(app: &mut PdfCraftApp) {
     if app.dialog != Some(Dialog::Sign) {
         app.sign_draft = None;
     }
+    if app.dialog != Some(Dialog::SaveFixed) {
+        app.fixed_pdf_draft = Default::default();
+    }
 }
 
 /// What the dialog's widgets asked for this frame; acted on after the modal is drawn.
@@ -57,6 +60,7 @@ struct Pending {
     boxes_now: bool,
     marks_now: bool,
     export_now: bool,
+    save_fixed_now: bool,
     props_now: bool,
     field_props_now: bool,
     bulk_field_props_now: bool,
@@ -440,6 +444,13 @@ fn dialog_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, dialog: Dialog, req: &m
             let (go, cancel) = crate::export_ui::body(ui, app, &t, kind);
             req.apply = go;
             req.export_now = req.apply;
+            req.close = req.apply || cancel;
+            return false;
+        }
+        Dialog::SaveFixed => {
+            let (go, cancel) = crate::fixed_pdf_ui::body(ui, app, &t);
+            req.apply = go;
+            req.save_fixed_now = req.apply;
             req.close = req.apply || cancel;
             return false;
         }
@@ -2094,6 +2105,9 @@ fn finish_edits(app: &mut PdfCraftApp, dialog: Dialog, req: &mut Pending) {
         && let Dialog::Export(kind) = dialog
     {
         app.start_export(kind);
+    }
+    if req.save_fixed_now && dialog == Dialog::SaveFixed {
+        app.start_save_fixed();
     }
     if req.marks_now
         && let (Dialog::Marks(kind), Some((_, id))) = (dialog, app.active_ids())

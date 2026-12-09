@@ -172,6 +172,24 @@ pub fn tools() -> Vec<ToolDef> {
             &["doc"],
         )),
         t(
+            "doc_save_fixed",
+            "Save as non-editable PDF",
+            "Render every page's visible appearance (including unsaved edits, cover sheets, stamps, filled form values and visible markup; interactive popup note text is not preserved) into a brand-new flat raster PDF at the original page dimensions, with no editable text, form fields, annotations, layers, scripts or metadata. Leaves the open document untouched. Optional lock_permissions adds an AES-256 permissions lock (opens without a password, allows high-resolution printing, forbids editing and copying) using permissions_password or a random owner password if omitted. Passwords are never echoed back.",
+        )
+        .destructive()
+        .cmd("file.save_fixed")
+        .with(schema(
+            json!({
+                "doc": doc(),
+                "path": { "type": "string", "description": "Destination PDF file path (e.g. report_fixiert.pdf)." },
+                "dpi": { "type": "number", "minimum": 72, "maximum": 600, "description": "Rasterization resolution in DPI (default 300)." },
+                "quality": { "type": "integer", "minimum": 50, "maximum": 100, "description": "JPEG quality 50-100 (default 88)." },
+                "lock_permissions": { "type": "boolean", "description": "Also apply an AES-256 permissions lock without an open password. Default false." },
+                "permissions_password": { "type": "string", "description": "Optional owner password when lock_permissions is true; omit or leave empty for a random password." }
+            }),
+            &["doc", "path"],
+        )),
+        t(
             "doc_rename",
             "Rename a document's file",
             "Rename the open document's file on disk, in its own folder; the document stays open with its undo history. `name` is the full file name: the file's extension is added back when the name does not end with it, so `report` and `report.pdf` both give report.pdf, and `report.pdf` for a file called report.pdf.pdf gives report.pdf. Refused, with the reason, when the document has unsaved changes (save first), has no file yet, the name is taken, the file is in use, the same file is open as another document (close that one with doc_close first), or the name can't be a file name on Windows, macOS or Linux (no / \\ : * ? \" < > |, no device names such as CON, no trailing dot, at most 255 bytes, a full path within the system limit). In a session confined to folders (--root or a write folder) the move follows no link below the folder on macOS, so it can't leave it; on other systems (Windows), where a move can't be kept inside a folder that way, every rename in such a session is refused.",

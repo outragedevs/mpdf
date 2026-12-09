@@ -174,6 +174,57 @@ impl Automation {
         self.publish_save(id, &target, bytes, incremental, write)
     }
 
+    pub(crate) fn doc_save_fixed(&mut self, a: &Args) -> Result<Value> {
+        use pdfcraft_engine::fixed_pdf::{DEFAULT_FIXED_DPI, DEFAULT_FIXED_JPEG_QUALITY, FixedPdfOptions, build_fixed_pdf, same_destination};
+        let doc = self.doc_to_copy(a)?;
+        let src = doc.export_source();
+        let raw_path = a.str("path")?;
+        let target = self.resolve(raw_path, true)?;
+        if self.session.docs().iter().any(|d| d.path.as_deref().is_some_and(|p| same_destination(Path::new(p), &target))) {
+            return Err(failed("cannot overwrite an open document with a non-editable copy: choose a different path"));
+        }
+        let dpi = a.opt_num("dpi")?.unwrap_or(DEFAULT_FIXED_DPI);
+        let quality_raw = a.opt_int("quality")?.unwrap_or(i64::from(DEFAULT_FIXED_JPEG_QUALITY));
+        let jpeg_quality = u8::try_from(quality_raw)
+            .ok()
+            .filter(|q| (50..=100).contains(q))
+            .ok_or_else(|| ToolError::InvalidArgs("quality must be an integer between 50 and 100".into()))?;
+        let lock_permissions = a.opt_bool("lock_permissions")?.unwrap_or(false);
+        let permissions_password = a.opt_str("permissions_password")?.map(str::to_owned);
+        if !lock_permissions && permissions_password.as_deref().is_some_and(|s| !s.is_empty()) {
+            return Err(ToolError::InvalidArgs("`permissions_password` needs `lock_permissions: true`".into()));
+        }
+        let opts = FixedPdfOptions { dpi, jpeg_quality, lock_permissions, permissions_password };
+        let file_stamp = |path: &Path| std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
+        let initial_stamp = file_stamp(&target);
+        let res = build_fixed_pdf(src, &opts, None, |_, _| {})
+            .map_err(|e| if e.starts_with("DPI must") || e.starts_with("JPEG quality must") { ToolError::InvalidArgs(e) } else { failed(e) })?;
+        // Revalidate write-root confinement, resolved destination and file state right before writing.
+        let rechecked = self.resolve(raw_path, true)?;
+        if rechecked != target || file_stamp(&target) != initial_stamp {
+            return Err(failed("the target file changed while creating the non-editable PDF; nothing was overwritten"));
+        }
+        write_atomic(&target, &res.bytes)?;
+        let mut out = json!({
+            "path": target.to_string_lossy(),
+            "pages": res.pages,
+            "bytes": res.bytes.len(),
+            "dpi": dpi,
+            "locked": res.locked,
+        });
+        if res.lowered_pages > 0 {
+            out["lowered_pages"] = json!(res.lowered_pages);
+            if let Some(d) = res.lowest_dpi {
+                out["lowest_dpi"] = json!(d.floor());
+            }
+        }
+        if !res.warnings.is_empty() {
+            let ws: Vec<Value> = res.warnings.iter().map(|(page, w)| json!({ "page": page + 1, "warning": format!("{w:?}") })).collect();
+            out["warnings"] = json!(ws);
+        }
+        Ok(out)
+    }
+
     /// Rename the document's file in its own folder (#2102). Both the old and the new name are
     /// writes there, so the automation write root must allow the folder; unsaved changes are refused
     /// rather than left behind in a file that no longer matches the document.
