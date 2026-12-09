@@ -183,6 +183,7 @@ use workflows::compare_ui;
 use workflows::create_ui;
 use workflows::export_ui;
 use workflows::files;
+use workflows::fixed_pdf_ui;
 use workflows::js_ui;
 use workflows::ocr_ui;
 use workflows::optimize_ui;
@@ -596,6 +597,8 @@ pub struct PdfCraftApp {
     pub pick_override: Option<Vec<String>>,
     /// Write exported files (split) here instead of asking (tests and automation).
     pub export_dir_override: Option<String>,
+    /// Override the Save As destination for Save as non-editable PDF (headless tests).
+    pub fixed_pdf_path_override: Option<String>,
     /// Split dialog settings.
     pub split_draft: SplitDraft,
     pub extract_draft: ExtractDraft,
@@ -794,6 +797,10 @@ pub struct PdfCraftApp {
     pub export_draft: export_ui::ExportDraft,
     /// A running export's progress.
     export_status: Option<export_ui::ExportStatus>,
+    /// Save as non-editable PDF dialog settings.
+    pub fixed_pdf_draft: fixed_pdf_ui::FixedPdfDraft,
+    /// A running non-editable PDF build.
+    fixed_pdf_job: Option<fixed_pdf_ui::FixedPdfJob>,
     /// The saved Fill & Sign signature and initials (drawn or typed).
     pub signature: Option<fill_sign::SavedSig>,
     pub initials: Option<fill_sign::SavedSig>,

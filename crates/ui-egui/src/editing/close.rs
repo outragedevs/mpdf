@@ -191,7 +191,11 @@ impl PdfCraftApp {
     /// Request a normal application exit, preserving every unsaved document until answered.
     /// Returns false while the existing save/discard/cancel prompt needs a decision.
     pub(crate) fn request_quit(&mut self, ctx: &egui::Context) -> bool {
-        if self.asks_before_closing_all() {
+        if self.fixed_pdf_job.is_some() {
+            self.notify_tr("A non-editable PDF is still being created — wait a moment before closing.");
+            ctx.request_repaint();
+            false
+        } else if self.asks_before_closing_all() {
             self.close_request = Some(CloseRequest::Quit);
             ctx.request_repaint();
             false
@@ -229,7 +233,14 @@ impl PdfCraftApp {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
-        if !self.allow_quit && self.asks_before_closing_all() {
+        if !self.allow_quit && self.fixed_pdf_job.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.notify_tr("A non-editable PDF is still being created — wait a moment before closing.");
+            if ctx.input(|i| i.viewport().minimized == Some(true)) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        } else if !self.allow_quit && self.asks_before_closing_all() {
             // `first_dirty` counts text typed into a field as an unsaved change.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.close_request = Some(CloseRequest::Quit);

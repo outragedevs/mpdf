@@ -186,3 +186,83 @@ fn a_stamp_lands_behind_the_text_with_its_paper_transparent() {
     assert!(ok(&mut a, "content_list", json!({ "doc": 1 }))["items"].as_array().is_none_or(Vec::is_empty));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn doc_save_fixed_bakes_cover_and_stamp_and_optionally_locks_permissions() {
+    let dir = workdir("fixed");
+    let mut a = Automation::new().with_root(&dir).unwrap().with_templates(templates());
+    ok(&mut a, "doc_open", json!({ "path": "a.pdf" }));
+    ok(&mut a, "cover_sheet_add", json!({ "doc": 1, "page": 1 }));
+    ok(&mut a, "stamp_picture_add", json!({ "doc": 1, "page": 1, "name": "Zoe" }));
+
+    // Passing permissions_password without lock_permissions is rejected cleanly.
+    let e = call(&mut a, "doc_save_fixed", json!({ "doc": 1, "path": "bad.pdf", "permissions_password": "pw" })).unwrap_err();
+    assert!(e.contains("lock_permissions"), "{e}");
+
+    // Escape outside --root is rejected cleanly.
+    let e = call(&mut a, "doc_save_fixed", json!({ "doc": 1, "path": "../outside_fixiert.pdf" })).unwrap_err();
+    assert!(!e.is_empty(), "outside-root path must be refused");
+
+    // Overwriting an open source document is refused and leaves the source file intact.
+    let before_source = std::fs::read(dir.join("a.pdf")).unwrap();
+    let e = call(&mut a, "doc_save_fixed", json!({ "doc": 1, "path": "a.pdf" })).unwrap_err();
+    assert!(e.contains("open document"), "{e}");
+    assert_eq!(std::fs::read(dir.join("a.pdf")).unwrap(), before_source);
+
+    // Unlocked non-editable PDF: bakes cover + stamp + text into flat images, leaves original doc modified & untouched.
+    let saved = ok(&mut a, "doc_save_fixed", json!({ "doc": 1, "path": "a_fixiert.pdf", "dpi": 150 }));
+    assert_eq!(saved["pages"], 3);
+    assert_eq!(saved["locked"], false);
+    assert!(saved["bytes"].as_u64().unwrap_or(0) > 100);
+    assert!(ok(&mut a, "doc_list", json!({}))["documents"][0]["dirty"].as_bool().unwrap_or(false), "original document stays dirty/untouched");
+
+    let opened = ok(&mut a, "doc_open", json!({ "path": "a_fixiert.pdf" }));
+    let fixed_id = opened["doc"].as_u64().unwrap();
+    let info = ok(&mut a, "doc_info", json!({ "doc": fixed_id }));
+    assert_eq!(info["pages"].as_array().unwrap().len(), 3);
+    assert!((info["pages"][0]["width"].as_f64().unwrap() - 200.0).abs() < 0.5);
+    assert!((info["pages"][0]["height"].as_f64().unwrap() - 100.0).abs() < 0.5);
+    assert_eq!(opened["encrypted"], false);
+    assert_eq!(info["security"]["protected"], false);
+    assert!(ok(&mut a, "content_list", json!({ "doc": fixed_id }))["items"].as_array().is_none_or(Vec::is_empty));
+    let orig_text = ok(&mut a, "text_extract", json!({ "doc": 1, "pages": [1] }));
+    assert!(orig_text["pages"][0]["text"].as_str().expect("source page text").contains("Hi"), "{orig_text}");
+    let text = ok(&mut a, "text_extract", json!({ "doc": fixed_id, "pages": [1, 2, 3] }));
+    let extracted_pages = text["pages"].as_array().expect("pages array");
+    assert_eq!(extracted_pages.len(), 3, "{text}");
+    for (idx, p) in extracted_pages.iter().enumerate() {
+        assert!(
+            p["text"].as_str().expect("page text string").trim().is_empty(),
+            "fixed PDF page {} must have zero extractable text: {text}",
+            idx + 1
+        );
+    }
+
+    // Visual check: page 1 keeps both the red cover corner and the blue Zoe stamp.
+    let rendered = a.call("page_render", &json!({ "doc": fixed_id, "page": 1, "dpi": 72 })).unwrap();
+    let Content::Png { data, width, .. } = &rendered[0] else { panic!("expected a PNG") };
+    let rgba = craft_image_codecs::decode(data).unwrap().to_rgba8();
+    let px = |x: usize, y: usize| {
+        let at = (y * *width as usize + x) * 4;
+        [rgba[at], rgba[at + 1], rgba[at + 2]]
+    };
+    assert!(near(px(190, 5), RED), "cover sheet must be baked in: {:?}", px(190, 5));
+    assert!(near(px(116, 50), BLUE), "stamp must be baked in: {:?}", px(116, 50));
+
+    // Locked variant: random owner password, opens without user password, disallows edits & copying, allows high-res printing.
+    let locked = ok(&mut a, "doc_save_fixed", json!({ "doc": 1, "path": "a_locked_fixiert.pdf", "dpi": 100, "lock_permissions": true }));
+    assert_eq!(locked["locked"], true);
+    assert!(!locked.to_string().contains("password"));
+    let locked_open = ok(&mut a, "doc_open", json!({ "path": "a_locked_fixiert.pdf" }));
+    let locked_id = locked_open["doc"].as_u64().unwrap();
+    let locked_info = ok(&mut a, "doc_info", json!({ "doc": locked_id }));
+    assert_eq!(locked_open["encrypted"], true);
+    let sec = &locked_info["security"];
+    assert_eq!(sec["protected"], true);
+    assert_eq!(sec["modify"], false);
+    assert_eq!(sec["copy"], false);
+    assert_eq!(sec["annotate"], false);
+    assert_eq!(sec["printing"], "high");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

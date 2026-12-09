@@ -120,6 +120,8 @@ pub enum Dialog {
     Marks(pdfcraft_engine::MarkKind),
     /// Export a PDF ▸ Image / Text.
     Export(export_ui::ExportKind),
+    /// Save as non-editable PDF (300 DPI flat raster).
+    SaveFixed,
     /// Fill & Sign ▸ Create signature (the drawing pad).
     Signature,
     /// Comment Properties.

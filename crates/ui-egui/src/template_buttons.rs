@@ -15,9 +15,10 @@ use crate::{PdfCraftApp, icons};
 const BUTTON: f32 = 32.0;
 /// Space between the buttons and below them.
 const GAP: f32 = 4.0;
-/// Tints: our own colours, a blue for the page and a red for the stamp ink.
+/// Tints: our own colours, blue for the cover page, red for stamp ink, green for fixed PDF.
 const COVER_TINT: Color32 = Color32::from_rgb(0x2B, 0x6C, 0xD4);
 const STAMP_TINT: Color32 = Color32::from_rgb(0xC8, 0x3A, 0x3A);
+const FIXED_TINT: Color32 = Color32::from_rgb(0x2A, 0x7B, 0x5F);
 
 impl PdfCraftApp {
     /// Put the cover sheet behind the page shown in the active document, stretched to the page;
@@ -55,10 +56,10 @@ impl PdfCraftApp {
     }
 }
 
-/// How many buttons this build shows: one for the cover sheet and one for the stamps, each only
-/// when it has those pictures.
+/// How many buttons this build shows: cover sheet and stamps when those pictures are compiled in,
+/// plus the always-available button to save a non-editable 300 DPI PDF.
 fn count(app: &PdfCraftApp) -> usize {
-    usize::from(app.templates.cover.is_some()) + usize::from(!app.templates.stamps.is_empty())
+    usize::from(app.templates.cover.is_some()) + usize::from(!app.templates.stamps.is_empty()) + 1
 }
 
 /// The height [`buttons`] takes, nothing when the build has no template pictures.
@@ -93,6 +94,7 @@ pub(crate) fn buttons(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     let has_doc = app.active_ids().is_some();
     let mut cover = false;
     let mut stamp: Option<String> = None;
+    let mut save_fixed = false;
     ui.spacing_mut().item_spacing.y = GAP;
     ui.add_space(GAP);
     ui.add_enabled_ui(has_doc, |ui| {
@@ -125,11 +127,17 @@ pub(crate) fn buttons(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                 })
                 .and_then(|r| r.inner);
         }
+        if button(ui, "file-lock-2", FIXED_TINT, tl!("Save as non-editable PDF (300 DPI)")).clicked() {
+            save_fixed = true;
+        }
     });
     if cover {
         app.add_cover_sheet();
     }
     if let Some(name) = stamp {
         app.add_stamp(&name);
+    }
+    if save_fixed {
+        app.execute("file.save_fixed");
     }
 }

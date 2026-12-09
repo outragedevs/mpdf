@@ -971,7 +971,7 @@ pub fn right_rail(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     let Some(pages) = app.session.get(id).map(|doc| doc.info.pages.as_slice()) else { return };
     let view = &mut app.views[index];
     let mut page_display = None;
-    let margin = egui::Margin { left: 1, right: 1, top: 8 + templates.ceil() as i8, bottom: 8 };
+    let margin = egui::Margin { left: 1, right: 1, top: 8i8.saturating_add(templates.ceil().clamp(0.0, 119.0) as i8), bottom: 8 };
     let rail = Rail::new(egui::Id::unique("rail"))
         .edge(app.side_panels.rail_edge())
         .width(49.0)
