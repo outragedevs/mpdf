@@ -134,6 +134,7 @@ fn thumbnail_size_is_settable_and_inspectable_through_the_control_channel() {
 
 #[test]
 fn form_tab_numbers_can_be_shown_and_captured_through_the_control_channel() {
+    let _gpu = crate::gpu();
     let (mut h, c) = harness();
     h.state_mut().open_bytes("form.pdf", None, include_bytes!("../data/form.pdf").to_vec()).unwrap();
     h.run_steps(3);
@@ -465,6 +466,7 @@ fn control_quit_clean_document_requests_normal_window_close() {
 
 #[test]
 fn bookmark_titles_can_be_searched_over_control() {
+    let _gpu = crate::gpu();
     let (mut h, c) = harness();
     for (index, title, page) in [(0, "Background", 0), (1, "Target chapter", 3)] {
         h.state_mut().apply_edit(pdfcraft_engine::Edit::AddBookmark { parent: vec![], index, title: title.into(), page, left: None, top: None });
@@ -482,14 +484,12 @@ fn bookmark_titles_can_be_searched_over_control() {
     ok(&mut h, &c, "ui.click", json!({ "label": "Target chapter" }));
     assert_eq!(h.state().views[0].current, 3);
     if let Ok(dir) = std::env::var("PDFCRAFT_BOOKMARK_SHOTS") {
-        let _gpu = crate::gpu();
         h.render().unwrap().save(format!("{dir}/control-filtered-bookmarks.png")).unwrap();
     }
     ok(&mut h, &c, "ui.click", json!({ "label": "Clear" }));
     h.get_by_label("Background");
     h.get_by_label("Target chapter");
     if let Ok(dir) = std::env::var("PDFCRAFT_BOOKMARK_SHOTS") {
-        let _gpu = crate::gpu();
         h.render().unwrap().save(format!("{dir}/control-cleared-bookmarks.png")).unwrap();
     }
 }
@@ -887,6 +887,7 @@ fn drawing_a_comment_by_drag_and_its_context_menu() {
 
 #[test]
 fn screenshots_of_window_and_region() {
+    let _gpu = crate::gpu();
     let (mut h, c) = harness();
     // The harness makes its GPU renderer on the first render. The app has one before the control
     // channel answers anything, so make it here, outside the screenshot's 5 s deadline: with 16
@@ -1361,6 +1362,7 @@ fn click_and_drag_refuse_coordinates_that_overflow_like_move() {
 
 #[test]
 fn page_size_shows_while_the_pointer_is_in_the_bottom_left_quadrant() {
+    let _gpu = crate::gpu();
     let (mut h, _c) = harness();
     let area = h.state().views[0].viewport_rect();
     let shown = |h: &Harness<'static, PdfCraftApp>| {
@@ -1375,7 +1377,6 @@ fn page_size_shows_while_the_pointer_is_in_the_bottom_left_quadrant() {
     h.run_steps(3);
     assert!(shown(&h), "bottom-left: shown");
     if let Ok(dir) = std::env::var("PDFCRAFT_SHOT_DIR") {
-        let _gpu = crate::gpu();
         h.render().unwrap().save(format!("{dir}/page-size-hint.png")).unwrap();
     }
     h.event(egui::Event::PointerMoved(away));

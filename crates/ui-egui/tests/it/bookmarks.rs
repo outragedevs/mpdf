@@ -186,6 +186,7 @@ fn number_pages_dialog_labels_the_selected_pages() {
 
 #[test]
 fn search_finds_collapsed_bookmarks_and_keeps_original_paths() {
+    let _gpu = crate::gpu();
     use pdfcraft_engine::Edit;
     let mut h = harness();
     for (parent, index, title, page) in
@@ -216,7 +217,6 @@ fn search_finds_collapsed_bookmarks_and_keeps_original_paths() {
     assert!(h.query_by_label("Other chapter").is_none());
     assert_eq!(h.state().session.save_full_bytes(id).unwrap(), before, "search doesn't edit the PDF");
     if let Ok(dir) = std::env::var("PDFCRAFT_BOOKMARK_SHOTS") {
-        let _gpu = crate::gpu();
         h.render().unwrap().save(std::path::Path::new(&dir).join("filtered-bookmarks.png")).unwrap();
     }
     menu(&mut h, "Résumé results", "Delete");
@@ -255,6 +255,7 @@ fn bookmark_search_is_per_document() {
 
 #[test]
 fn new_bookmarks_from_structure_nest_the_tagged_headings() {
+    let _gpu = crate::gpu();
     const TAGGED: &[u8] = b"%PDF-1.7
 1 0 obj << /Type /Catalog /Pages 2 0 R /StructTreeRoot 5 0 R >> endobj
 2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 300 400] >> endobj
@@ -279,7 +280,6 @@ trailer << /Root 1 0 R >>
     h.get_by_label("Method");
     assert_eq!(h.state().session.get(id).unwrap().can_undo(), Some("New bookmarks from structure"));
     if let Ok(dir) = std::env::var("PDFCRAFT_BOOKMARK_SHOTS") {
-        let _gpu = crate::gpu();
         h.render().unwrap().save(std::path::Path::new(&dir).join("bookmarks-from-structure.png")).unwrap();
     }
 }

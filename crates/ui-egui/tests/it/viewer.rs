@@ -2002,6 +2002,7 @@ fn in_panel_view(h: &Harness<'static, PdfCraftApp>, r: egui::Rect) -> bool {
 
 #[test]
 fn pages_panel_thumbnail_size_controls_show_more_pages_and_keep_the_selection() {
+    let _gpu = crate::gpu();
     let mut h = pages_panel_harness(&[(200, 300); 30]);
     h.state_mut().views[0].select_pages(&[0, 1]);
     h.run_steps(2);
@@ -2018,7 +2019,6 @@ fn pages_panel_thumbnail_size_controls_show_more_pages_and_keep_the_selection() 
     assert_eq!(h.state().views[0].zoom, zoom, "only the thumbnails are resized");
     assert!(!h.state().session.get(h.state().views[0].id).unwrap().dirty);
     if let Ok(dir) = std::env::var("PDFCRAFT_THUMBNAIL_SHOTS") {
-        let _gpu = crate::gpu();
         h.render().unwrap().save(format!("{dir}/small.png")).unwrap();
     }
     h.get_by_label("Larger thumbnails").click();
@@ -2029,7 +2029,6 @@ fn pages_panel_thumbnail_size_controls_show_more_pages_and_keep_the_selection() 
     assert!(thumbnail_rect(&h, 1).width() > usual);
     assert_eq!(h.state().views[0].target_pages(), vec![0, 1]);
     if let Ok(dir) = std::env::var("PDFCRAFT_THUMBNAIL_SHOTS") {
-        let _gpu = crate::gpu();
         h.render().unwrap().save(format!("{dir}/large.png")).unwrap();
         h.state_mut().set_option("theme", "dark").unwrap();
         h.run_steps(4);
