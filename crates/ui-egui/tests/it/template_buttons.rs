@@ -306,7 +306,7 @@ fn a_selected_stamp_over_text_drags_the_stamp_not_the_paragraph() {
     assert!(h.state().views[0].line_editor.is_some(), "unselected stamp must still let text above it be edited");
 }
 
-const FIXED_TIP: &str = "Save as non-editable PDF (300 DPI)";
+const FIXED_TIP: &str = "Save as non-editable PDF";
 
 /// Clicking the 3rd button opens Save as non-editable PDF with permissions lock off by default,
 /// bakes Deckblatt + Stempel into a flat PDF with zero text/fields, and leaves the open tab untouched.
@@ -428,5 +428,113 @@ fn save_fixed_pdf_refuses_to_overwrite_open_source_document() {
     h.run_steps(4);
 
     assert_eq!(std::fs::read(&src_path).unwrap(), orig_bytes, "open source file must never be overwritten");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Selecting Compact (200 DPI) produces a lower-pixel raster than Standard (300 DPI) while baking
+/// unsaved form field values into the flat image.
+#[test]
+fn save_fixed_pdf_compact_preset_and_unsaved_form_value() {
+    let dir = std::env::temp_dir().join(format!("pdfcraft-ui-fixed-compact-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let out_before = dir.join("form_before_fixiert.pdf");
+    let out_std = dir.join("form_std_fixiert.pdf");
+    let out_cmp = dir.join("form_cmp_fixiert.pdf");
+
+    let mut h = harness(Some(Templates::default()));
+    // Capture a baseline Compact fixed PDF before filling the text field.
+    let (field_name, field_rect, page_height) = {
+        let app = h.state();
+        let (_, id) = app.active_ids().unwrap();
+        let doc = app.session.get(id).unwrap();
+        let f = doc.info.fields.iter().find(|f| f.kind == pdfcraft_render::FieldKind::Text).unwrap();
+        (f.name.clone(), f.rect.unwrap(), doc.info.pages[f.page.unwrap()].height)
+    };
+    h.state_mut().fixed_pdf_path_override = Some(out_before.to_string_lossy().into_owned());
+    h.get_by_label(FIXED_TIP).click();
+    h.run_steps(3);
+    h.get_by_label("Compact (200 DPI — usually smaller file for portals)").click();
+    h.run_steps(2);
+    h.get_by_label("Save as…").click();
+    h.run_steps(4);
+
+    // Fill the text field without saving the open document.
+    assert!(
+        h.state_mut()
+            .apply_edit(pdfcraft_engine::Edit::SetFieldValue { name: field_name, value: pdfcraft_engine::FieldValue::Text("998877".into()) })
+    );
+    h.run_steps(2);
+
+    // Save Standard (300 DPI).
+    h.state_mut().fixed_pdf_path_override = Some(out_std.to_string_lossy().into_owned());
+    h.get_by_label(FIXED_TIP).click();
+    h.run_steps(3);
+    assert!(!h.state().fixed_pdf_draft.compact, "Standard (300 DPI) must be the default");
+    h.get_by_label("Save as…").click();
+    h.run_steps(4);
+
+    // Save Compact (200 DPI).
+    h.state_mut().fixed_pdf_path_override = Some(out_cmp.to_string_lossy().into_owned());
+    h.get_by_label(FIXED_TIP).click();
+    h.run_steps(3);
+    h.get_by_label("Compact (200 DPI — usually smaller file for portals)").click();
+    h.run_steps(2);
+    assert!(h.state().fixed_pdf_draft.compact);
+    h.get_by_label("Save as…").click();
+    h.run_steps(4);
+
+    let image_width = |path: &std::path::Path| {
+        let cos = pdfcraft_cos::Document::open(std::sync::Arc::new(std::fs::read(path).unwrap())).unwrap();
+        let root = cos.root().unwrap();
+        let pages_ref = cos.get(root).as_dict().unwrap().reference(b"Pages").unwrap();
+        let pages_obj = cos.get(pages_ref);
+        let page_ref = pages_obj.as_dict().unwrap().get(b"Kids").unwrap().as_array().unwrap()[0].as_ref().unwrap();
+        let page_obj = cos.get(page_ref);
+        let res_obj = cos.resolve(page_obj.as_dict().unwrap().get(b"Resources").unwrap());
+        let xobj_obj = cos.resolve(res_obj.as_dict().unwrap().get(b"XObject").unwrap());
+        let im_ref = xobj_obj.as_dict().unwrap().reference(b"Im0").unwrap();
+        match cos.get(im_ref).as_ref() {
+            pdfcraft_cos::Object::Stream(s) => s.dict.int(b"Width").unwrap(),
+            other => panic!("expected image stream, got {other:?}"),
+        }
+    };
+    let w_std = image_width(&out_std);
+    let w_cmp = image_width(&out_cmp);
+    assert!(w_cmp < w_std, "Compact 200 DPI width ({w_cmp}) must be smaller than Standard 300 DPI ({w_std})");
+
+    // Verify form fields are baked (none remain interactive) AND the unsaved "998877" glyphs
+    // actually appear as dark pixels inside the field rectangle in the Compact output.
+    let cmp_bytes = std::sync::Arc::new(std::fs::read(&out_cmp).unwrap());
+    let mut check = pdfcraft_engine::Session::new();
+    let cid = check.open("cmp.pdf", None, cmp_bytes.clone(), None).unwrap();
+    assert!(check.get(cid).unwrap().info.fields.is_empty());
+
+    let dark_pixels_in_field = |bytes: std::sync::Arc<Vec<u8>>| {
+        let mut r = pdfcraft_render::PageRenderer::new(bytes, Default::default());
+        let img = r.render(pdfcraft_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() });
+        let x0 = (field_rect[0].floor().max(0.0) as u32).min(img.width);
+        let x1 = (field_rect[2].ceil().max(0.0) as u32).min(img.width);
+        let y0 = ((page_height - field_rect[3]).floor().max(0.0) as u32).min(img.height);
+        let y1 = ((page_height - field_rect[1]).ceil().max(0.0) as u32).min(img.height);
+        let mut dark = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = (y * img.width + x) as usize * 4;
+                if img.rgba[i] < 128 && img.rgba[i + 1] < 128 && img.rgba[i + 2] < 128 {
+                    dark += 1;
+                }
+            }
+        }
+        dark
+    };
+    let before_bytes = std::sync::Arc::new(std::fs::read(&out_before).unwrap());
+    let dark_before = dark_pixels_in_field(before_bytes);
+    let dark_after = dark_pixels_in_field(cmp_bytes);
+    assert!(
+        dark_after > dark_before + 10,
+        "unsaved form text '998877' must be baked into Compact raster (dark pixels before={dark_before}, after={dark_after})"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

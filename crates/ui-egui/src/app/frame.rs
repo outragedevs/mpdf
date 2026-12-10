@@ -1,11 +1,68 @@
 use super::*;
 
+const IN_UI_PASS: &str = "pdfcraft-in-ui-pass";
+
+/// Tracks whether `egui::Context::run_ui` (which runs `on_begin_pass` -> `logic` -> `ui` ->
+/// `on_end_pass`) is active, vs a logic-only `egui::Context::run_logic` tick where `ui()` will
+/// not run.
+struct UiPassTracker;
+
+impl egui::Plugin for UiPassTracker {
+    fn debug_name(&self) -> &'static str {
+        "pdfcraft_ui_pass_tracker"
+    }
+
+    fn on_begin_pass(&mut self, ui: &mut egui::Ui) {
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(IN_UI_PASS), true));
+    }
+
+    fn on_end_pass(&mut self, ui: &mut egui::Ui) {
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(IN_UI_PASS), false));
+    }
+}
+
+pub(crate) fn register_ui_pass_tracker(ctx: &egui::Context) {
+    ctx.add_plugin(UiPassTracker);
+}
+
+pub(crate) fn in_ui_pass(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::unique(IN_UI_PASS)).unwrap_or(false))
+}
+
 impl PdfCraftApp {
-    /// Draw the running job's progress card and pass a Cancel click on to the job.
+    /// Show or update the shared progress card when `owner` already owns it, no job holds it, or
+    /// a cancellable job preempts a non-cancellable print card so Cancel is never hidden.
+    pub(crate) fn set_progress_notice(&mut self, owner: widgets::ProgressOwner, label: String, fraction: f32, cancellable: bool) {
+        let can_take = self
+            .progress_notice
+            .as_ref()
+            .is_none_or(|p| p.owner == owner || (p.owner == widgets::ProgressOwner::Print && owner != widgets::ProgressOwner::Print));
+        if can_take {
+            self.progress_notice = Some(widgets::ProgressNotice { owner, label, fraction, cancellable });
+        }
+    }
+
+    /// Clear the shared progress card if `owner` currently holds it.
+    pub(crate) fn clear_progress_notice(&mut self, owner: widgets::ProgressOwner) {
+        if self.progress_notice.as_ref().is_some_and(|p| p.owner == owner) {
+            self.progress_notice = None;
+        }
+    }
+
+    /// Draw the running job's progress card, route a Cancel click only to its owner, and publish
+    /// a completed fixed-PDF export once this frame's Cancel input has been processed.
     pub(super) fn show_progress(&mut self, ctx: &egui::Context) {
-        if widgets::progress_notice(self, ctx) {
-            self.cancel_optimize();
-            self.cancel_scan_clean();
+        let action = widgets::progress_notice(self, ctx);
+        if action == widgets::ProgressAction::ClickedCancel {
+            match self.progress_notice.as_ref().map(|p| p.owner) {
+                Some(widgets::ProgressOwner::Optimize) => self.cancel_optimize(),
+                Some(widgets::ProgressOwner::ScanClean) => self.cancel_scan_clean(),
+                Some(widgets::ProgressOwner::FixedPdf) => self.cancel_fixed_pdf(),
+                Some(widgets::ProgressOwner::Print) | None => {}
+            }
+        }
+        if action != widgets::ProgressAction::HoldingCancel {
+            self.poll_fixed_pdf(true);
         }
     }
 

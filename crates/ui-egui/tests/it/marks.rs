@@ -105,7 +105,7 @@ fn header_and_footer_dialog_refuses_a_bates_token_before_ok() {
     if !support::skip_without_catalogs("the German reason") {
         h.state_mut().set_option("language", "de").unwrap();
         h.run_steps(3);
-        h.get_by_label("Die Bates-Nummerierung wurde aus mPDF entfernt; verwenden Sie stattdessen Seitenzahlen wie <<1>> oder <<Page 1 of n>>");
+        h.get_by_label("Die Bates-Nummerierung wurde aus mPDF entfernt; verwende stattdessen Seitenzahlen wie <<1>> oder <<Page 1 of n>>");
         h.state_mut().set_option("language", "en").unwrap();
         h.run_steps(3);
     }

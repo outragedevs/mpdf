@@ -198,7 +198,7 @@ impl Automation {
         let file_stamp = |path: &Path| std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
         let initial_stamp = file_stamp(&target);
         let res = build_fixed_pdf(src, &opts, None, |_, _| {})
-            .map_err(|e| if e.starts_with("DPI must") || e.starts_with("JPEG quality must") { ToolError::InvalidArgs(e) } else { failed(e) })?;
+            .map_err(|e| if e.is_invalid_args() { ToolError::InvalidArgs(e.to_string()) } else { failed(e.to_string()) })?;
         // Revalidate write-root confinement, resolved destination and file state right before writing.
         let rechecked = self.resolve(raw_path, true)?;
         if rechecked != target || file_stamp(&target) != initial_stamp {

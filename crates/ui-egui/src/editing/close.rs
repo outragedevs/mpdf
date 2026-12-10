@@ -192,7 +192,7 @@ impl PdfCraftApp {
     /// Returns false while the existing save/discard/cancel prompt needs a decision.
     pub(crate) fn request_quit(&mut self, ctx: &egui::Context) -> bool {
         if self.fixed_pdf_job.is_some() {
-            self.notify_tr("A non-editable PDF is still being created — wait a moment before closing.");
+            self.notify_tr("A non-editable PDF is still being created — wait a moment or cancel it before closing.");
             ctx.request_repaint();
             false
         } else if self.asks_before_closing_all() {
@@ -235,7 +235,7 @@ impl PdfCraftApp {
         }
         if !self.allow_quit && self.fixed_pdf_job.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.notify_tr("A non-editable PDF is still being created — wait a moment before closing.");
+            self.notify_tr("A non-editable PDF is still being created — wait a moment or cancel it before closing.");
             if ctx.input(|i| i.viewport().minimized == Some(true)) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);

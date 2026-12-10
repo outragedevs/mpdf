@@ -62,6 +62,10 @@ impl PdfCraftApp {
             self.notify_tr("Scanned pages are already being enhanced");
             return;
         }
+        if self.fixed_pdf_job.is_some() {
+            self.notify_tr("A non-editable PDF is already being created. Wait for it to finish before starting another.");
+            return;
+        }
         let job = match self.session.optimize_job(id, settings, discard) {
             Ok(job) => job,
             Err(e) => return self.save_optimized(id, Err(e), destination),
@@ -109,7 +113,7 @@ impl PdfCraftApp {
         let Ok(mut s) = progress.lock() else {
             // The worker panicked while holding the lock: it will never report back.
             self.optimize_run = None;
-            self.progress_notice = None;
+            self.clear_progress_notice(crate::widgets::ProgressOwner::Optimize);
             self.notify_tr("Couldn't optimize the file");
             return;
         };
@@ -118,7 +122,7 @@ impl PdfCraftApp {
             let stage = s.stage;
             drop(s);
             let label = if cancelling { tl!("Cancelling…").to_string() } else { stage_label(stage) };
-            self.progress_notice = Some(crate::widgets::ProgressNotice { label, fraction: stage.fraction(), cancellable: !cancelling });
+            self.set_progress_notice(crate::widgets::ProgressOwner::Optimize, label, stage.fraction(), !cancelling);
             if let Some(ctx) = &self.ctx {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
             }
@@ -126,7 +130,7 @@ impl PdfCraftApp {
         };
         drop(s);
         self.optimize_run = None;
-        self.progress_notice = None;
+        self.clear_progress_notice(crate::widgets::ProgressOwner::Optimize);
         match result {
             Err(EditError::Cancelled) => self.notify_tr("Optimization cancelled"),
             result => self.save_optimized(doc, result.map(|(b, _)| (b, String::new())), destination),

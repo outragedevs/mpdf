@@ -145,6 +145,10 @@ impl PdfCraftApp {
             self.notify_tr("Optimization is already running");
             return;
         }
+        if self.fixed_pdf_job.is_some() {
+            self.notify_tr("A non-editable PDF is already being created. Wait for it to finish before starting another.");
+            return;
+        }
         // What's typed in a form field is part of the document (#166).
         if !self.commit_form_typing() {
             return;
@@ -200,7 +204,7 @@ impl PdfCraftApp {
         let Ok(mut s) = progress.lock() else {
             // The worker panicked while holding the lock: it will never report back.
             self.scan_clean_run = None;
-            self.progress_notice = None;
+            self.clear_progress_notice(crate::widgets::ProgressOwner::ScanClean);
             self.notify_tr("Couldn't enhance the scanned pages");
             return;
         };
@@ -216,7 +220,7 @@ impl PdfCraftApp {
                 )
             };
             let fraction = if total == 0 { 1.0 } else { done.min(total) as f32 / total as f32 };
-            self.progress_notice = Some(crate::widgets::ProgressNotice { label, fraction, cancellable: !cancelling });
+            self.set_progress_notice(crate::widgets::ProgressOwner::ScanClean, label, fraction, !cancelling);
             if let Some(ctx) = &self.ctx {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
             }
@@ -224,7 +228,7 @@ impl PdfCraftApp {
         };
         drop(s);
         self.scan_clean_run = None;
-        self.progress_notice = None;
+        self.clear_progress_notice(crate::widgets::ProgressOwner::ScanClean);
         match result.and_then(|cleaned| self.session.apply_scan_clean(doc, cleaned)) {
             Ok(report) => {
                 // The page rasters, tiles and thumbnails show the old pixels at the same scale.

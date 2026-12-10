@@ -2204,7 +2204,7 @@ fn an_unconvertible_file_is_explained_in_german() {
     let notice = h.state().toast.clone().expect("a notice").0;
     assert_eq!(
         notice,
-        "archive.zip konnte nicht verwendet werden: dieser Dateityp lässt sich nicht umwandeln; verwenden Sie ein PDF, ein PNG-, JPEG-, TIFF- oder BMP-Bild oder eine .txt-Datei"
+        "archive.zip konnte nicht verwendet werden: dieser Dateityp lässt sich nicht umwandeln; verwende ein PDF, ein PNG-, JPEG-, TIFF- oder BMP-Bild oder eine .txt-Datei"
     );
 }
 
