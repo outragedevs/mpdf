@@ -580,7 +580,13 @@ impl PageRenderer {
 
     /// Render one page. Never panics.
     pub fn render(&mut self, req: RenderRequest) -> RenderedPage {
-        self.with_cache(|r| r.render(req))
+        self.render_cancelable(req, None)
+    }
+
+    /// Render one page, stopping cooperatively at the interpreter's cancellation points once
+    /// `cancel` becomes `true`. Never panics.
+    pub fn render_cancelable(&mut self, req: RenderRequest, cancel: Option<Arc<AtomicBool>>) -> RenderedPage {
+        self.with_cache(|r| r.render_cancelable(req, cancel))
     }
 }
 
@@ -644,6 +650,11 @@ impl CachedRenderer<'_> {
 
     /// Render one page or tile, reusing this session's caches. Never panics.
     pub fn render(&mut self, req: RenderRequest) -> RenderedPage {
+        self.render_cancelable(req, None)
+    }
+
+    /// Render one page or tile, stopping cooperatively once `cancel` becomes `true`. Never panics.
+    pub fn render_cancelable(&mut self, req: RenderRequest, cancel: Option<Arc<AtomicBool>>) -> RenderedPage {
         let start = Stopwatch::start();
         if *self.panicked {
             let fresh = parse(self.bytes, self.config.password.as_deref());
@@ -655,7 +666,10 @@ impl CachedRenderer<'_> {
             let cache = RenderCache::new();
             let text_cache = InterpreterCache::new();
             let warnings = Arc::new(Mutex::new(Vec::new()));
-            let settings = warning_settings(self.settings, warnings.clone());
+            let mut settings = warning_settings(self.settings, warnings.clone());
+            if cancel.is_some() {
+                settings.cancelled = cancel;
+            }
             let r = render_page(pdf, &cache, &text_cache, &settings, self.config, req);
             let warnings = take_warnings(&warnings);
             return finish(req, start, r, warnings);
@@ -665,7 +679,10 @@ impl CachedRenderer<'_> {
         };
         self.record_request(req);
         let warnings = Arc::new(Mutex::new(Vec::new()));
-        let settings = warning_settings(self.settings, warnings.clone());
+        let mut settings = warning_settings(self.settings, warnings.clone());
+        if cancel.is_some() {
+            settings.cancelled = cancel;
+        }
         let r = render_page(pdf, &self.cache, &self.text_cache, &settings, self.config, req);
         let warnings = take_warnings(&warnings);
         if matches!(r, Err((_, true))) {

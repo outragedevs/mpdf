@@ -80,8 +80,6 @@ pub(crate) struct PrintTasks {
     /// Two-sided support being read, by printer.
     two_sided: Vec<(String, std::sync::mpsc::Receiver<Option<bool>>)>,
     jobs: Vec<PrintJob>,
-    /// The progress card is showing a print job (it is shared with other long jobs).
-    showing_progress: bool,
     /// The driver options being read, per printer (`read_options_in_background`).
     options: Vec<(String, std::sync::mpsc::Receiver<Vec<spool::PrinterOption>>)>,
     /// The papers and default paper being read in the background, per printer (`read_papers_in_background`).
@@ -494,12 +492,10 @@ impl PdfCraftApp {
     /// spooler, while no other long job holds the card.
     fn show_print_progress(&mut self) {
         let Some(job) = self.print_tasks.jobs.first() else {
-            if std::mem::take(&mut self.print_tasks.showing_progress) {
-                self.progress_notice = None;
-            }
+            self.clear_progress_notice(crate::widgets::ProgressOwner::Print);
             return;
         };
-        if self.progress_notice.is_some() && !self.print_tasks.showing_progress {
+        if self.progress_notice.as_ref().is_some_and(|p| p.owner != crate::widgets::ProgressOwner::Print) {
             return;
         }
         let printer = job.printer.as_str();
@@ -515,8 +511,7 @@ impl PdfCraftApp {
             }
             _ => (crate::i18n::fmt(tl!("Sending to {printer}…"), &[("printer", printer)]), 0.0),
         };
-        self.progress_notice = Some(crate::widgets::ProgressNotice { label, fraction, cancellable: false });
-        self.print_tasks.showing_progress = true;
+        self.set_progress_notice(crate::widgets::ProgressOwner::Print, label, fraction, false);
         // The bar's sweep keeps moving between sheets.
         if let Some(ctx) = &self.ctx {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -895,7 +890,12 @@ mod tests {
         assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some("Sent to Office"));
 
         // Another job's card stays; a worker that vanished is reported, not left spinning.
-        let other = crate::widgets::ProgressNotice { label: "Optimizing…".into(), fraction: 0.5, cancellable: true };
+        let other = crate::widgets::ProgressNotice {
+            owner: crate::widgets::ProgressOwner::Optimize,
+            label: "Optimizing…".into(),
+            fraction: 0.5,
+            cancellable: true,
+        };
         app.progress_notice = Some(other.clone());
         let (tx, rx) = std::sync::mpsc::channel();
         app.print_tasks.jobs.push(PrintJob { printer: "Office".into(), sheets: None, news: rx });

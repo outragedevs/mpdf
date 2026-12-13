@@ -616,9 +616,20 @@ pub fn toast(app: &mut PdfCraftApp, ctx: &egui::Context) {
     ctx.request_repaint_after(std::time::Duration::from_millis(100));
 }
 
+/// Which background workflow owns the shared progress card at the bottom of the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProgressOwner {
+    Optimize,
+    ScanClean,
+    FixedPdf,
+    Print,
+}
+
 /// A background job's progress, shown at the bottom centre until the job is done.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProgressNotice {
+    /// Which background workflow is showing this card.
+    pub owner: ProgressOwner,
     /// What is happening ("Optimizing… image 3 of 40").
     pub label: String,
     /// From 0 to 1.
@@ -630,11 +641,22 @@ pub struct ProgressNotice {
 /// Where the progress notice keeps its height this frame, for placing the toast above it.
 const PROGRESS_HEIGHT: &str = "progress-notice-height";
 
+/// Result of drawing the shared progress notice for this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProgressAction {
+    /// Cancel was not clicked and is not currently held down.
+    Idle,
+    /// The pointer is currently held down on the Cancel button (click not yet released).
+    HoldingCancel,
+    /// The user completed a click on the Cancel button.
+    ClickedCancel,
+}
+
 /// Draw [`PdfCraftApp::progress_notice`]: the label, a bar that eases towards the fraction with
-/// a light sweeping across it, the percentage and Cancel. Returns true when Cancel was clicked.
+/// a light sweeping across it, the percentage and Cancel.
 /// With animation effects off ([`crate::motion`]) the bar steps to the fraction and has no sweep.
-pub fn progress_notice(app: &PdfCraftApp, ctx: &egui::Context) -> bool {
-    let Some(p) = &app.progress_notice else { return false };
+pub(crate) fn progress_notice(app: &PdfCraftApp, ctx: &egui::Context) -> ProgressAction {
+    let Some(p) = &app.progress_notice else { return ProgressAction::Idle };
     let t = Tokens::get(ctx);
     let screen = ctx.content_rect();
     // The same inverted card as the toast.
@@ -647,7 +669,7 @@ pub fn progress_notice(app: &PdfCraftApp, ctx: &egui::Context) -> bool {
     let animated = crate::motion::animated(ctx);
     let shown = ctx.animate_value_with_time(egui::Id::unique("progress-notice-bar"), fraction, if animated { 0.3 } else { 0.0 });
     let now = ctx.input(|i| i.time);
-    let mut cancel = false;
+    let mut action = ProgressAction::Idle;
     let area = egui::Area::new(egui::Id::unique("progress-notice"))
         .order(egui::Order::Tooltip)
         .pivot(Align2::CENTER_BOTTOM)
@@ -689,16 +711,23 @@ pub fn progress_notice(app: &PdfCraftApp, ctx: &egui::Context) -> bool {
                 }
                 if p.cancellable {
                     ui.add_space(4.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let b = egui::Button::new(egui::RichText::new(tl!("Cancel")).font(theme::medium(12.5)).color(text)).frame(false);
-                        cancel = ui.add(b).clicked();
+                    ui.push_id(p.owner, |ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let b = egui::Button::new(egui::RichText::new(tl!("Cancel")).font(theme::medium(12.5)).color(text)).frame(false);
+                            let r = ui.add(b);
+                            if r.clicked() {
+                                action = ProgressAction::ClickedCancel;
+                            } else if r.is_pointer_button_down_on() {
+                                action = ProgressAction::HoldingCancel;
+                            }
+                        });
                     });
                 }
             });
         });
     ctx.data_mut(|d| d.insert_temp(egui::Id::unique(PROGRESS_HEIGHT), area.response.rect.height()));
     ctx.request_repaint_after(std::time::Duration::from_millis(33));
-    cancel
+    action
 }
 
 /// [`icon_pill`] with a ▾ part at its end that opens a menu of related choices. Returns the

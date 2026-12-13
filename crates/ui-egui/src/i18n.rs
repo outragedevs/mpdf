@@ -516,14 +516,14 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("Couldn't add the stamp {name}: {e}", "Der Stempel {name} konnte nicht eingefügt werden: {e}"),
     ("Cover sheet: put it behind this page", "Deckblatt: hinter diese Seite legen"),
     ("Stamp: put a signature under this page's text", "Stempel: Unterschrift unter den Text dieser Seite legen"),
-    ("{name}: use a PNG or JPEG image", "{name}: Verwenden Sie ein PNG- oder JPEG-Bild"),
+    ("{name}: use a PNG or JPEG image", "{name}: Verwende ein PNG- oder JPEG-Bild"),
     (
         "This stamp is a GIF, PCX or JPEG 2000 image, which mPDF no longer reads. Create it again from a PNG, JPEG, TIFF or BMP image, or delete it.",
-        "Dieser Stempel ist ein GIF-, PCX- oder JPEG-2000-Bild, das mPDF nicht mehr liest. Erstellen Sie ihn erneut aus einem PNG-, JPEG-, TIFF- oder BMP-Bild, oder löschen Sie ihn.",
+        "Dieser Stempel ist ein GIF-, PCX- oder JPEG-2000-Bild, das mPDF nicht mehr liest. Erstelle ihn erneut aus einem PNG-, JPEG-, TIFF- oder BMP-Bild oder lösche ihn.",
     ),
     (
         "What you were typing on was removed, closed or locked, or could no longer be identified, so your text was not added to the document: “{text}”",
-        "Das, worauf Sie geschrieben haben, wurde entfernt, geschlossen oder gesperrt oder ließ sich nicht mehr eindeutig zuordnen; Ihr Text wurde deshalb nicht in das Dokument übernommen: „{text}“",
+        "Das, worauf du geschrieben hast, wurde entfernt, geschlossen oder gesperrt oder ließ sich nicht mehr eindeutig zuordnen; dein Text wurde deshalb nicht in das Dokument übernommen: „{text}“",
     ),
     (
         "PdfCraft keeps this action in the file, but doesn't run it: nothing runs because the pointer passes over a field.",
@@ -534,32 +534,32 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("Discard text", "Text verwerfen"),
     ("Copy and close", "Kopieren und schließen"),
     ("and {n} more", "und {n} weitere"),
-    ("Text you typed is not in any document", "Von Ihnen eingegebener Text steht in keinem Dokument"),
+    ("Text you typed is not in any document", "Von dir eingegebener Text steht in keinem Dokument"),
     (
         "Closing would lose it. It can't be saved with a document or recovered later: copy it, or discard it.",
-        "Beim Schließen ginge er verloren. Er lässt sich weder mit einem Dokument speichern noch später wiederherstellen: Kopieren Sie ihn, oder verwerfen Sie ihn.",
+        "Beim Schließen ginge er verloren. Er lässt sich weder mit einem Dokument speichern noch später wiederherstellen: Kopiere ihn oder verwirf ihn.",
     ),
     (
         "Copy or discard the text that was set aside before pages are removed or steps undone.",
-        "Kopieren oder verwerfen Sie den zurückgestellten Text, bevor Seiten entfernt oder Schritte rückgängig gemacht werden.",
+        "Kopiere oder verwirf den zurückgestellten Text, bevor Seiten entfernt oder Schritte rückgängig gemacht werden.",
     ),
     (
         "What you are typing into its fields and text boxes is discarded as well.",
-        "Auch was Sie gerade in seine Felder und Textfelder eingeben, wird verworfen.",
+        "Auch was du gerade in seine Felder und Textfelder eingibst, wird verworfen.",
     ),
     (
         "The drawing was not finished: the page it was on was removed or could no longer be identified.",
-        "Die Zeichnung wurde nicht fertiggestellt: Ihre Seite wurde entfernt oder ließ sich nicht mehr eindeutig zuordnen.",
+        "Die Zeichnung wurde nicht fertiggestellt: ihre Seite wurde entfernt oder ließ sich nicht mehr eindeutig zuordnen.",
     ),
     (
         "The document changed before this could be done. Please do it again.",
-        "Das Dokument hat sich geändert, bevor dies ausgeführt werden konnte. Bitte führen Sie es erneut aus.",
+        "Das Dokument hat sich geändert, bevor dies ausgeführt werden konnte. Bitte führe es erneut aus.",
     ),
     ("Copy text", "Text kopieren"),
-    ("the document has no file yet: save it first", "das Dokument hat noch keine Datei: Speichern Sie es zuerst"),
+    ("the document has no file yet: save it first", "das Dokument hat noch keine Datei: Speichere es zuerst"),
     (
         "the document has unsaved changes: save them before renaming",
-        "das Dokument hat nicht gespeicherte Änderungen: Speichern Sie es vor dem Umbenennen",
+        "das Dokument hat nicht gespeicherte Änderungen: Speichere es vor dem Umbenennen",
     ),
     ("the name is empty", "der Name ist leer"),
     ("a file name can't contain {c}", "ein Dateiname darf {c} nicht enthalten"),
@@ -569,18 +569,18 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("a file name can be at most {limit} bytes", "ein Dateiname darf höchstens {limit} Byte lang sein"),
     (
         "the full path would be over this system's limit of {limit} characters: use a shorter name",
-        "der vollständige Pfad wäre länger als die {limit} Zeichen, die dieses System zulässt: Wählen Sie einen kürzeren Namen",
+        "der vollständige Pfad wäre länger als die {limit} Zeichen, die dieses System zulässt: Wähle einen kürzeren Namen",
     ),
     ("a file named {name} already exists in that folder", "in diesem Ordner gibt es bereits eine Datei mit dem Namen {name}"),
     ("the document is no longer open", "das Dokument ist nicht mehr geöffnet"),
     (
         "the file is open in another program, or you don't have permission",
-        "die Datei ist in einem anderen Programm geöffnet, oder Ihnen fehlt die Berechtigung",
+        "die Datei ist in einem anderen Programm geöffnet, oder dir fehlt die Berechtigung",
     ),
     ("the file is no longer where it was opened from", "die Datei ist nicht mehr dort, wo sie geöffnet wurde"),
     (
         "this drive can't rename the file safely: rename it in the file manager, then open it again",
-        "auf diesem Laufwerk lässt sich die Datei nicht sicher umbenennen: Benennen Sie sie im Dateimanager um und öffnen Sie sie dann erneut",
+        "auf diesem Laufwerk lässt sich die Datei nicht sicher umbenennen: Benenne sie im Dateimanager um und öffne sie dann erneut",
     ),
     ("the same file is open in another tab", "dieselbe Datei ist in einem anderen Tab geöffnet"),
     ("a document open in another tab saves under that name", "ein Dokument in einem anderen Tab wird unter diesem Namen gespeichert"),
@@ -652,34 +652,34 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("Earlier output was left out to keep the console small.", "Ältere Ausgaben wurden ausgelassen, damit die Konsole klein bleibt."),
     (
         "Couldn't rename {name}: the same file is open in another tab. Close that tab, then rename.",
-        "{name} konnte nicht umbenannt werden: Dieselbe Datei ist in einem anderen Tab geöffnet. Schließen Sie diesen Tab und benennen Sie die Datei dann um.",
+        "{name} konnte nicht umbenannt werden: Dieselbe Datei ist in einem anderen Tab geöffnet. Schließe diesen Tab und benenne die Datei dann um.",
     ),
     (
         "Couldn't rename {name}: a document open in another tab saves under that name. Close that tab or save it under another name, then rename.",
-        "{name} konnte nicht umbenannt werden: Ein Dokument in einem anderen Tab wird unter diesem Namen gespeichert. Schließen Sie diesen Tab oder speichern Sie das Dokument unter einem anderen Namen und benennen Sie die Datei dann um.",
+        "{name} konnte nicht umbenannt werden: Ein Dokument in einem anderen Tab wird unter diesem Namen gespeichert. Schließe diesen Tab oder speichere das Dokument unter einem anderen Namen und benenne die Datei dann um.",
     ),
     (
         "Couldn't save {name} as {file}: a document open in another tab saves under that name. Close that tab or choose another name.",
-        "{name} konnte nicht als {file} gespeichert werden: Ein Dokument in einem anderen Tab wird unter diesem Namen gespeichert. Schließen Sie diesen Tab oder wählen Sie einen anderen Namen.",
+        "{name} konnte nicht als {file} gespeichert werden: Ein Dokument in einem anderen Tab wird unter diesem Namen gespeichert. Schließe diesen Tab oder wähle einen anderen Namen.",
     ),
     (
         "This action can't run: mPDF no longer has its steps ({steps}). Edit it to add steps.",
-        "Diese Aktion kann nicht ausgeführt werden: mPDF hat ihre Schritte ({steps}) nicht mehr. Bearbeiten Sie sie, um Schritte hinzuzufügen.",
+        "Diese Aktion kann nicht ausgeführt werden: mPDF hat ihre Schritte ({steps}) nicht mehr. Bearbeite sie, um Schritte hinzuzufügen.",
     ),
     ("Steps mPDF no longer has were left out: {steps}.", "Schritte, die mPDF nicht mehr hat, wurden ausgelassen: {steps}."),
     ("Detect form fields", "Formularfelder erkennen"),
     ("{step} (removed from mPDF)", "{step} (aus mPDF entfernt)"),
     (
         "this file type can't be converted; use a PDF, a PNG, JPEG, TIFF or BMP image, or a .txt file",
-        "dieser Dateityp lässt sich nicht umwandeln; verwenden Sie ein PDF, ein PNG-, JPEG-, TIFF- oder BMP-Bild oder eine .txt-Datei",
+        "dieser Dateityp lässt sich nicht umwandeln; verwende ein PDF, ein PNG-, JPEG-, TIFF- oder BMP-Bild oder eine .txt-Datei",
     ),
     ("Couldn't use {name}: {why}", "{name} konnte nicht verwendet werden: {why}"),
-    ("{name}: use a PNG, JPEG, TIFF or BMP image", "{name}: Verwenden Sie ein PNG-, JPEG-, TIFF- oder BMP-Bild"),
+    ("{name}: use a PNG, JPEG, TIFF or BMP image", "{name}: Verwende ein PNG-, JPEG-, TIFF- oder BMP-Bild"),
     ("; skipped: {list}", "; übersprungen: {list}"),
     ("This action has no steps to run.", "Diese Aktion hat keine Schritte, die ausgeführt werden können."),
     (
         "Bates numbering was removed from mPDF; use page numbers such as <<1>> or <<Page 1 of n>> instead",
-        "Die Bates-Nummerierung wurde aus mPDF entfernt; verwenden Sie stattdessen Seitenzahlen wie <<1>> oder <<Page 1 of n>>",
+        "Die Bates-Nummerierung wurde aus mPDF entfernt; verwende stattdessen Seitenzahlen wie <<1>> oder <<Page 1 of n>>",
     ),
     ("Based on {name}, an open-source PDF application.", "Basiert auf {name}, einer Open-Source-PDF-Anwendung."),
     ("1 line", "1 Zeile"),
@@ -721,7 +721,7 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("An integer is outside the 32-bit range", "Eine ganze Zahl liegt außerhalb des 32-Bit-Bereichs"),
     (
         "Approve the signature on the device (for mSzafir: in CloudSigner's window and the mSzafir app)…",
-        "Geben Sie die Signatur auf dem Gerät frei (bei mSzafir: im Fenster von CloudSigner und in der mSzafir-App)…",
+        "Gib die Signatur auf dem Gerät frei (bei mSzafir: im Fenster von CloudSigner und in der mSzafir-App)…",
     ),
     ("Black and white (binarize)", "Schwarzweiß (binarisieren)"),
     ("Close menu", "Menü schließen"),
@@ -744,7 +744,7 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ),
     (
         "Extend the docked toolbar along the entire side. Choose a side above to enable.",
-        "Die angedockte Werkzeugleiste über die ganze Seite verlängern. Wählen Sie dazu oben eine Seite.",
+        "Die angedockte Werkzeugleiste über die ganze Seite verlängern. Wähle dazu oben eine Seite.",
     ),
     ("Float", "Schwebend"),
     ("Folder", "Ordner"),
@@ -822,7 +822,7 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ),
     (
         "PdfCraft's checks now find no problems for {level}. This is not a validator result. Save to keep the changes.",
-        "Die Prüfungen von PdfCraft finden für {level} jetzt keine Probleme mehr. Dies ist kein Ergebnis eines Validators. Speichern Sie, um die Änderungen zu behalten.",
+        "Die Prüfungen von PdfCraft finden für {level} jetzt keine Probleme mehr. Dies ist kein Ergebnis eines Validators. Speichere, um die Änderungen zu behalten.",
     ),
     ("Pixels", "Pixel"),
     ("Prepare grouped text", "Gruppierten Text vorbereiten"),
@@ -843,7 +843,7 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("Secured", "Gesichert"),
     (
         "Selects paper size and orientation from the printer driver. For paper tray, print quality or other driver defaults, use Properties…",
-        "Wählt Papierformat und Ausrichtung über den Druckertreiber. Für Papierfach, Druckqualität oder andere Treibervorgaben verwenden Sie Eigenschaften…",
+        "Wählt Papierformat und Ausrichtung über den Druckertreiber. Für Papierfach, Druckqualität oder andere Treibervorgaben verwende Eigenschaften…",
     ),
     (
         "Separation colour spaces named {} differ in their alternate space or tint transform",
@@ -899,11 +899,11 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ),
     (
         "The creep moves the innermost sheet's pages too far for this many pages. Reduce Creep.",
-        "Der Bundzuwachs verschiebt die Seiten des innersten Bogens bei so vielen Seiten zu weit. Verringern Sie den Bundzuwachs.",
+        "Der Bundzuwachs verschiebt die Seiten des innersten Bogens bei so vielen Seiten zu weit. Verringere den Bundzuwachs.",
     ),
     (
         "The document changed. Reopen Document Properties to edit the current version.",
-        "Das Dokument hat sich geändert. Öffnen Sie die Dokumenteigenschaften erneut, um die aktuelle Fassung zu bearbeiten.",
+        "Das Dokument hat sich geändert. Öffne die Dokumenteigenschaften erneut, um die aktuelle Fassung zu bearbeiten.",
     ),
     ("The file doesn't start with a %PDF-1.0 to %PDF-1.7 header line", "Die Datei beginnt nicht mit einer Kopfzeile %PDF-1.0 bis %PDF-1.7"),
     ("The file header isn't followed by a comment of four bytes above 127", "Auf die Dateikopfzeile folgt kein Kommentar aus vier Bytes über 127"),
@@ -913,7 +913,7 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ),
     ("The halftone for the colorant {} has no transfer function", "Das Raster für die Farbe {} hat keine Transferfunktion"),
     ("The rest are left out of this list.", "Die übrigen fehlen in dieser Liste."),
-    ("The reverse sides were cancelled: their document was closed.", "Die Rückseiten wurden abgebrochen: Ihr Dokument wurde geschlossen."),
+    ("The reverse sides were cancelled: their document was closed.", "Die Rückseiten wurden abgebrochen: ihr Dokument wurde geschlossen."),
     ("The scan was stopped: its document was closed.", "Der Scan wurde angehalten: Sein Dokument wurde geschlossen."),
     ("The search stopped unexpectedly.", "Die Suche wurde unerwartet beendet."),
     (
@@ -944,7 +944,7 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ),
     (
         "To print this large file, load all of it first with Load to edit.",
-        "Um diese große Datei zu drucken, laden Sie sie zuerst vollständig mit „Zum Bearbeiten laden“.",
+        "Um diese große Datei zu drucken, lade sie zuerst vollständig mit „Zum Bearbeiten laden“.",
     ),
     ("Too many windows for this document", "Zu viele Fenster für dieses Dokument"),
     ("Took too long to read", "Lesen dauerte zu lange"),
@@ -982,8 +982,8 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Darstellung: hayro (Bootstrap) · Oberfläche: egui · Symbole: Lucide (ISC) · Schriften: Inter, JetBrains Mono, Dancing Script (OFL)",
     ),
     ("of {count}", "von {count}"),
-    ("This PDF has pages 1 to {count}: choose one of them.", "Dieses PDF hat die Seiten 1 bis {count}: Wählen Sie eine davon."),
-    ("{name}: use a PDF, or a PNG, JPEG, TIFF or BMP image", "{name}: Verwenden Sie ein PDF oder ein PNG-, JPEG-, TIFF- oder BMP-Bild"),
+    ("This PDF has pages 1 to {count}: choose one of them.", "Dieses PDF hat die Seiten 1 bis {count}: Wähle eine davon."),
+    ("{name}: use a PDF, or a PNG, JPEG, TIFF or BMP image", "{name}: Verwende ein PDF oder ein PNG-, JPEG-, TIFF- oder BMP-Bild"),
     // A wording this fork renamed ([`RENAMED`]) in its earlier form, still a key of the Polish
     // catalog, which the German catalog never had.
     (
@@ -993,9 +993,9 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("Checking…", "Wird geprüft…"),
     (
         "The file couldn't be checked in the background. Please choose it again.",
-        "Die Datei konnte nicht im Hintergrund geprüft werden. Bitte wählen Sie sie erneut.",
+        "Die Datei konnte nicht im Hintergrund geprüft werden. Bitte wähle sie erneut.",
     ),
-    ("This PDF has no pages to use: choose another file.", "Dieses PDF hat keine verwendbaren Seiten: Wählen Sie eine andere Datei."),
+    ("This PDF has no pages to use: choose another file.", "Dieses PDF hat keine verwendbaren Seiten: Wähle eine andere Datei."),
     (
         "Another file dialog is still open. This one will open when it closes.",
         "Ein anderer Dateidialog ist noch geöffnet. Dieser öffnet sich, sobald er geschlossen ist.",
@@ -1008,7 +1008,7 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ),
     (
         "Part of the selected text is on a page whose text could not be read, so nothing was marked for redaction. Mark that page with a box instead.",
-        "Ein Teil des markierten Texts liegt auf einer Seite, deren Text nicht gelesen werden konnte, daher wurde nichts zum Schwärzen markiert. Markieren Sie diese Seite stattdessen mit einem Rahmen.",
+        "Ein Teil des markierten Texts liegt auf einer Seite, deren Text nicht gelesen werden konnte, daher wurde nichts zum Schwärzen markiert. Markiere diese Seite stattdessen mit einem Rahmen.",
     ),
     (
         "Signed and saved, but the form's postSign script couldn't finish: {e}",
@@ -1018,7 +1018,7 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "The form asks for the attached file {name}, which this document doesn't have.",
         "Das Formular verlangt die angehängte Datei {name}, die dieses Dokument nicht enthält.",
     ),
-    ("The image is marked for redaction. Apply it with Redact a PDF", "Das Bild ist zum Schwärzen markiert. Wenden Sie es mit „PDF schwärzen“ an"),
+    ("The image is marked for redaction. Apply it with Redact a PDF", "Das Bild ist zum Schwärzen markiert. Wende es mit „PDF schwärzen“ an"),
     ("Has JavaScript actions", "Hat JavaScript-Aktionen"),
     (
         "Bookmarks nested too deep to list could not be copied, so nothing was cut.",
@@ -1033,11 +1033,11 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("PDF/A and PDF/UA", "PDF/A und PDF/UA"),
     (
         "The document changed while the dialog was open, so nothing was changed. Open Page properties again to set the tab order.",
-        "Das Dokument hat sich geändert, während der Dialog geöffnet war, daher wurde nichts geändert. Öffnen Sie die Seiteneigenschaften erneut, um die Tab-Reihenfolge festzulegen.",
+        "Das Dokument hat sich geändert, während der Dialog geöffnet war, daher wurde nichts geändert. Öffne die Seiteneigenschaften erneut, um die Tab-Reihenfolge festzulegen.",
     ),
     (
         "The document changed while the dialog was open, so nothing was changed. Open the description editor again.",
-        "Das Dokument hat sich geändert, während der Dialog geöffnet war, daher wurde nichts geändert. Öffnen Sie den Beschreibungseditor erneut.",
+        "Das Dokument hat sich geändert, während der Dialog geöffnet war, daher wurde nichts geändert. Öffne den Beschreibungseditor erneut.",
     ),
     (
         "The document's XMP metadata held the redacted text and was removed.",
@@ -1065,16 +1065,21 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("Read mode ({key})", "Lesemodus ({key})"),
     // Save as non-editable PDF (`fixed_pdf_ui.rs`).
     ("Save as non-editable PDF…", "Als nicht bearbeitbares PDF speichern…"),
-    ("Save as non-editable PDF (300 DPI)", "Als nicht bearbeitbares PDF speichern (300 DPI)"),
     ("Save as non-editable PDF", "Nicht bearbeitbares PDF speichern"),
     (
-        "Every page is saved as a 300 DPI image so text, numbers, cover sheets and stamps cannot be edited or moved. The open document stays unchanged.",
-        "Jede Seite wird als 300-DPI-Bild gespeichert, damit Text, Zahlen, Deckblätter und Stempel nicht mehr bearbeitet oder verschoben werden können. Das geöffnete Dokument bleibt unverändert.",
+        "Every page is saved as a flat image so text, numbers, cover sheets and stamps cannot be edited or moved. The open document stays unchanged.",
+        "Jede Seite wird als flaches Bild gespeichert, damit Text, Zahlen, Deckblätter und Stempel nicht mehr bearbeitet oder verschoben werden können. Das geöffnete Dokument bleibt unverändert.",
     ),
+    (
+        "Comments are currently hidden and will not be included in the copy.",
+        "Kommentare sind derzeit ausgeblendet und werden nicht in die Kopie übernommen.",
+    ),
+    ("Standard (300 DPI — best sharpness)", "Standard (300 DPI – höchste Schärfe)"),
+    ("Compact (200 DPI — usually smaller file for portals)", "Kompakt (200 DPI – meist kleinere Datei für Portale)"),
     ("Also lock document permissions (permissions password)", "Zusätzlich mit Bearbeitungsschutz versehen (Berechtigungspasswort)"),
     (
-        "Not required — pages are already fixed as 300 DPI images. Some portals (e.g. banks, ELSTER) reject password-protected PDFs.",
-        "Nicht erforderlich – die Seiten sind bereits als 300-DPI-Bilder fixiert. Manche Portale (z. B. Banken, ELSTER) lehnen passwortgeschützte PDFs ab.",
+        "Not required — pages are already fixed as flat images. Some portals (e.g. banks, ELSTER) reject password-protected PDFs.",
+        "Nicht erforderlich – die Seiten sind bereits als flache Bilder fixiert. Manche Portale (z. B. Banken, ELSTER) lehnen passwortgeschützte PDFs ab.",
     ),
     ("Permissions password (optional)", "Berechtigungspasswort (optional)"),
     ("Leave empty for a random password", "Leer lassen für ein zufälliges Passwort"),
@@ -1084,25 +1089,43 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ),
     ("Creating non-editable PDF…", "Nicht bearbeitbares PDF wird erstellt…"),
     ("Creating non-editable PDF… {d} of {t}", "Nicht bearbeitbares PDF wird erstellt… {d} von {t}"),
+    ("Non-editable PDF cancelled", "Erstellung abgebrochen"),
     ("Saved non-editable PDF: {name} ({size})", "Nicht bearbeitbares PDF gespeichert: {name} ({size})"),
     ("Couldn't save non-editable PDF: {e}", "Nicht bearbeitbares PDF konnte nicht gespeichert werden: {e}"),
     (
         "Choose a new file name — overwriting an open document would replace the editable original.",
-        "Bitte wählen Sie einen neuen Dateinamen – das Überschreiben eines geöffneten Dokuments würde das bearbeitbare Original ersetzen.",
+        "Wähle einen neuen Dateinamen – das Überschreiben eines geöffneten Dokuments würde das bearbeitbare Original ersetzen.",
     ),
     (
         "A non-editable PDF is already being created. Wait for it to finish before starting another.",
-        "Ein nicht bearbeitbares PDF wird bereits erstellt. Bitte warten Sie, bis der Vorgang abgeschlossen ist.",
+        "Ein nicht bearbeitbares PDF wird bereits erstellt. Warte bitte, bis der Vorgang abgeschlossen ist.",
     ),
     (" — check pages {pages} (rendering warnings)", " – bitte Seiten {pages} prüfen (Darstellungshinweise)"),
     (
         "The target file changed while creating the non-editable PDF, so nothing was overwritten. Please save again.",
-        "Die Zieldatei wurde während der Erstellung geändert, daher wurde nichts überschrieben. Bitte speichern Sie erneut.",
+        "Die Zieldatei wurde während der Erstellung geändert, daher wurde nichts überschrieben. Bitte speichere erneut.",
     ),
     (
-        "A non-editable PDF is still being created — wait a moment before closing.",
-        "Ein nicht bearbeitbares PDF wird noch erstellt – bitte warten Sie einen Moment vor dem Schließen.",
+        "A non-editable PDF is still being created — wait a moment or cancel it before closing.",
+        "Ein nicht bearbeitbares PDF wird noch erstellt – warte kurz oder brich den Vorgang vor dem Schließen ab.",
     ),
+    ("Resolution must be between 72 and 600 DPI.", "Die Auflösung muss zwischen 72 und 600 DPI liegen."),
+    ("Image quality must be between 50 and 100.", "Die Bildqualität muss zwischen 50 und 100 liegen."),
+    ("Invalid permissions password: {e}", "Ungültiges Berechtigungspasswort: {e}"),
+    ("The document has no pages.", "Das Dokument hat keine Seiten."),
+    ("Page {page} could not be rendered: {e}", "Seite {page} konnte nicht gerendert werden: {e}"),
+    (
+        "Page {page} could not be rendered completely, so no file was written.",
+        "Seite {page} konnte nicht vollständig gerendert werden, daher wurde keine Datei gespeichert.",
+    ),
+    ("Page {page} has invalid page dimensions.", "Seite {page} hat ungültige Seitenmaße."),
+    ("Page {page} exceeds the maximum PDF page size.", "Seite {page} überschreitet die maximale PDF-Seitengröße."),
+    (
+        "The file exceeded the {limit} MiB limit at page {page}. Try Compact (200 DPI) or split the document.",
+        "Die Datei hat bei Seite {page} das Limit von {limit} MiB überschritten. Versuche es mit Kompakt (200 DPI) oder teile das Dokument auf.",
+    ),
+    ("Not enough memory to create the non-editable PDF.", "Nicht genügend Arbeitsspeicher zum Erstellen des nicht bearbeitbaren PDFs."),
+    ("Could not generate a secure random password.", "Es konnte kein sicheres zufälliges Passwort erzeugt werden."),
 ];
 
 /// This fork's German for plural wordings ([`trn`]) no catalog has as a plural: the English

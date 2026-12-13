@@ -10,7 +10,7 @@ mod clipboard;
 mod commands;
 mod control;
 mod files;
-mod frame;
+pub(crate) mod frame;
 mod input;
 mod keys;
 mod links;
@@ -821,6 +821,9 @@ impl PdfCraftApp {
     fn logic_unguarded(&mut self, ctx: &egui::Context) {
         #[cfg(test)]
         self.injected_panic(crate::frame_guard::FramePart::Logic);
+        if self.ctx.is_none() {
+            frame::register_ui_pass_tracker(ctx);
+        }
         self.ctx = Some(ctx.clone());
         // How the window is shown, for a save while it is minimized (`window_state`).
         let zoom = ctx.zoom_factor();
@@ -998,7 +1001,7 @@ impl PdfCraftApp {
             }
         }
         self.poll_export();
-        self.poll_fixed_pdf();
+        self.poll_fixed_pdf(false);
         self.auto_ocr_scanned_page();
         self.poll_ocr();
         self.poll_optimize();

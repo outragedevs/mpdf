@@ -127,7 +127,7 @@ pub(crate) fn buttons(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                 })
                 .and_then(|r| r.inner);
         }
-        if button(ui, "file-lock-2", FIXED_TINT, tl!("Save as non-editable PDF (300 DPI)")).clicked() {
+        if button(ui, "file-lock-2", FIXED_TINT, tl!("Save as non-editable PDF")).clicked() {
             save_fixed = true;
         }
     });

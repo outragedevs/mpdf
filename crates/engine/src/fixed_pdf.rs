@@ -1,21 +1,31 @@
 //! Build a clean, flat, non-editable raster PDF (`_fixiert.pdf`).
 //!
 //! Renders each displayed page of an [`ExportSource`] (respecting unsaved edits such as cover
-//! sheets, stamps, filled form fields, comments and visible layers) at the requested resolution
-//! (300 DPI by default) and assembles a brand-new PDF containing only one flat JPEG image per page
-//! at the original page dimensions in points—with no editable text, form fields, annotations,
-//! layers, JavaScript, embedded files, metadata or incremental history.
+//! sheets, stamps, filled form fields, visible markup and visible layers) at the requested
+//! resolution (300 DPI by default, or 200 DPI in Compact mode) and assembles a brand-new PDF
+//! containing only one flat raster image per page at the exact original physical page
+//! dimensions—with no editable text, form fields, annotations, layers, JavaScript, embedded files,
+//! metadata or incremental history.
 //!
-//! Pure grayscale pages are encoded as single-channel `DeviceGray` JPEGs while pages with colour
-//! (such as a blue cover sheet or red stamp) are encoded as `DeviceRGB` JPEGs. Optionally applies
-//! an AES-256 permissions lock (no open password, high-resolution printing allowed, editing and
-//! copying disallowed) using either a caller-supplied or randomly generated owner password.
+//! Per-page encoding chooses the smallest sharp representation automatically:
+//! - Pure 1-bit black-and-white pages → lossless 1-bit `DeviceGray` + `FlateDecode`.
+//! - Grayscale pages → lossless 8-bit `DeviceGray` + `FlateDecode` (PNG Up predictor) or
+//!   `DeviceGray` JPEG, whichever is smaller (text/table pages compress sharply & losslessly to a
+//!   fraction of JPEG size; noisy scans use JPEG).
+//! - Colour pages (such as a blue cover sheet or red stamp) → lossless `DeviceRGB` + `FlateDecode`
+//!   (PNG Up predictor) or 4:4:4 `DeviceRGB` JPEG (`jpeg_chroma_subsampling: false`, preventing
+//!   colour fringes around stamps and coloured text), whichever is smaller.
+//!
+//! Optionally applies an AES-256 permissions lock (no open password, high-resolution printing
+//! allowed, editing and copying disallowed) using either a caller-supplied or randomly generated
+//! owner password.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use pdfcraft_cos::{Algorithm, Dict, Document, NewEncryption, Object, SaveOptions, Stream, write_full};
@@ -26,7 +36,10 @@ use crate::{Changes, Printing, Protection};
 
 /// Default resolution for non-editable PDFs: 300 DPI keeps fine numbers and stamps sharp.
 pub const DEFAULT_FIXED_DPI: f64 = 300.0;
-/// Default JPEG quality (1–100): high clarity on text/tables with compact file sizes.
+/// Compact resolution preset: 200 DPI yields smaller files for bank/ELSTER upload limits while
+/// keeping financial tables and stamps clearly legible.
+pub const COMPACT_FIXED_DPI: f64 = 200.0;
+/// Default JPEG quality (1–100) when JPEG beats lossless FlateDecode (e.g. photographic scans).
 pub const DEFAULT_FIXED_JPEG_QUALITY: u8 = 88;
 /// Suffix appended before `.pdf` for the suggested output file name.
 pub const FIXED_PDF_SUFFIX: &str = "_fixiert";
@@ -37,15 +50,78 @@ const MIN_QUALITY: u8 = 50;
 const MAX_QUALITY: u8 = 100;
 /// Cap concurrent workers so multi-user RDS hosts stay within modest CPU and RAM budgets.
 const MAX_WORKERS: usize = 4;
-/// Approximate working-memory cap across parallel page workers (512 MiB).
-const WORKER_MEMORY_BUDGET: f64 = 512.0 * 1024.0 * 1024.0;
-/// Cumulative cap on accumulated page image bytes before serialization (512 MiB, matching
-/// `spooler::MAX_FLATTENED_BYTES`), preventing OOM on huge or hostile documents.
-const MAX_FIXED_PDF_BYTES: usize = 512 << 20;
+/// Approximate working-memory cap across parallel page workers (256 MiB).
+const WORKER_MEMORY_BUDGET: f64 = 256.0 * 1024.0 * 1024.0;
+/// Largest uncompressed 8-bit grayscale or RGB buffer (48 MiB) on which we attempt a lossless
+/// Flate + PNG-Up trial alongside JPEG. Covers A4 300 DPI RGB (~26 MiB) and A3 300 DPI gray
+/// (~17 MiB) while preventing giant 20–64 MP colour rasters from allocating hundreds of MiB of
+/// Flate scratch before choosing JPEG.
+const MAX_FLATE_TRY_BYTES: usize = 48 << 20;
+/// Conservative per-worker peak scratch memory per pixel (bytes):
+/// RGBA (4) is dropped before Flate runs, leaving RGB (3) + PNG-Up scratch (3) + worst-case
+/// incompressible Flate output (~3.1) plus deflate/Vec overhead (~1.9).
+const WORKER_BYTES_PER_PIXEL: f64 = 11.0;
+/// Cumulative cap on accumulated encoded page image bytes before serialization (200 MiB).
+/// Keeping encoded streams ≤ 200 MiB bounds peak memory during `write_full` + optional AES-256
+/// encryption to roughly ~500–600 MiB on multi-user RDS hosts while still fitting hundreds of
+/// dense 300 DPI pages.
+const MAX_FIXED_PDF_BYTES: usize = 200 << 20;
 /// ISO 32000-2 Annex C largest default user-space page side (14,400 units).
 const MAX_PAGE_SIDE: f64 = 14_400.0;
 /// ISO 32000-2 Annex C largest `/UserUnit` multiplier.
 const MAX_USER_UNIT: f64 = 75_000.0;
+
+/// Structured errors returned by [`build_fixed_pdf`] and [`validate_options`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FixedPdfError {
+    InvalidDpi,
+    InvalidQuality,
+    InvalidPassword(String),
+    NoPages,
+    Cancelled,
+    RenderPage { page: usize, detail: String },
+    ContentTruncated { page: usize },
+    InvalidDimensions { page: usize },
+    DimensionsTooLarge { page: usize },
+    SizeLimitExceeded { limit_mib: usize, page: usize },
+    OutOfMemory,
+    NoRandomness,
+    Encode(String),
+    Pdf(String),
+}
+
+impl FixedPdfError {
+    /// Whether this error represents invalid caller arguments (maps to `InvalidArgs` in CLI/MCP).
+    pub fn is_invalid_args(&self) -> bool {
+        matches!(self, Self::InvalidDpi | Self::InvalidQuality | Self::InvalidPassword(_))
+    }
+}
+
+impl fmt::Display for FixedPdfError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidDpi => write!(f, "DPI must be finite and between {MIN_DPI:.0} and {MAX_DPI:.0}"),
+            Self::InvalidQuality => write!(f, "JPEG quality must be between {MIN_QUALITY} and {MAX_QUALITY}"),
+            Self::InvalidPassword(detail) => write!(f, "{detail}"),
+            Self::NoPages => write!(f, "the document has no pages"),
+            Self::Cancelled => write!(f, "cancelled"),
+            Self::RenderPage { page, detail } => write!(f, "page {page}: {detail}"),
+            Self::ContentTruncated { page } => {
+                write!(f, "page {page}: content was truncated while rendering; cannot produce a complete non-editable PDF")
+            }
+            Self::InvalidDimensions { page } => write!(f, "page {page}: invalid physical dimensions"),
+            Self::DimensionsTooLarge { page } => write!(f, "page {page}: physical dimensions exceed PDF limits"),
+            Self::SizeLimitExceeded { limit_mib, page } => {
+                write!(f, "output exceeds the {limit_mib} MiB limit (stopped at page {page})")
+            }
+            Self::OutOfMemory => write!(f, "not enough memory to encode page image"),
+            Self::NoRandomness => write!(f, "no secure randomness available"),
+            Self::Encode(detail) | Self::Pdf(detail) => write!(f, "{detail}"),
+        }
+    }
+}
+
+impl std::error::Error for FixedPdfError {}
 
 /// Options controlling [`build_fixed_pdf`].
 #[derive(Clone, PartialEq)]
@@ -68,9 +144,9 @@ impl Default for FixedPdfOptions {
     }
 }
 
-impl std::fmt::Debug for FixedPdfOptions {
+impl fmt::Debug for FixedPdfOptions {
     // Never log passwords.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FixedPdfOptions")
             .field("dpi", &self.dpi)
             .field("jpeg_quality", &self.jpeg_quality)
@@ -138,6 +214,28 @@ pub fn same_destination(a: &Path, b: &Path) -> bool {
     false
 }
 
+/// Encoded image payload for one page.
+enum PageImage {
+    /// Lossless 1-bit `DeviceGray` stream encoded with `FlateDecode`.
+    BilevelFlate(Vec<u8>),
+    /// Lossless 8-bit `DeviceGray` stream encoded with `FlateDecode` + PNG Up predictor (`/Predictor 12`).
+    GrayFlateUp(Vec<u8>),
+    /// Lossy 8-bit `DeviceGray` stream encoded with `DCTDecode`.
+    GrayJpeg(Vec<u8>),
+    /// Lossless 8-bit `DeviceRGB` stream encoded with `FlateDecode` + PNG Up predictor (`/Predictor 12`).
+    RgbFlateUp(Vec<u8>),
+    /// Lossy 8-bit `DeviceRGB` stream encoded with 4:4:4 `DCTDecode` (no chroma subsampling).
+    RgbJpeg(Vec<u8>),
+}
+
+impl PageImage {
+    fn encoded_len(&self) -> usize {
+        match self {
+            Self::BilevelFlate(b) | Self::GrayFlateUp(b) | Self::GrayJpeg(b) | Self::RgbFlateUp(b) | Self::RgbJpeg(b) => b.len(),
+        }
+    }
+}
+
 /// Encoded page image ready to embed into the output PDF.
 struct EncodedPage {
     width_px: u32,
@@ -145,8 +243,7 @@ struct EncodedPage {
     box_w: f64,
     box_h: f64,
     user_unit: f64,
-    grayscale: bool,
-    jpeg: Vec<u8>,
+    image: PageImage,
     warnings: Vec<RenderWarning>,
 }
 
@@ -164,18 +261,18 @@ impl Drop for StopWorkers<'_> {
 }
 
 /// Validate [`FixedPdfOptions`] before launching a background render.
-pub fn validate_options(opts: &FixedPdfOptions) -> Result<(), String> {
+pub fn validate_options(opts: &FixedPdfOptions) -> Result<(), FixedPdfError> {
     if !opts.dpi.is_finite() || !(MIN_DPI..=MAX_DPI).contains(&opts.dpi) {
-        return Err(format!("DPI must be finite and between {MIN_DPI:.0} and {MAX_DPI:.0}"));
+        return Err(FixedPdfError::InvalidDpi);
     }
     if !(MIN_QUALITY..=MAX_QUALITY).contains(&opts.jpeg_quality) {
-        return Err(format!("JPEG quality must be between {MIN_QUALITY} and {MAX_QUALITY}"));
+        return Err(FixedPdfError::InvalidQuality);
     }
     if opts.lock_permissions
         && let Some(pw) = opts.permissions_password.as_deref().filter(|s| !s.is_empty())
     {
         let prot = permissions_protection(pw.to_string());
-        prot.validate().map_err(|e| e.to_string())?;
+        prot.validate().map_err(|e| FixedPdfError::InvalidPassword(e.to_string()))?;
     }
     Ok(())
 }
@@ -193,11 +290,11 @@ fn permissions_protection(owner_password: String) -> Protection {
     }
 }
 
-fn random_entropy() -> Result<[u8; 32], String> {
+fn random_entropy() -> Result<[u8; 32], FixedPdfError> {
     let mut out = [0u8; 32];
-    getrandom::fill(&mut out).map_err(|e| format!("no secure randomness available: {e}"))?;
+    getrandom::fill(&mut out).map_err(|_| FixedPdfError::NoRandomness)?;
     if out == [0u8; 32] {
-        return Err("no secure randomness available".into());
+        return Err(FixedPdfError::NoRandomness);
     }
     Ok(out)
 }
@@ -211,7 +308,7 @@ fn effective_dpi(size: Option<&(f32, f32)>, dpi: f64) -> f64 {
     }
 }
 
-fn page_geometry(page: usize, size: Option<&(f32, f32)>, px_w: u32, px_h: u32, used_dpi: f64) -> Result<(f64, f64, f64), String> {
+fn page_geometry(page: usize, size: Option<&(f32, f32)>, px_w: u32, px_h: u32, used_dpi: f64) -> Result<(f64, f64, f64), FixedPdfError> {
     let (w, h) = match size {
         Some(&(w, h)) if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 => (f64::from(w), f64::from(h)),
         _ => {
@@ -222,74 +319,241 @@ fn page_geometry(page: usize, size: Option<&(f32, f32)>, px_w: u32, px_h: u32, u
     let max_side = w.max(h);
     let user_unit = if max_side > MAX_PAGE_SIDE { (max_side / MAX_PAGE_SIDE).ceil() } else { 1.0 };
     if user_unit > MAX_USER_UNIT {
-        return Err(format!("page {}: physical dimensions ({w:.0}×{h:.0} pt) exceed PDF limits", page + 1));
+        return Err(FixedPdfError::DimensionsTooLarge { page: page + 1 });
     }
     let box_w = w / user_unit;
     let box_h = h / user_unit;
     if !box_w.is_finite() || !box_h.is_finite() || box_w <= 0.0 || box_h <= 0.0 {
-        return Err(format!("page {}: invalid physical dimensions ({w:.3}×{h:.3} pt)", page + 1));
+        return Err(FixedPdfError::InvalidDimensions { page: page + 1 });
     }
     Ok((box_w, box_h, user_unit))
 }
 
-fn encode_page_jpeg(width: u32, height: u32, premultiplied: &[u8], quality: u8, dpi: f64) -> Result<(bool, Vec<u8>), String> {
-    if width == 0 || height == 0 {
-        return Err(format!("a {width}×{height} raster has no pixels"));
+/// Apply PNG Up row prediction (filter byte `2`, ISO 32000-2 §7.4.4.4 `/Predictor 12`) and
+/// Flate-compress `raw` (`height` rows of `row_bytes` each).
+fn encode_flate_png_up(raw: &[u8], row_bytes: usize, height: usize) -> Result<Vec<u8>, FixedPdfError> {
+    let stride = row_bytes.checked_add(1).ok_or(FixedPdfError::OutOfMemory)?;
+    let pred_len = stride.checked_mul(height).ok_or(FixedPdfError::OutOfMemory)?;
+    let mut predicted = Vec::new();
+    predicted.try_reserve_exact(pred_len).map_err(|_| FixedPdfError::OutOfMemory)?;
+    let mut prev: &[u8] = &[];
+    for y in 0..height {
+        let start = y * row_bytes;
+        let Some(row) = raw.get(start..start + row_bytes) else {
+            return Err(FixedPdfError::Encode("raster row out of bounds".into()));
+        };
+        predicted.push(2); // PNG Up filter
+        if prev.is_empty() {
+            predicted.extend_from_slice(row);
+        } else {
+            for (&cur, &up) in row.iter().zip(prev.iter()) {
+                predicted.push(cur.wrapping_sub(up));
+            }
+        }
+        prev = row;
     }
-    let expected = usize::try_from(width).ok().zip(usize::try_from(height).ok()).and_then(|(w, h)| w.checked_mul(h)?.checked_mul(4));
-    match expected {
-        Some(n) if n == premultiplied.len() => {}
-        Some(n) => return Err(format!("a {width}×{height} raster is {n} bytes of RGBA, got {}", premultiplied.len())),
-        None => return Err(format!("a {width}×{height} raster is too large")),
+    let stream = Stream::flate(Dict::new(), &predicted);
+    drop(predicted);
+    Ok(stream.raw.to_vec())
+}
+
+/// Pack a pure binary (0 or 255) grayscale buffer into 1-bit MSB-first rows and Flate-compress.
+fn encode_bilevel_flate(gray: &[u8], width: usize, height: usize) -> Result<Vec<u8>, FixedPdfError> {
+    let row_bytes = width.div_ceil(8);
+    let total = row_bytes.checked_mul(height).ok_or(FixedPdfError::OutOfMemory)?;
+    let mut packed = Vec::new();
+    packed.try_reserve_exact(total).map_err(|_| FixedPdfError::OutOfMemory)?;
+    for y in 0..height {
+        let row_start = y * width;
+        let Some(row) = gray.get(row_start..row_start + width) else {
+            return Err(FixedPdfError::Encode("bilevel row out of bounds".into()));
+        };
+        for chunk in row.chunks(8) {
+            let mut byte = 0u8;
+            for (bit, &px) in chunk.iter().enumerate() {
+                if px != 0 {
+                    byte |= 1u8 << (7 - bit);
+                }
+            }
+            packed.push(byte);
+        }
+    }
+    let stream = Stream::flate(Dict::new(), &packed);
+    drop(packed);
+    Ok(stream.raw.to_vec())
+}
+
+/// Fast compressibility pre-check before allocating full-page PNG-Up / Flate buffers.
+///
+/// Applies PNG-Up prediction to up to 16 evenly spaced rows (at most ~256 KiB of raw bytes) and
+/// Flate-compresses only that small sample (~1 ms). Digital pages — including smooth gradients,
+/// text, tables, cover sheets and stamps — compress well below 50% of raw size, whereas noisy
+/// camera/scanner rasters stay near 100% and skip the >1 s full-page Flate trial.
+fn should_try_flate(raw: &[u8], row_bytes: usize, height: usize) -> bool {
+    if raw.len() > MAX_FLATE_TRY_BYTES || row_bytes == 0 {
+        return false;
+    }
+    if height < 2 {
+        return true;
+    }
+    let max_sample_rows = (256 * 1024 / row_bytes).clamp(2, 16);
+    let samples = max_sample_rows.min(height - 1);
+    let step = ((height - 1) / samples).max(1);
+    let Some(sample_cap) = samples.checked_mul(row_bytes) else {
+        return false;
+    };
+    let mut sample = Vec::new();
+    if sample.try_reserve_exact(sample_cap).is_err() {
+        return false;
+    }
+    for i in 0..samples {
+        let y = (i * step + 1).min(height - 1);
+        let Some(cur) = raw.get(y * row_bytes..(y + 1) * row_bytes) else { break };
+        let Some(up) = raw.get((y - 1) * row_bytes..y * row_bytes) else { break };
+        for (&a, &b) in cur.iter().zip(up.iter()) {
+            sample.push(a.wrapping_sub(b));
+        }
+    }
+    if sample.is_empty() {
+        return false;
+    }
+    let compressed = Stream::flate(Dict::new(), &sample);
+    compressed.raw.len().saturating_mul(2) <= sample.len()
+}
+
+fn encode_page_image(
+    width: u32,
+    height: u32,
+    premultiplied: impl std::ops::Deref<Target = [u8]>,
+    quality: u8,
+    dpi: f64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<PageImage, FixedPdfError> {
+    if width == 0 || height == 0 {
+        return Err(FixedPdfError::Encode(format!("a {width}×{height} raster has no pixels")));
+    }
+    let w = usize::try_from(width).map_err(|_| FixedPdfError::OutOfMemory)?;
+    let h = usize::try_from(height).map_err(|_| FixedPdfError::OutOfMemory)?;
+    let expected = w.checked_mul(h).and_then(|n| n.checked_mul(4)).ok_or(FixedPdfError::OutOfMemory)?;
+    if expected != premultiplied.len() {
+        return Err(FixedPdfError::Encode(format!("a {width}×{height} raster is {expected} bytes of RGBA, got {}", premultiplied.len())));
     }
     let pixels = premultiplied.as_chunks::<4>().0;
-    let is_gray = pixels.iter().all(|p| p[0] == p[1] && p[1] == p[2]);
-    let (layout, data) = if is_gray {
+    let mut is_gray = true;
+    let mut is_binary = true;
+    for p in pixels {
+        let k = 255 - p[3];
+        let r = p[0].saturating_add(k);
+        let g = p[1].saturating_add(k);
+        let b = p[2].saturating_add(k);
+        if r != g || g != b {
+            is_gray = false;
+            is_binary = false;
+            break;
+        }
+        if r != 0 && r != 255 {
+            is_binary = false;
+        }
+    }
+
+    let d = dpi.round() as f32;
+    if is_gray {
         let mut gray = Vec::new();
-        gray.try_reserve_exact(pixels.len()).map_err(|_| "not enough memory to encode page image".to_string())?;
+        gray.try_reserve_exact(pixels.len()).map_err(|_| FixedPdfError::OutOfMemory)?;
         for p in pixels {
             let k = 255 - p[3];
             gray.push(p[0].saturating_add(k));
         }
-        (craft_image_codecs::ChannelLayout::Gray, gray)
+        // Release the 4 B/px RGBA raster before allocating PNG-Up / Flate / JPEG buffers.
+        drop(premultiplied);
+        if is_binary {
+            return Ok(PageImage::BilevelFlate(encode_bilevel_flate(&gray, w, h)?));
+        }
+        // Try lossless Flate + PNG Up when the page looks digitally compressible and fits within
+        // MAX_FLATE_TRY_BYTES: digital text/table pages compress sharply and losslessly to a
+        // fraction of JPEG size, while noisy scans skip the expensive Flate pass immediately.
+        let flate = if should_try_flate(&gray, w, h) { Some(encode_flate_png_up(&gray, w, h)?) } else { None };
+        if cancelled() {
+            return Err(FixedPdfError::Cancelled);
+        }
+        let mut img = craft_image_codecs::Image::from_u8(width, height, craft_image_codecs::ChannelLayout::Gray, gray)
+            .map_err(|e| FixedPdfError::Encode(e.to_string()))?;
+        img.meta.dpi = Some((d, d));
+        let opts = craft_image_codecs::EncodeOptions {
+            jpeg_quality: quality.clamp(1, 100),
+            jpeg_chroma_subsampling: false,
+            embed_metadata: false,
+            ..Default::default()
+        };
+        let jpeg = craft_image_codecs::encode(&img, craft_image_codecs::Format::Jpeg, &opts).map_err(|e| FixedPdfError::Encode(e.to_string()))?;
+        match flate {
+            Some(f) if f.len() <= jpeg.len() => Ok(PageImage::GrayFlateUp(f)),
+            _ => Ok(PageImage::GrayJpeg(jpeg)),
+        }
     } else {
-        let rgb_len = pixels.len().checked_mul(3).ok_or_else(|| "page image too large".to_string())?;
+        let rgb_len = pixels.len().checked_mul(3).ok_or(FixedPdfError::OutOfMemory)?;
         let mut rgb = Vec::new();
-        rgb.try_reserve_exact(rgb_len).map_err(|_| "not enough memory to encode page image".to_string())?;
+        rgb.try_reserve_exact(rgb_len).map_err(|_| FixedPdfError::OutOfMemory)?;
         for p in pixels {
             let k = 255 - p[3];
             rgb.push(p[0].saturating_add(k));
             rgb.push(p[1].saturating_add(k));
             rgb.push(p[2].saturating_add(k));
         }
-        (craft_image_codecs::ChannelLayout::Rgb, rgb)
-    };
-    let mut img = craft_image_codecs::Image::from_u8(width, height, layout, data).map_err(|e| e.to_string())?;
-    let d = dpi.round() as f32;
-    img.meta.dpi = Some((d, d));
-    let opts = craft_image_codecs::EncodeOptions { jpeg_quality: quality.clamp(1, 100), embed_metadata: false, ..Default::default() };
-    let jpeg = craft_image_codecs::encode(&img, craft_image_codecs::Format::Jpeg, &opts).map_err(|e| e.to_string())?;
-    Ok((is_gray, jpeg))
+        // Release the 4 B/px RGBA raster before allocating PNG-Up / Flate / JPEG buffers.
+        drop(premultiplied);
+        // For coloured pages (e.g. cover sheets or red stamps on white text pages), compare
+        // lossless RGB Flate (PNG Up) against 4:4:4 JPEG (no chroma subsampling so coloured text
+        // and red stamps stay fringe-free) when within MAX_FLATE_TRY_BYTES, and pick whichever
+        // is smaller.
+        let row_bytes = w.checked_mul(3).ok_or(FixedPdfError::OutOfMemory)?;
+        let flate = if should_try_flate(&rgb, row_bytes, h) { Some(encode_flate_png_up(&rgb, row_bytes, h)?) } else { None };
+        if cancelled() {
+            return Err(FixedPdfError::Cancelled);
+        }
+        let mut img = craft_image_codecs::Image::from_u8(width, height, craft_image_codecs::ChannelLayout::Rgb, rgb)
+            .map_err(|e| FixedPdfError::Encode(e.to_string()))?;
+        img.meta.dpi = Some((d, d));
+        let opts = craft_image_codecs::EncodeOptions {
+            jpeg_quality: quality.clamp(1, 100),
+            jpeg_chroma_subsampling: false,
+            embed_metadata: false,
+            ..Default::default()
+        };
+        let jpeg = craft_image_codecs::encode(&img, craft_image_codecs::Format::Jpeg, &opts).map_err(|e| FixedPdfError::Encode(e.to_string()))?;
+        match flate {
+            Some(f) if f.len() <= jpeg.len() => Ok(PageImage::RgbFlateUp(f)),
+            _ => Ok(PageImage::RgbJpeg(jpeg)),
+        }
+    }
 }
 
 fn render_and_encode(
     renderer: &mut PageRenderer,
     page: usize,
     size: Option<&(f32, f32)>,
-    dpi: f64,
     used_dpi: f64,
-    quality: u8,
-) -> Result<EncodedPage, String> {
-    let r = renderer.render(RenderRequest { page, scale: (dpi / 72.0) as f32, ..Default::default() });
+    opts: &FixedPdfOptions,
+    cancel: Option<&Arc<AtomicBool>>,
+    stop: Option<&AtomicBool>,
+) -> Result<EncodedPage, FixedPdfError> {
+    let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) || stop.is_some_and(|s| s.load(Ordering::Relaxed));
+    if cancelled() {
+        return Err(FixedPdfError::Cancelled);
+    }
+    let r = renderer.render_cancelable(RenderRequest { page, scale: (opts.dpi / 72.0) as f32, ..Default::default() }, cancel.cloned());
+    if cancelled() {
+        return Err(FixedPdfError::Cancelled);
+    }
     if let Some(e) = r.error {
-        return Err(format!("page {}: {e}", page + 1));
+        return Err(FixedPdfError::RenderPage { page: page + 1, detail: e });
     }
     if r.warnings.contains(&RenderWarning::ContentTruncated) {
-        return Err(format!("page {}: content was truncated while rendering; cannot produce a complete non-editable PDF", page + 1));
+        return Err(FixedPdfError::ContentTruncated { page: page + 1 });
     }
-    let (grayscale, jpeg) = encode_page_jpeg(r.width, r.height, &r.rgba, quality, used_dpi)?;
+    let image = encode_page_image(r.width, r.height, r.rgba, opts.jpeg_quality, used_dpi, &cancelled)?;
     let (box_w, box_h, user_unit) = page_geometry(page, size, r.width, r.height, used_dpi)?;
-    Ok(EncodedPage { width_px: r.width, height_px: r.height, box_w, box_h, user_unit, grayscale, jpeg, warnings: r.warnings })
+    Ok(EncodedPage { width_px: r.width, height_px: r.height, box_w, box_h, user_unit, image, warnings: r.warnings })
 }
 
 fn choose_workers(src: &ExportSource, dpi: f64) -> usize {
@@ -297,17 +561,26 @@ fn choose_workers(src: &ExportSource, dpi: f64) -> usize {
         return 1;
     }
     let cores = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get).min(MAX_WORKERS);
-    // Estimate per-worker peak memory (RGBA + RGB + JPEG buffer ~ 8 bytes/pixel).
+    // Estimate per-worker peak memory including RGB, PNG-Up scratch and Flate output buffers.
     let largest = src
         .sizes
         .iter()
         .map(|&(w, h)| {
             let s = f64::from(pdfcraft_render::effective_scale(w, h, (dpi / 72.0) as f32));
-            (f64::from(w) * s).ceil() * (f64::from(h) * s).ceil() * 8.0
+            (f64::from(w) * s).ceil() * (f64::from(h) * s).ceil() * WORKER_BYTES_PER_PIXEL
         })
         .fold(0.0, f64::max);
     let by_memory = if largest > 0.0 { (WORKER_MEMORY_BUDGET / largest) as usize } else { cores };
     cores.min(by_memory).min(src.pages).max(1)
+}
+
+fn png_up_decode_parms(colors: i64, width_px: u32) -> Object {
+    let mut parms = Dict::new();
+    parms.set(b"Predictor".to_vec(), Object::Int(12));
+    parms.set(b"Colors".to_vec(), Object::Int(colors));
+    parms.set(b"BitsPerComponent".to_vec(), Object::Int(8));
+    parms.set(b"Columns".to_vec(), Object::Int(i64::from(width_px)));
+    Object::Dict(parms)
 }
 
 fn append_page(doc: &mut Document, tree: pdfcraft_cos::ObjRef, kids: &mut Vec<Object>, p: EncodedPage) {
@@ -316,10 +589,41 @@ fn append_page(doc: &mut Document, tree: pdfcraft_cos::ObjRef, kids: &mut Vec<Ob
     img_dict.set(b"Subtype".to_vec(), Object::name("Image"));
     img_dict.set(b"Width".to_vec(), Object::Int(i64::from(p.width_px)));
     img_dict.set(b"Height".to_vec(), Object::Int(i64::from(p.height_px)));
-    img_dict.set(b"ColorSpace".to_vec(), Object::name(if p.grayscale { "DeviceGray" } else { "DeviceRGB" }));
-    img_dict.set(b"BitsPerComponent".to_vec(), Object::Int(8));
-    img_dict.set(b"Filter".to_vec(), Object::name("DCTDecode"));
-    let img_ref = doc.add(Object::Stream(Stream::from_raw(img_dict, p.jpeg)));
+    let raw_stream = match p.image {
+        PageImage::BilevelFlate(data) => {
+            img_dict.set(b"ColorSpace".to_vec(), Object::name("DeviceGray"));
+            img_dict.set(b"BitsPerComponent".to_vec(), Object::Int(1));
+            img_dict.set(b"Filter".to_vec(), Object::name("FlateDecode"));
+            data
+        }
+        PageImage::GrayFlateUp(data) => {
+            img_dict.set(b"ColorSpace".to_vec(), Object::name("DeviceGray"));
+            img_dict.set(b"BitsPerComponent".to_vec(), Object::Int(8));
+            img_dict.set(b"Filter".to_vec(), Object::name("FlateDecode"));
+            img_dict.set(b"DecodeParms".to_vec(), png_up_decode_parms(1, p.width_px));
+            data
+        }
+        PageImage::GrayJpeg(data) => {
+            img_dict.set(b"ColorSpace".to_vec(), Object::name("DeviceGray"));
+            img_dict.set(b"BitsPerComponent".to_vec(), Object::Int(8));
+            img_dict.set(b"Filter".to_vec(), Object::name("DCTDecode"));
+            data
+        }
+        PageImage::RgbFlateUp(data) => {
+            img_dict.set(b"ColorSpace".to_vec(), Object::name("DeviceRGB"));
+            img_dict.set(b"BitsPerComponent".to_vec(), Object::Int(8));
+            img_dict.set(b"Filter".to_vec(), Object::name("FlateDecode"));
+            img_dict.set(b"DecodeParms".to_vec(), png_up_decode_parms(3, p.width_px));
+            data
+        }
+        PageImage::RgbJpeg(data) => {
+            img_dict.set(b"ColorSpace".to_vec(), Object::name("DeviceRGB"));
+            img_dict.set(b"BitsPerComponent".to_vec(), Object::Int(8));
+            img_dict.set(b"Filter".to_vec(), Object::name("DCTDecode"));
+            data
+        }
+    };
+    let img_ref = doc.add(Object::Stream(Stream::from_raw(img_dict, raw_stream)));
 
     let mut xobj = Dict::new();
     xobj.set(b"Im0".to_vec(), Object::Ref(img_ref));
@@ -344,16 +648,26 @@ fn append_page(doc: &mut Document, tree: pdfcraft_cos::ObjRef, kids: &mut Vec<Ob
 /// Render every page of `src` and build a clean, flat, non-editable PDF.
 ///
 /// Calls `on_page(done, total)` after each page is embedded. If `cancel` becomes `true`, aborts
-/// cleanly and returns `Err("cancelled")`.
+/// cleanly and returns `Err(FixedPdfError::Cancelled)`.
 pub fn build_fixed_pdf(
     src: ExportSource,
     opts: &FixedPdfOptions,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&Arc<AtomicBool>>,
+    on_page: impl FnMut(usize, usize),
+) -> Result<FixedPdfResult, FixedPdfError> {
+    build_fixed_pdf_with_limit(src, opts, cancel, MAX_FIXED_PDF_BYTES, on_page)
+}
+
+fn build_fixed_pdf_with_limit(
+    src: ExportSource,
+    opts: &FixedPdfOptions,
+    cancel: Option<&Arc<AtomicBool>>,
+    max_output_bytes: usize,
     mut on_page: impl FnMut(usize, usize),
-) -> Result<FixedPdfResult, String> {
+) -> Result<FixedPdfResult, FixedPdfError> {
     validate_options(opts)?;
     if src.pages == 0 {
-        return Err("the document has no pages".into());
+        return Err(FixedPdfError::NoPages);
     }
     let total = src.pages;
     let used_dpis: Vec<f64> = (0..total).map(|p| effective_dpi(src.sizes.get(p), opts.dpi)).collect();
@@ -370,15 +684,16 @@ pub fn build_fixed_pdf(
     let tree = doc
         .root()
         .and_then(|r| doc.get(r).as_dict().and_then(|d| d.reference(b"Pages")))
-        .ok_or_else(|| "the new document has no page tree".to_string())?;
+        .ok_or_else(|| FixedPdfError::Pdf("the new document has no page tree".into()))?;
     let mut kids = Vec::new();
-    kids.try_reserve_exact(total).map_err(|_| "not enough memory for page list".to_string())?;
+    kids.try_reserve_exact(total).map_err(|_| FixedPdfError::OutOfMemory)?;
     let mut warnings = Vec::new();
     let mut accumulated_bytes = 0usize;
-    let check_budget = |accumulated: &mut usize, added: usize, page: usize| -> Result<(), String> {
+    let limit_mib = (max_output_bytes >> 20).max(1);
+    let check_budget = |accumulated: &mut usize, added: usize, page: usize| -> Result<(), FixedPdfError> {
         let next = accumulated.checked_add(added);
-        if next.is_none_or(|n| n > MAX_FIXED_PDF_BYTES) {
-            return Err(format!("output exceeds the {} MiB limit (stopped at page {})", MAX_FIXED_PDF_BYTES >> 20, page + 1));
+        if next.is_none_or(|n| n > max_output_bytes) {
+            return Err(FixedPdfError::SizeLimitExceeded { limit_mib, page: page + 1 });
         }
         if let Some(n) = next {
             *accumulated = n;
@@ -386,11 +701,11 @@ pub fn build_fixed_pdf(
         Ok(())
     };
 
-    // Display-only view settings (reading colours, Hide all comments, transparent overlay mode)
-    // must never alter or omit content from the exported document.
+    // Display-only view settings (accessibility reading colours, transparent overlay mode) must
+    // not alter the exported page, while `hide_comments` is preserved so comments the user chose
+    // to hide in the view are never leaked into the flat copy.
     let mut render_config = src.config.clone();
     render_config.reading_colors = pdfcraft_render::ReadingColors::default();
-    render_config.hide_comments = false;
     render_config.transparent = false;
 
     let workers = choose_workers(&src, opts.dpi);
@@ -401,15 +716,13 @@ pub fn build_fixed_pdf(
         let next = AtomicUsize::new(0);
         let stop = AtomicBool::new(false);
         let handed_over = (Mutex::new(0usize), Condvar::new());
-        let (tx, rx) = mpsc::channel::<(usize, Result<EncodedPage, String>)>();
-        let parallel_result: Option<Result<(), String>> = std::thread::scope(|s| {
+        let (tx, rx) = mpsc::channel::<(usize, Result<EncodedPage, FixedPdfError>)>();
+        let parallel_result: Option<Result<(), FixedPdfError>> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(workers);
             for idx in 0..workers {
                 let tx = tx.clone();
                 let (bytes, config, sizes, used_dpis) = (&src.bytes, &render_config, &src.sizes, &used_dpis);
                 let (next, stop, handed_over) = (&next, &stop, &handed_over);
-                let dpi = opts.dpi;
-                let quality = opts.jpeg_quality;
                 let spawned = std::thread::Builder::new().name(format!("pdfcraft-fixed-{idx}")).spawn_scoped(s, move || {
                     let mut renderer = PageRenderer::new(bytes.clone(), config.clone());
                     loop {
@@ -423,9 +736,10 @@ pub fn build_fixed_pdf(
                         if stop.load(Ordering::Relaxed) || is_cancelled() {
                             break;
                         }
-                        let encoded =
-                            catch_unwind(AssertUnwindSafe(|| render_and_encode(&mut renderer, page, sizes.get(page), dpi, used_dpi, quality)))
-                                .unwrap_or_else(|_| Err(format!("page {}: rendering failed unexpectedly", page + 1)));
+                        let encoded = catch_unwind(AssertUnwindSafe(|| {
+                            render_and_encode(&mut renderer, page, sizes.get(page), used_dpi, opts, cancel, Some(stop))
+                        }))
+                        .unwrap_or_else(|_| Err(FixedPdfError::RenderPage { page: page + 1, detail: "rendering failed unexpectedly".into() }));
                         if tx.send((page, encoded)).is_err() {
                             break;
                         }
@@ -447,7 +761,7 @@ pub fn build_fixed_pdf(
             let mut taken = 0usize;
             while taken < total {
                 if is_cancelled() {
-                    outcome = Err("cancelled".into());
+                    outcome = Err(FixedPdfError::Cancelled);
                     break;
                 }
                 let Some(item) = ready.remove(&taken) else {
@@ -457,7 +771,7 @@ pub fn build_fixed_pdf(
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            outcome = Err(format!("page {}: rendering stopped unexpectedly", taken + 1));
+                            outcome = Err(FixedPdfError::RenderPage { page: taken + 1, detail: "rendering stopped unexpectedly".into() });
                             break;
                         }
                     }
@@ -465,7 +779,7 @@ pub fn build_fixed_pdf(
                 };
                 match item {
                     Ok(mut encoded) => {
-                        if let Err(e) = check_budget(&mut accumulated_bytes, encoded.jpeg.len(), taken) {
+                        if let Err(e) = check_budget(&mut accumulated_bytes, encoded.image.encoded_len(), taken) {
                             outcome = Err(e);
                             break;
                         }
@@ -501,12 +815,12 @@ pub fn build_fixed_pdf(
         let mut renderer = PageRenderer::new(src.bytes.clone(), render_config);
         for (page, &used_dpi) in used_dpis.iter().enumerate() {
             if is_cancelled() {
-                return Err("cancelled".into());
+                return Err(FixedPdfError::Cancelled);
             }
             let mut encoded =
-                catch_unwind(AssertUnwindSafe(|| render_and_encode(&mut renderer, page, src.sizes.get(page), opts.dpi, used_dpi, opts.jpeg_quality)))
-                    .unwrap_or_else(|_| Err(format!("page {}: rendering failed unexpectedly", page + 1)))?;
-            check_budget(&mut accumulated_bytes, encoded.jpeg.len(), page)?;
+                catch_unwind(AssertUnwindSafe(|| render_and_encode(&mut renderer, page, src.sizes.get(page), used_dpi, opts, cancel, None)))
+                    .unwrap_or_else(|_| Err(FixedPdfError::RenderPage { page: page + 1, detail: "rendering failed unexpectedly".into() }))?;
+            check_budget(&mut accumulated_bytes, encoded.image.encoded_len(), page)?;
             for w in encoded.warnings.drain(..) {
                 warnings.push((page, w));
             }
@@ -515,15 +829,15 @@ pub fn build_fixed_pdf(
         }
     }
 
-    let count = i64::try_from(kids.len()).map_err(|_| "too many pages".to_string())?;
+    let count = i64::try_from(kids.len()).map_err(|_| FixedPdfError::Pdf("too many pages".into()))?;
     doc.update_dict(tree, |d| {
         d.set(b"Count".to_vec(), Object::Int(count));
         d.set(b"Kids".to_vec(), Object::Array(kids));
     })
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| FixedPdfError::Pdf(e.to_string()))?;
 
     if is_cancelled() {
-        return Err("cancelled".into());
+        return Err(FixedPdfError::Cancelled);
     }
 
     if opts.lock_permissions {
@@ -532,7 +846,7 @@ pub fn build_fixed_pdf(
             None => random_entropy()?.iter().map(|b| format!("{b:02x}")).collect(),
         };
         let prot = permissions_protection(owner_password.clone());
-        prot.validate().map_err(|e| e.to_string())?;
+        prot.validate().map_err(|e| FixedPdfError::InvalidPassword(e.to_string()))?;
         let seed = random_entropy()?;
         let params = NewEncryption {
             algorithm: prot.algorithm,
@@ -542,10 +856,15 @@ pub fn build_fixed_pdf(
             encrypt_metadata: prot.encrypt_metadata,
             seed,
         };
-        doc.set_encryption(&params).map_err(|e| e.to_string())?;
+        doc.set_encryption(&params).map_err(|e| FixedPdfError::Pdf(e.to_string()))?;
     }
 
-    let bytes = write_full(&doc, &SaveOptions::default()).map_err(|e| e.to_string())?;
+    let bytes = write_full(&doc, &SaveOptions::default()).map_err(|e| FixedPdfError::Pdf(e.to_string()))?;
+    // Release the COS object graph immediately before returning so callers never hold both copies.
+    drop(doc);
+    if is_cancelled() {
+        return Err(FixedPdfError::Cancelled);
+    }
     Ok(FixedPdfResult { bytes, pages: total, lowered_pages, lowest_dpi, locked: opts.lock_permissions, warnings })
 }
 
@@ -569,7 +888,11 @@ mod tests {
             [format!("<< /Length {} >>\nstream\n", c1.len()).as_bytes(), c1.as_slice(), b"\nendstream"].concat(),
             [format!("<< /Length {} >>\nstream\n", c2.len()).as_bytes(), c2.as_slice(), b"\nendstream"].concat(),
         ];
-        let mut out = b"%PDF-1.4\n".to_vec();
+        build_raw_pdf(&objects, "1.4")
+    }
+
+    fn build_raw_pdf(objects: &[Vec<u8>], version: &str) -> Vec<u8> {
+        let mut out = format!("%PDF-{version}\n").into_bytes();
         let mut offsets = vec![0usize];
         for (i, obj) in objects.iter().enumerate() {
             offsets.push(out.len());
@@ -584,6 +907,31 @@ mod tests {
         }
         out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes());
         out
+    }
+
+    fn image_stream_meta(bytes: Vec<u8>, page_idx: usize) -> (Vec<u8>, Vec<u8>, i64, Vec<u8>) {
+        let cos = Document::open(Arc::new(bytes)).unwrap();
+        let root = cos.root().unwrap();
+        let pages_ref = cos.get(root).as_dict().unwrap().reference(b"Pages").unwrap();
+        let pages_obj = cos.get(pages_ref);
+        let kids = pages_obj.as_dict().unwrap().get(b"Kids").unwrap().as_array().unwrap();
+        let page_ref = kids[page_idx].as_ref().unwrap();
+        let page_obj = cos.get(page_ref);
+        let pd = page_obj.as_dict().unwrap();
+        let res_obj = cos.resolve(pd.get(b"Resources").unwrap());
+        let res_d = res_obj.as_dict().unwrap();
+        let xobj_obj = cos.resolve(res_d.get(b"XObject").unwrap());
+        let xobj = xobj_obj.as_dict().unwrap();
+        let im_ref = xobj.reference(b"Im0").unwrap();
+        match cos.get(im_ref).as_ref() {
+            Object::Stream(s) => (
+                s.dict.name(b"ColorSpace").unwrap().to_vec(),
+                s.dict.name(b"Filter").unwrap().to_vec(),
+                s.dict.int(b"BitsPerComponent").unwrap(),
+                s.raw.to_vec(),
+            ),
+            other => panic!("expected image stream, got {other:?}"),
+        }
     }
 
     #[test]
@@ -648,35 +996,75 @@ mod tests {
         let has_red = page2_img.rgba.as_chunks::<4>().0.iter().any(|px| px[0] > 170 && px[1] < 80 && px[2] < 80);
         assert!(has_red, "colour page must preserve red stamp/rectangle");
 
-        // Verify page 2 uses DeviceRGB while pure grayscale pages use DeviceGray.
-        let image_colorspace = |bytes: Vec<u8>, page_idx: usize| {
-            let cos = Document::open(Arc::new(bytes)).unwrap();
-            let root = cos.root().unwrap();
-            let pages_ref = cos.get(root).as_dict().unwrap().reference(b"Pages").unwrap();
-            let pages_obj = cos.get(pages_ref);
-            let kids = pages_obj.as_dict().unwrap().get(b"Kids").unwrap().as_array().unwrap();
-            let page_ref = kids[page_idx].as_ref().unwrap();
-            let page_obj = cos.get(page_ref);
-            let pd = page_obj.as_dict().unwrap();
-            let res_obj = cos.resolve(pd.get(b"Resources").unwrap());
-            let res_d = res_obj.as_dict().unwrap();
-            let xobj_obj = cos.resolve(res_d.get(b"XObject").unwrap());
-            let xobj = xobj_obj.as_dict().unwrap();
-            let im_ref = xobj.reference(b"Im0").unwrap();
-            match cos.get(im_ref).as_ref() {
-                Object::Stream(s) => s.dict.name(b"ColorSpace").unwrap().to_vec(),
-                other => panic!("expected image stream, got {other:?}"),
-            }
-        };
-        assert_eq!(image_colorspace(res.bytes, 1), b"DeviceRGB");
+        // Verify page 2 uses DeviceRGB while pure grayscale text page uses DeviceGray + compact lossless FlateDecode.
+        let (cs2, _, _, _) = image_stream_meta(res.bytes, 1);
+        assert_eq!(cs2, b"DeviceRGB");
 
-        // Test pure grayscale on a clean note-free page.
         let mut s_gray = Session::new();
         let g_id = s_gray.open("gray.pdf", None, Arc::new(multi_page_mixed_pdf()), None).unwrap();
         let gray_res =
-            build_fixed_pdf(s_gray.get(g_id).unwrap().export_source(), &FixedPdfOptions { dpi: 150.0, ..Default::default() }, None, |_, _| {})
+            build_fixed_pdf(s_gray.get(g_id).unwrap().export_source(), &FixedPdfOptions { dpi: 300.0, ..Default::default() }, None, |_, _| {})
                 .unwrap();
-        assert_eq!(image_colorspace(gray_res.bytes, 0), b"DeviceGray");
+        let (cs1, filter1, bpc1, data1) = image_stream_meta(gray_res.bytes, 0);
+        assert_eq!(cs1, b"DeviceGray");
+        assert_eq!(filter1, b"FlateDecode", "clean text/table grayscale page must pick smaller lossless FlateDecode");
+        assert_eq!(bpc1, 8);
+        assert!(data1.len() < 120_000, "300 DPI text page should compress compactly, got {} bytes", data1.len());
+    }
+
+    #[test]
+    fn encode_page_image_uses_1bit_flate_for_bilevel_and_444_jpeg_for_noisy_colour() {
+        // Pure 1-bit checkerboard/text raster (0 and 255 only) must encode as 1-bit FlateDecode.
+        let (w, h) = (128u32, 128u32);
+        let mut bi = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let v = if (x % 16) < 2 || (y % 16) < 2 { 0u8 } else { 255u8 };
+                bi.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let img = encode_page_image(w, h, bi, 88, 300.0, &|| false).unwrap();
+        assert!(matches!(img, PageImage::BilevelFlate(_)), "pure binary raster must use 1-bit FlateDecode");
+
+        // Noisy photographic RGB raster skips the expensive Flate trial and chooses 4:4:4 JPEG
+        // (SOF0 sampling factors 0x11 for all 3 components).
+        let mut state: u32 = 0x1234_5678;
+        let mut noisy = Vec::with_capacity((w * h * 4) as usize);
+        let mut noisy_rgb = Vec::with_capacity((w * h * 3) as usize);
+        for _ in 0..(w * h) {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let r = (state >> 24) as u8;
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let g = (state >> 24) as u8;
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let b = (state >> 24) as u8;
+            noisy.extend_from_slice(&[r, g, b, 255]);
+            noisy_rgb.extend_from_slice(&[r, g, b]);
+        }
+        assert!(!should_try_flate(&noisy_rgb, (w * 3) as usize, h as usize), "noisy scan must skip expensive Flate trial");
+        let flat_rgb = vec![255u8; (w * h * 3) as usize];
+        assert!(should_try_flate(&flat_rgb, (w * 3) as usize, h as usize), "flat digital page must try lossless Flate");
+        // Smooth vertical grayscale gradient: every row differs from the previous row by +1,
+        // so PNG-Up produces a constant 1-delta stream that Flate compresses to a tiny fraction.
+        let mut grad = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            let v = (y * 2).min(255) as u8;
+            for _ in 0..w {
+                grad.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let grad_img = encode_page_image(w, h, grad, 88, 300.0, &|| false).unwrap();
+        assert!(matches!(grad_img, PageImage::GrayFlateUp(_)), "vertical gradient must pick lossless PNG-Up Flate");
+        let PageImage::RgbJpeg(jpeg) = encode_page_image(w, h, noisy, 88, 300.0, &|| false).unwrap() else {
+            panic!("noisy colour photo must pick RgbJpeg");
+        };
+        // Find SOF0 marker (0xFF 0xC0) and confirm Y/Cb/Cr sampling factors are all 0x11 (4:4:4).
+        let sof = jpeg.windows(2).position(|w| w == [0xFF, 0xC0]).expect("JPEG SOF0 marker");
+        assert_eq!(jpeg[sof + 9], 3, "3 colour components");
+        for comp in 0..3 {
+            let sampling = jpeg[sof + 10 + comp * 3 + 1];
+            assert_eq!(sampling, 0x11, "component {comp} must be 4:4:4 (0x11), got 0x{sampling:02x}");
+        }
     }
 
     #[test]
@@ -724,38 +1112,27 @@ mod tests {
         let mut s = Session::new();
         let id = s.open("jab.pdf", None, Arc::new(multi_page_mixed_pdf()), None).unwrap();
         let src = s.get(id).unwrap().export_source();
-        let cancel = AtomicBool::new(true);
+        let cancel = Arc::new(AtomicBool::new(true));
         let err = build_fixed_pdf(src, &FixedPdfOptions { dpi: 100.0, ..Default::default() }, Some(&cancel), |_, _| {}).unwrap_err();
-        assert_eq!(err, "cancelled");
+        assert_eq!(err, FixedPdfError::Cancelled);
 
         // Mid-render cancellation across parallel workers (> MAX_WORKERS pages) must wake waiting
         // workers and return cleanly without deadlocking.
-        let mut objs: Vec<String> = vec!["<< /Type /Catalog /Pages 2 0 R >>".into()];
+        let mut objs: Vec<Vec<u8>> = vec![b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()];
         let page_count = 10usize;
         let kids: Vec<String> = (0..page_count).map(|i| format!("{} 0 R", 4 + 2 * i)).collect();
-        objs.push(format!("<< /Type /Pages /Kids [{}] /Count {page_count} /MediaBox [0 0 200 300] >>", kids.join(" ")));
-        objs.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into());
+        objs.push(format!("<< /Type /Pages /Kids [{}] /Count {page_count} /MediaBox [0 0 200 300] >>", kids.join(" ")).into_bytes());
+        objs.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec());
         for i in 0..page_count {
-            objs.push(format!("<< /Type /Page /Parent 2 0 R /Contents {} 0 R /Resources << /Font << /F1 3 0 R >> >> >>", 5 + 2 * i));
+            objs.push(format!("<< /Type /Page /Parent 2 0 R /Contents {} 0 R /Resources << /Font << /F1 3 0 R >> >> >>", 5 + 2 * i).into_bytes());
             let body = format!("BT /F1 18 Tf 20 150 Td (Page {}) Tj ET", i + 1);
-            objs.push(format!("<< /Length {} >>\nstream\n{body}\nendstream", body.len()));
+            objs.push(format!("<< /Length {} >>\nstream\n{body}\nendstream", body.len()).into_bytes());
         }
-        let mut pdf = b"%PDF-1.4\n".to_vec();
-        let mut offs = Vec::new();
-        for (i, o) in objs.iter().enumerate() {
-            offs.push(pdf.len());
-            pdf.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
-        }
-        let xref = pdf.len();
-        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
-        for o in offs {
-            pdf.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
-        }
-        pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+        let pdf = build_raw_pdf(&objs, "1.4");
 
         let mut s2 = Session::new();
         let id2 = s2.open("many.pdf", None, Arc::new(pdf), None).unwrap();
-        let cancel2 = AtomicBool::new(false);
+        let cancel2 = Arc::new(AtomicBool::new(false));
         let err = build_fixed_pdf(
             s2.get(id2).unwrap().export_source(),
             &FixedPdfOptions { dpi: 100.0, ..Default::default() },
@@ -767,7 +1144,7 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert_eq!(err, "cancelled");
+        assert_eq!(err, FixedPdfError::Cancelled);
     }
 
     #[test]
@@ -778,20 +1155,7 @@ mod tests {
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10000 5000] /UserUnit 2 >>".to_vec(),
         ];
-        let mut pdf = b"%PDF-1.6\n".to_vec();
-        let mut offsets = vec![0usize];
-        for (i, obj) in objects.iter().enumerate() {
-            offsets.push(pdf.len());
-            pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
-            pdf.extend_from_slice(obj);
-            pdf.extend_from_slice(b"\nendobj\n");
-        }
-        let xref = pdf.len();
-        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
-        for off in &offsets[1..] {
-            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
-        }
-        pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes());
+        let pdf = build_raw_pdf(&objects, "1.6");
 
         let mut s = Session::new();
         let id = s.open("blueprint.pdf", None, Arc::new(pdf), None).unwrap();
@@ -833,5 +1197,116 @@ mod tests {
         assert!(img.error.is_none());
         // Corner pixel (0, 0) must stay white paper, not black accessibility background.
         assert!(img.rgba[0] > 230 && img.rgba[1] > 230 && img.rgba[2] > 230, "paper must remain white, got {:?}", &img.rgba[0..4]);
+    }
+
+    #[test]
+    fn build_fixed_pdf_respects_hide_comments() {
+        let ap = b"1 0 0 rg 0 0 100 100 re f";
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>".to_vec(),
+            b"<< /Type /Annot /Subtype /Square /Rect [40 40 160 160] /F 4 /AP << /N 5 0 R >> >>".to_vec(),
+            [
+                format!("<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Length {} >>\nstream\n", ap.len()).as_bytes(),
+                ap.as_slice(),
+                b"\nendstream",
+            ]
+            .concat(),
+        ];
+        let pdf = build_raw_pdf(&objects, "1.4");
+        let mut s = Session::new();
+        let id = s.open("commented.pdf", None, Arc::new(pdf), None).unwrap();
+
+        let center_is_red = |bytes: Vec<u8>| {
+            let mut r = PageRenderer::new(Arc::new(bytes), Default::default());
+            let img = r.render(RenderRequest { page: 0, scale: 1.0, ..Default::default() });
+            let idx = ((img.height / 2) * img.width + (img.width / 2)) as usize * 4;
+            img.rgba[idx] > 200 && img.rgba[idx + 1] < 60 && img.rgba[idx + 2] < 60
+        };
+
+        let mut visible_src = s.get(id).unwrap().export_source();
+        visible_src.config.hide_comments = false;
+        let visible_res = build_fixed_pdf(visible_src, &FixedPdfOptions { dpi: 100.0, ..Default::default() }, None, |_, _| {}).unwrap();
+        assert!(center_is_red(visible_res.bytes), "visible comment annotation must appear in fixed PDF");
+
+        let mut hidden_src = s.get(id).unwrap().export_source();
+        hidden_src.config.hide_comments = true;
+        let hidden_res = build_fixed_pdf(hidden_src, &FixedPdfOptions { dpi: 100.0, ..Default::default() }, None, |_, _| {}).unwrap();
+        assert!(!center_is_red(hidden_res.bytes), "hidden comment annotation must not leak into fixed PDF");
+    }
+
+    #[test]
+    fn build_fixed_pdf_refuses_truncated_page_and_enforces_size_limit() {
+        // 1. Size limit exceeded: enforce tiny cap without allocating hundreds of megabytes.
+        let mut s = Session::new();
+        let id = s.open("jab.pdf", None, Arc::new(multi_page_mixed_pdf()), None).unwrap();
+        let src = s.get(id).unwrap().export_source();
+        let err = build_fixed_pdf_with_limit(src, &FixedPdfOptions { dpi: 150.0, ..Default::default() }, None, 64, |_, _| {}).unwrap_err();
+        assert!(matches!(err, FixedPdfError::SizeLimitExceeded { page: 1, .. }), "got {err:?}");
+
+        // 2. ContentTruncated: a JBIG2 image exceeding the page's JBIG2 work allowance triggers
+        //    `RenderWarning::ContentTruncated`, which must fail loudly instead of writing a
+        //    silently incomplete PDF.
+        let mut page_info = Vec::new();
+        page_info.extend_from_slice(&16u32.to_be_bytes());
+        page_info.extend_from_slice(&2u32.to_be_bytes());
+        page_info.extend_from_slice(&[0; 8]); // resolution
+        page_info.extend_from_slice(&[4, 0, 0]); // flags (default pixel black), striping
+        let mut jbig2 = Vec::new();
+        jbig2.extend_from_slice(&0u32.to_be_bytes()); // segment 0
+        jbig2.push(48); // page information segment
+        jbig2.push(0); // 0 referred segments
+        jbig2.push(1); // page association 1
+        jbig2.extend_from_slice(&(page_info.len() as u32).to_be_bytes());
+        jbig2.extend_from_slice(&page_info);
+
+        let content = b"q 20 0 0 20 5 5 cm /Im1 Do Q";
+        let mut img_obj = format!(
+            "<< /Type /XObject /Subtype /Image /Width 16 /Height 2 /BitsPerComponent 1 /ColorSpace /DeviceGray /Filter /JBIG2Decode /Length {} >>\nstream\n",
+            jbig2.len()
+        )
+        .into_bytes();
+        img_obj.extend_from_slice(&jbig2);
+        img_obj.extend_from_slice(b"\nendstream");
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 40] /Contents 4 0 R /Resources << /XObject << /Im1 5 0 R >> >> >>".to_vec(),
+            [format!("<< /Length {} >>\nstream\n", content.len()).as_bytes(), content.as_slice(), b"\nendstream"].concat(),
+            img_obj,
+        ];
+        let jbig2_pdf = build_raw_pdf(&objects, "1.7");
+        let mut s_trunc = Session::new();
+        let tid = s_trunc.open("trunc.pdf", None, Arc::new(jbig2_pdf), None).unwrap();
+        let mut trunc_src = s_trunc.get(tid).unwrap().export_source();
+        trunc_src.config.jbig2_work = Some(0);
+        let err = build_fixed_pdf(trunc_src, &FixedPdfOptions { dpi: 72.0, ..Default::default() }, None, |_, _| {}).unwrap_err();
+        assert_eq!(err, FixedPdfError::ContentTruncated { page: 1 });
+    }
+
+    #[test]
+    fn build_fixed_pdf_respects_hidden_layers() {
+        // Page with one OCG layer (/OC1) painting a red rectangle. When /OC1 is hidden via
+        // `Session::set_layer_visible`, the exported fixed PDF must omit the red rectangle.
+        let content = b"/OC /OC1 BDC 0.9 0.1 0.1 rg 20 20 160 160 re f EMC";
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R] /D << /ON [5 0 R] >> >> >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Properties << /OC1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+            [format!("<< /Length {} >>\nstream\n", content.len()).as_bytes(), content.as_slice(), b"\nendstream"].concat(),
+            b"<< /Type /OCG /Name (SecretLayer) >>".to_vec(),
+        ];
+        let pdf = build_raw_pdf(&objects, "1.5");
+        let mut s = Session::new();
+        let id = s.open("layers.pdf", None, Arc::new(pdf), None).unwrap();
+        assert_eq!(s.get(id).unwrap().info.layers.len(), 1);
+        assert!(s.set_layer_visible(id, 0, false));
+
+        let res = build_fixed_pdf(s.get(id).unwrap().export_source(), &FixedPdfOptions { dpi: 72.0, ..Default::default() }, None, |_, _| {}).unwrap();
+        let mut renderer = PageRenderer::new(Arc::new(res.bytes), Default::default());
+        let img = renderer.render(RenderRequest { page: 0, scale: 1.0, ..Default::default() });
+        let has_red = img.rgba.as_chunks::<4>().0.iter().any(|px| px[0] > 180 && px[1] < 80 && px[2] < 80);
+        assert!(!has_red, "hidden OCG layer must stay omitted in the fixed PDF");
     }
 }
