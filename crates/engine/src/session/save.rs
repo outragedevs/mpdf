@@ -368,6 +368,7 @@ impl Session {
                     bytes,
                     encrypted: d.info.encrypted || d.editor.as_ref().is_some_and(|e| e.cos.security().is_some()),
                     xfa_initialized: d.info.xfa.is_some(),
+                    no_revert_base: d.editor.as_ref().is_some_and(|e| e.no_revert_base),
                 });
             }
         }
@@ -394,6 +395,15 @@ impl Session {
             }
             d.generation += 1;
             d.snapshot_generation = d.generation; // its bytes are already in the recovery store
+        }
+    }
+
+    /// Mark a recovered document as having no saved baseline for `File ▸ Revert` until saved.
+    pub fn mark_no_revert_base(&mut self, id: DocId) {
+        if let Some(d) = self.docs.iter_mut().find(|d| d.id == id)
+            && let Some(e) = d.editor.as_mut()
+        {
+            e.no_revert_base = true;
         }
     }
 

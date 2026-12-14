@@ -88,6 +88,9 @@ pub struct RecoverySnapshot {
     /// The snapshot was captured from an already-initialized XFA form, so crash recovery must not
     /// re-run open-time XFA dataset import or opening scripts over the user's edits.
     pub xfa_initialized: bool,
+    /// The document has no saved on-disk baseline for `File ▸ Revert` (e.g. handed off dirty from
+    /// another window and not yet saved here).
+    pub no_revert_base: bool,
 }
 
 /// The recovered user password of an R2–R4 file as text for the renderer, which tries a password

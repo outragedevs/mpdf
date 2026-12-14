@@ -977,9 +977,13 @@ impl PdfCraftApp {
     }
 
     /// The tab already showing the file at `path` (the same path, or one that names the same
-    /// file once made absolute).
+    /// file once made absolute). Excludes documents whose path is only an unconfirmed recovery or
+    /// handoff Save-As suggestion (`recovered_paths`, #3923) so users can still open the saved
+    /// original from disk beside a handed-off draft.
     pub(crate) fn tab_showing(&self, path: &str) -> Option<usize> {
-        self.views.iter().position(|v| self.session.get(v.id).and_then(|d| d.path.as_deref()).is_some_and(|p| same_file(p, path)))
+        self.views.iter().position(|v| {
+            !self.recovered_paths.contains(&v.id) && self.session.get(v.id).and_then(|d| d.path.as_deref()).is_some_and(|p| same_file(p, path))
+        })
     }
 
     /// Open a file from a recent list: focus the tab already showing it, else open it (File ▸
@@ -1496,6 +1500,7 @@ impl PdfCraftApp {
         }
         self.remember_view(index);
         let view = self.views.remove(index);
+        self.cancel_pending_handoffs_for_tab(view.view_key());
         let (id, place) = (view.id, view.place());
         // Another tab showing the same document (split view) keeps it open, and takes over text
         // that is in no document. (Typing a Save writes was asked about, and "Don't save" chosen.)

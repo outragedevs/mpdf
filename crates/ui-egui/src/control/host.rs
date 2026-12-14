@@ -195,7 +195,7 @@ impl Host for crate::PdfCraftApp {
         }
         if id == "file.open_in_new_window" {
             let index = self.active.ok_or_else(|| "Open a document first".to_string())?;
-            self.open_tab_in_new_window_result(index, None)?;
+            self.open_tab_in_new_window_sync(index, None)?;
             return Ok(json!({ "ran": id }));
         }
         if self.read_only_settings {

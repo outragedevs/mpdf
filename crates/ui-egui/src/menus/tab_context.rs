@@ -26,7 +26,17 @@ struct StagedHandoff {
 /// syncing large PDFs to slow/network storage cannot stall the UI.
 pub(crate) struct PendingHandoffStage {
     tab_key: u64,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     receiver: std::sync::mpsc::Receiver<Result<StagedHandoff, String>>,
+}
+
+impl StagedHandoff {
+    fn cleanup(&self) {
+        self.store.remove_handoff(&self.handoff_name);
+        if let Some(ack) = &self.ack_name {
+            self.store.remove_open_ack(ack);
+        }
+    }
 }
 
 /// A source tab waiting for a newly spawned child window to confirm that the document opened
@@ -379,13 +389,16 @@ impl crate::PdfCraftApp {
     }
 
     /// Launch the new window for a staged handoff bundle and register its [`PendingWindowMove`],
-    /// cleaning up the bundle and confirmation marker immediately if spawning fails.
+    /// cleaning up the bundle and confirmation marker immediately if the source tab was closed
+    /// while staging or if spawning fails.
     fn finish_staged_handoff(&mut self, staged: StagedHandoff) -> Result<(), String> {
+        let source_still_open = self.tab_with_key(staged.tab_key).and_then(|i| self.views.get(i)).is_some_and(|v| v.id == staged.doc_id);
+        if !source_still_open {
+            staged.cleanup();
+            return Ok(());
+        }
         if let Err(e) = self.launch_new_window(&staged.request) {
-            staged.store.remove_handoff(&staged.handoff_name);
-            if let Some(ack) = &staged.ack_name {
-                staged.store.remove_open_ack(ack);
-            }
+            staged.cleanup();
             return Err(e);
         }
         self.pending_window_moves.push(PendingWindowMove {
@@ -407,14 +420,28 @@ impl crate::PdfCraftApp {
         Ok(())
     }
 
+    /// Cancel any in-flight background handoff staging for `tab_key` (e.g. the user closed the
+    /// tab and chose "Don't save" before the staging worker finished), ensuring the discarded
+    /// draft is never opened in a new window or left behind on disk.
+    pub(crate) fn cancel_pending_handoffs_for_tab(&mut self, tab_key: u64) {
+        self.pending_handoff_stages.retain(|stage| {
+            if stage.tab_key != tab_key {
+                return true;
+            }
+            stage.cancelled.store(true, std::sync::atomic::Ordering::Release);
+            if let Ok(Ok(staged)) = stage.receiver.try_recv() {
+                staged.cleanup();
+            }
+            false
+        });
+    }
+
     /// Remove any unconsumed open-confirmation markers and handoff bundles when this window exits.
     pub(crate) fn cleanup_pending_window_moves(&mut self) {
         for stage in self.pending_handoff_stages.drain(..) {
+            stage.cancelled.store(true, std::sync::atomic::Ordering::Release);
             if let Ok(Ok(staged)) = stage.receiver.try_recv() {
-                staged.store.remove_handoff(&staged.handoff_name);
-                if let Some(ack) = &staged.ack_name {
-                    staged.store.remove_open_ack(ack);
-                }
+                staged.cleanup();
             }
         }
         for pending in self.pending_window_moves.drain(..) {
@@ -483,8 +510,20 @@ impl crate::PdfCraftApp {
     }
 
     /// Open tab `index` in a new window, returning an actionable error string on refusal or
-    /// launch failure (used by both the UI action and the UI control channel).
+    /// launch failure (stages handoffs on a background worker when running interactively with a
+    /// live UI context so slow storage never freezes the window).
     pub(crate) fn open_tab_in_new_window_result(&mut self, index: usize, position: Option<egui::Pos2>) -> Result<(), String> {
+        self.open_tab_in_new_window_inner(index, position, false)
+    }
+
+    /// Synchronous variant of [`Self::open_tab_in_new_window_result`] used by the UI control
+    /// channel (`ui.command`) so callers always receive the real staging and launch outcome
+    /// directly instead of an early acknowledgement while a background worker is still running.
+    pub(crate) fn open_tab_in_new_window_sync(&mut self, index: usize, position: Option<egui::Pos2>) -> Result<(), String> {
+        self.open_tab_in_new_window_inner(index, position, true)
+    }
+
+    fn open_tab_in_new_window_inner(&mut self, index: usize, position: Option<egui::Pos2>, force_sync: bool) -> Result<(), String> {
         let Some(view) = self.views.get(index) else {
             return Err("tab no longer exists".into());
         };
@@ -630,7 +669,7 @@ impl crate::PdfCraftApp {
                 request,
             })
         };
-        if self.run_inline || self.ctx.is_none() {
+        if force_sync || self.run_inline || self.ctx.is_none() {
             let staged = build_staged()?;
             return self.finish_staged_handoff(staged);
         }
@@ -638,15 +677,29 @@ impl crate::PdfCraftApp {
             let staged = build_staged()?;
             return self.finish_staged_handoff(staged);
         };
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancelled = std::sync::Arc::clone(&cancelled);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("pdfcraft-handoff".into())
             .spawn(move || {
-                let _ = tx.send(build_staged());
+                if worker_cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                let result = build_staged();
+                if worker_cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                    if let Ok(staged) = result {
+                        staged.cleanup();
+                    }
+                    return;
+                }
+                if let Err(std::sync::mpsc::SendError(Ok(staged))) = tx.send(result) {
+                    staged.cleanup();
+                }
                 ctx.request_repaint();
             })
             .map_err(|e| format!("couldn't start document handoff worker: {e}"))?;
-        self.pending_handoff_stages.push(PendingHandoffStage { tab_key, receiver: rx });
+        self.pending_handoff_stages.push(PendingHandoffStage { tab_key, cancelled, receiver: rx });
         Ok(())
     }
 
@@ -1580,6 +1633,85 @@ mod tests {
         assert!(recover_app.placed_signatures.contains(&rec_id), "placed_signature restored from orphaned handoff");
         assert_eq!(recover_app.redactions.get(&rec_id).copied().unwrap_or_default().applied, 2, "redactions restored from orphaned handoff");
         assert!(!orphan_store.has_handoff(&orphan_name), "promoted orphaned handoff removed once normal snapshot persisted");
+        // Missing Revert baseline survives crash recovery from an orphaned handoff bundle too.
+        recover_app.session.apply(rec_id, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
+        let revert_spec = pdfcraft_engine::commands::command("file.revert").unwrap();
+        assert!(!recover_app.command_enabled(revert_spec), "Revert stays disabled after recovering orphaned handoff");
+        assert!(recover_app.session.revert(rec_id).is_err());
+        assert_eq!(child_crafted.tab_showing(&disk_file.to_string_lossy()), None, "handed-off draft does not shadow the saved original");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handoff_cancellation_on_close_and_sync_rpc_launch_errors() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("pdfcraft-handoff-round4-{}-{nonce}", std::process::id()));
+        let base_pdf = include_bytes!("../../tests/data/form.pdf");
+
+        // 1. Closing the source tab cancels a pending background handoff stage and cleans up its
+        //    bundle so a discarded draft never opens in a new window.
+        let cancel_store = crate::RecoveryStore::new(dir.join("cancel-stage"));
+        cancel_store.claim();
+        let mut cancel_app = crate::PdfCraftApp::new();
+        cancel_app.enable_recovery(cancel_store.clone());
+        let cancel_launched = std::sync::Arc::new(std::sync::Mutex::new(Vec::<crate::new_window::NewWindowRequest>::new()));
+        let cancel_sink = std::sync::Arc::clone(&cancel_launched);
+        cancel_app.new_window_launcher = Some(std::sync::Arc::new(move |req| {
+            cancel_sink.lock().unwrap().push(req.clone());
+            Ok(())
+        }));
+        cancel_app.open_bytes("discarded.pdf", None, base_pdf.to_vec()).unwrap();
+        let tab_key = cancel_app.views[0].view_key();
+        let doc_id = cancel_app.views[0].id;
+        let staged_handoff = cancel_store
+            .write_handoff(
+                &crate::HandoffMeta {
+                    name: "discarded.pdf".into(),
+                    path: None,
+                    dirty: true,
+                    placed_signature: false,
+                    redactions: crate::Redactions::default(),
+                    instance: cancel_store.instance(),
+                },
+                base_pdf,
+            )
+            .unwrap();
+        let staged_ack = cancel_store.create_open_ack().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(StagedHandoff {
+            tab_key,
+            doc_id,
+            expected_path: None,
+            expected_generation: 0,
+            expected_fingerprint: crate::RecoveryStore::content_fingerprint(base_pdf),
+            close_source_tab: false,
+            handoff_name: staged_handoff.clone(),
+            ack_name: Some(staged_ack.clone()),
+            store: cancel_store.clone(),
+            request: crate::new_window::NewWindowRequest { handoff: Some(staged_handoff.clone()), ..Default::default() },
+        }))
+        .unwrap();
+        cancel_app.pending_handoff_stages.push(PendingHandoffStage {
+            tab_key,
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            receiver: rx,
+        });
+        cancel_app.close_tab(0);
+        cancel_app.poll_pending_window_moves(&egui::Context::default());
+        assert!(cancel_launched.lock().unwrap().is_empty(), "closed tab's pending handoff does not launch");
+        assert!(!cancel_store.has_handoff(&staged_handoff), "cancelled handoff bundle cleaned up");
+
+        // 2. `ui.command("file.open_in_new_window")` (`open_tab_in_new_window_sync`) returns real
+        //    launch errors synchronously even when `ctx` is live and `!run_inline`.
+        let mut live_app = crate::PdfCraftApp::new();
+        live_app.enable_recovery(cancel_store.clone());
+        live_app.ctx = Some(egui::Context::default());
+        live_app.run_inline = false;
+        live_app.new_window_launcher = Some(std::sync::Arc::new(|_| Err("spawn boom".into())));
+        live_app.open_bytes("rpc.pdf", None, base_pdf.to_vec()).unwrap();
+        let err = live_app.open_tab_in_new_window_sync(0, None).expect_err("sync RPC reports launch failure");
+        assert!(err.contains("spawn boom"), "{err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

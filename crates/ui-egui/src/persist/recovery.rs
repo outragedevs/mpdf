@@ -63,6 +63,9 @@ pub struct RecoveryMeta {
     /// Pending redaction save-naming state (`_Redacted` / avoiding overwrite of redacted files).
     #[serde(default)]
     pub redactions: crate::Redactions,
+    /// The document has no saved on-disk baseline for `File ▸ Revert` until saved in this window.
+    #[serde(default)]
+    pub no_revert_base: bool,
 }
 
 /// The recovery folder.
@@ -294,6 +297,7 @@ impl RecoveryStore {
                         xfa_initialized: false,
                         placed_signature: false,
                         redactions: crate::Redactions::default(),
+                        no_revert_base: false,
                     }
                 }));
             } else if ext == Some("bin") && Self::is_handoff_name(key) {
@@ -321,6 +325,7 @@ impl RecoveryStore {
                     xfa_initialized: true,
                     placed_signature,
                     redactions,
+                    no_revert_base: true,
                 });
             }
         }
@@ -1213,6 +1218,7 @@ impl PdfCraftApp {
                 xfa_initialized: snap.xfa_initialized,
                 placed_signature: self.placed_signatures.contains(&snap.doc),
                 redactions: self.redactions.get(&snap.doc).copied().unwrap_or_default(),
+                no_revert_base: snap.no_revert_base,
             };
             let cleanup_handoff = self.orphaned_handoff_keys.get(&snap.doc).cloned();
             if let Err(e) = self.autosave_writer.enqueue(snap.doc, store.clone(), meta, snap.bytes, Some(ctx.clone()), cleanup_handoff) {
@@ -1237,6 +1243,7 @@ impl PdfCraftApp {
                 xfa_initialized: snap.xfa_initialized,
                 placed_signature: self.placed_signatures.contains(&snap.doc),
                 redactions: self.redactions.get(&snap.doc).copied().unwrap_or_default(),
+                no_revert_base: snap.no_revert_base,
             };
             if let Err(e) = store.write(&meta, &snap.bytes) {
                 log::warn!("autosave failed: {e}");
@@ -1413,6 +1420,9 @@ impl PdfCraftApp {
     pub(crate) fn finish_recovery(&mut self, meta: &RecoveryMeta) {
         let Some(id) = self.views.last().map(|v| v.id) else { return };
         self.session.mark_recovered(id, meta.path.clone());
+        if meta.no_revert_base {
+            self.session.mark_no_revert_base(id);
+        }
         if meta.path.is_some() {
             self.recovered_paths.insert(id);
         }
@@ -1441,6 +1451,7 @@ impl PdfCraftApp {
             if let Some(doc) = self.session.get(id) {
                 meta.encrypted = doc.info.encrypted;
                 meta.xfa_initialized = doc.info.xfa.is_some();
+                meta.no_revert_base = !doc.has_revert_base();
             }
             meta.placed_signature = self.placed_signatures.contains(&id);
             meta.redactions = self.redactions.get(&id).copied().unwrap_or_default();
@@ -1546,6 +1557,7 @@ mod idle_tests {
             xfa_initialized: false,
             placed_signature: false,
             redactions: crate::Redactions::default(),
+            no_revert_base: false,
         };
         store.write(&meta, b"%PDF-1.7").unwrap();
         assert!(RecoveryStore::new(dir.path()).list().is_empty(), "held by a live instance");
@@ -1762,6 +1774,7 @@ mod sidecar_tests {
             xfa_initialized: false,
             placed_signature: false,
             redactions: crate::Redactions::default(),
+            no_revert_base: false,
         };
         store.write(&meta, b"%PDF-1.7\n").unwrap();
         let listed = store.list();
@@ -1978,6 +1991,7 @@ mod async_autosave_tests {
             xfa_initialized: false,
             placed_signature: false,
             redactions: crate::Redactions::default(),
+            no_revert_base: false,
         };
         writer.enqueue(pdfcraft_engine::DocId(1), store.clone(), meta("k1"), Arc::new(b"%PDF-1.7-k1".to_vec()), None, None).unwrap();
         entered.recv_timeout(Duration::from_secs(5)).expect("k1 write started");
@@ -2098,6 +2112,7 @@ mod async_autosave_tests {
             xfa_initialized: false,
             placed_signature: false,
             redactions: crate::Redactions::default(),
+            no_revert_base: false,
         };
         writer.enqueue(pdfcraft_engine::DocId(1), store.clone(), meta, Arc::new(b"%PDF-1.7-hung".to_vec()), None, None).unwrap();
         entered.recv_timeout(Duration::from_secs(5)).expect("hung write started");
@@ -2185,6 +2200,7 @@ mod async_autosave_tests {
             xfa_initialized: false,
             placed_signature: false,
             redactions: crate::Redactions::default(),
+            no_revert_base: false,
         };
         writer.enqueue(pdfcraft_engine::DocId(1), store.clone(), meta, Arc::new(b"%PDF-1.7-partial".to_vec()), None, None).unwrap();
         entered.recv_timeout(Duration::from_secs(5)).expect("partial write started");
@@ -2213,6 +2229,7 @@ mod async_autosave_tests {
             xfa_initialized: false,
             placed_signature: false,
             redactions: crate::Redactions::default(),
+            no_revert_base: false,
         };
         writer.enqueue(pdfcraft_engine::DocId(1), store.clone(), meta("first"), Arc::new(b"%PDF-1.7-1".to_vec()), None, None).unwrap();
         let flushed = writer.flush();
