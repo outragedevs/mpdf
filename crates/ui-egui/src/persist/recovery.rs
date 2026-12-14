@@ -619,9 +619,22 @@ impl RecoveryStore {
             return OpenAckState::Failed;
         }
         let mut buf = String::new();
-        let Ok(_) = File::open(&path).and_then(|f| f.take(MAX_OPEN_ACK_BYTES).read_to_string(&mut buf)) else {
+        let Ok(file) = File::open(&path) else {
             return OpenAckState::Pending;
         };
+        let locked = match file.try_lock_shared() {
+            Ok(()) => true,
+            Err(TryLockError::WouldBlock) => return OpenAckState::Pending,
+            Err(TryLockError::Error(_)) => false,
+        };
+        let read_ok = (&file).take(MAX_OPEN_ACK_BYTES).read_to_string(&mut buf).is_ok();
+        if locked {
+            let _ = file.unlock();
+        }
+        drop(file);
+        if !read_ok {
+            return OpenAckState::Pending;
+        }
         let trimmed = buf.trim();
         if trimmed == "ok" {
             let _ = std::fs::remove_file(&path);
@@ -1433,6 +1446,7 @@ impl PdfCraftApp {
     /// holds what went, until the next autosave, and for good if the app is killed before then.
     /// Keeps `recovered_paths` intact so a sidecar-suggested path still requires Save As (#3923).
     pub(crate) fn renew_recovery(&mut self, doc: pdfcraft_engine::DocId) {
+        self.cancel_pending_handoffs_for_doc(doc);
         self.drop_recovery_snapshot(doc);
         self.autosave_now();
     }

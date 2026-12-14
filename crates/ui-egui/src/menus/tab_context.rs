@@ -29,6 +29,7 @@ struct StagedHandoff {
 /// syncing large PDFs to slow/network storage cannot stall the UI.
 pub(crate) struct PendingHandoffStage {
     tab_key: u64,
+    doc_id: DocId,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     receiver: std::sync::mpsc::Receiver<Result<StagedHandoff, String>>,
 }
@@ -473,6 +474,31 @@ impl crate::PdfCraftApp {
         });
     }
 
+    /// Cancel any in-flight background handoff staging AND any unconfirmed launched handoff move
+    /// for document `doc_id` (e.g. after Apply Redactions, Sanitize or Remove Hidden Information
+    /// invalidates pre-edit copies so an unredacted bundle cannot be committed by a child window).
+    pub(crate) fn cancel_pending_handoffs_for_doc(&mut self, doc_id: DocId) {
+        self.pending_handoff_stages.retain(|stage| {
+            if stage.doc_id != doc_id {
+                return true;
+            }
+            stage.cancelled.store(true, std::sync::atomic::Ordering::Release);
+            false
+        });
+        self.pending_window_moves.retain(|pending| {
+            if pending.doc_id != doc_id || pending.confirmed.is_some() || pending.handoff_name.is_none() {
+                return true;
+            }
+            if let Some(ack) = &pending.ack_name {
+                pending.store.cancel_open_ack(ack);
+            }
+            if let Some(handoff) = &pending.handoff_name {
+                pending.store.remove_handoff(handoff);
+            }
+            false
+        });
+    }
+
     /// Remove any unconsumed open-confirmation markers and handoff bundles when this window exits.
     pub(crate) fn cleanup_pending_window_moves(&mut self) {
         for stage in self.pending_handoff_stages.drain(..) {
@@ -735,7 +761,7 @@ impl crate::PdfCraftApp {
                 ctx.request_repaint();
             })
             .map_err(|e| format!("couldn't start document handoff worker: {e}"))?;
-        self.pending_handoff_stages.push(PendingHandoffStage { tab_key, cancelled, receiver: rx });
+        self.pending_handoff_stages.push(PendingHandoffStage { tab_key, doc_id: id, cancelled, receiver: rx });
         Ok(())
     }
 
@@ -795,8 +821,9 @@ impl crate::PdfCraftApp {
             }
             Action::Reopen => {
                 if let Some(path) = self.closed_tabs.last().cloned() {
-                    // A tab may already have been reopened through File > Open.
-                    if let Some(index) = self.views.iter().position(|v| self.session.get(v.id).is_some_and(|d| d.path.as_deref() == Some(&path))) {
+                    // A tab may already have been reopened through File > Open (ignore handed-off
+                    // or recovered drafts whose path is only a Save-As suggestion).
+                    if let Some(index) = self.tab_showing(&path) {
                         self.active = Some(index);
                         self.closed_tabs.pop();
                     } else {
@@ -1737,6 +1764,7 @@ mod tests {
         .unwrap();
         cancel_app.pending_handoff_stages.push(PendingHandoffStage {
             tab_key,
+            doc_id,
             cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             receiver: rx,
         });
@@ -1784,6 +1812,7 @@ mod tests {
         .unwrap();
         cancel_app.pending_handoff_stages.push(PendingHandoffStage {
             tab_key: tab_key2,
+            doc_id: doc_id2,
             cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             receiver: rx2,
         });
@@ -1826,6 +1855,7 @@ mod tests {
         .unwrap();
         cancel_app.pending_handoff_stages.push(PendingHandoffStage {
             tab_key: tab_key2,
+            doc_id: doc_id2,
             cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             receiver: rx3,
         });
