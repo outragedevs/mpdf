@@ -169,11 +169,19 @@ impl crate::PdfCraftApp {
         let Some(promoted) = promoter() else {
             return false;
         };
+        let selected_stamp = match self.quick_tool {
+            crate::QuickTool::CustomStamp(i) => self.custom_stamps.get(i).cloned(),
+            _ => None,
+        };
         let local_recent = std::mem::take(&mut self.local_recent_opens);
         if let Some(json) = promoted.saved_json {
             self.restore(&json);
             if self.os_key_store_ids {
                 self.refresh_os_key_store_ids();
+            }
+            if let Some(chosen) = selected_stamp {
+                self.quick_tool =
+                    self.custom_stamps.iter().position(|s| s == &chosen).map_or(crate::QuickTool::Select, crate::QuickTool::CustomStamp);
             }
         }
         // Keep an explicit `--javascript=off` launch override active even if the closing primary
