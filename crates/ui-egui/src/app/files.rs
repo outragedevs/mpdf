@@ -215,7 +215,7 @@ impl PdfCraftApp {
         self.deferred_opens.append(&mut queue);
     }
 
-    pub(crate) fn poll_pending_opens(&mut self) {
+    pub fn poll_pending_opens(&mut self) {
         if let Some(pending) = &self.pending_doc_then
             && self.pending_full_screen.is_none()
             && !self.has_blocking_prompt()
@@ -294,6 +294,27 @@ impl PdfCraftApp {
         self.settle_launch_layout();
     }
 
+    /// Attach deferred launch options to a still-pending earlier CLI file (e.g. a password prompt
+    /// or async open from `encrypted.pdf missing.pdf --page 2`) when the final CLI file fails.
+    pub fn attach_fallback_launch_options(&mut self, mut options: Vec<(String, String)>) -> bool {
+        if options.is_empty() {
+            return true;
+        }
+        if let Some(prompt) = self.password_prompt.as_mut()
+            && prompt.launch_options.is_empty()
+        {
+            prompt.launch_options.append(&mut options);
+            return true;
+        }
+        if let Some(pending) = self.pending_opens.last_mut()
+            && pending.launch_options.is_empty()
+        {
+            pending.launch_options.append(&mut options);
+            return true;
+        }
+        false
+    }
+
     /// Apply launch options when the final startup CLI file fails to open or its password prompt
     /// is cancelled: if an earlier file from the same CLI launch opened (`launch_fallback_doc`),
     /// apply all view and UI options to that tab; otherwise apply only non-document UI options
@@ -301,8 +322,14 @@ impl PdfCraftApp {
     pub fn apply_failed_launch_options(&mut self, options: &[(String, String)]) {
         if options.is_empty() {
             self.launch_fallback_doc = None;
+            self.launch_fallback_pending = false;
             return;
         }
+        if self.launch_fallback_pending && self.attach_fallback_launch_options(options.to_vec()) {
+            self.launch_fallback_pending = false;
+            return;
+        }
+        self.launch_fallback_pending = false;
         let fallback = self.launch_fallback_doc.take().and_then(|id| self.views.iter().position(|v| v.id == id));
         if let Some(i) = fallback {
             self.active = Some(i);
@@ -396,6 +423,9 @@ impl PdfCraftApp {
                             crate::tab_context::complete_ack_bytes(pending.open_ack, true, opened_bytes.as_deref().map(Vec::as_slice));
                             if !pending.launch_options.is_empty() {
                                 self.launch_fallback_doc = None;
+                                self.launch_fallback_pending = false;
+                            } else if self.launch_fallback_pending {
+                                self.launch_fallback_doc = Some(id);
                             }
                             self.run_or_defer_doc_then(id, pending.launch_options, pending.then);
                         }
@@ -578,10 +608,16 @@ impl PdfCraftApp {
         if let Some(p) = path {
             #[cfg(target_os = "macos")]
             macos_association::repair(std::path::Path::new(&p));
+            let entry = RecentFile { name: name.to_string(), path: p.clone(), pages, size };
             self.recent.retain(|r| r.path != p);
             self.recent_check.opened(&p);
-            self.recent.insert(0, RecentFile { name: name.to_string(), path: p, pages, size });
+            self.recent.insert(0, entry.clone());
             self.recent.truncate(self.recent_limit);
+            if self.read_only_settings {
+                self.local_recent_opens.retain(|r| r.path != p);
+                self.local_recent_opens.insert(0, entry);
+                self.local_recent_opens.truncate(self.recent_limit.max(1));
+            }
         }
         // What the form's scripts said while it opened (messages, errors) shows now, not with
         // the next edit.
@@ -856,7 +892,14 @@ impl PdfCraftApp {
                 let opened_bytes = self.views.last().and_then(|v| self.session.get(v.id)).map(|d| d.bytes.clone());
                 crate::tab_context::complete_ack_bytes(p.open_ack.take(), true, opened_bytes.as_deref().map(Vec::as_slice));
                 if let Some(doc) = self.views.last().map(|view| view.id) {
-                    self.run_or_defer_doc_then(doc, std::mem::take(&mut p.launch_options), p.then);
+                    let opts = std::mem::take(&mut p.launch_options);
+                    if !opts.is_empty() {
+                        self.launch_fallback_doc = None;
+                        self.launch_fallback_pending = false;
+                    } else if self.launch_fallback_pending {
+                        self.launch_fallback_doc = Some(doc);
+                    }
+                    self.run_or_defer_doc_then(doc, opts, p.then);
                 }
             }
             // Wrong password: the new prompt is for the same bytes, so it keeps the snapshot

@@ -1005,7 +1005,8 @@ fn app_creator<'a>(
             app.restore(&json);
         }
         // Apply any explicit `--javascript=on|off` forwarded from a parent window before any
-        // startup document (including XFA forms) opens.
+        // startup document (including XFA forms) opens, and retain it across settings promotion.
+        app.javascript_override = javascript;
         if let Some(js) = javascript {
             app.session.set_javascript(js);
         }

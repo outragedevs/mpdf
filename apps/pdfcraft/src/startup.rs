@@ -379,28 +379,38 @@ pub(super) fn open_files_with_options(
         }
     } else if let Some((last, init)) = files.split_last() {
         let mut fallback_doc = None;
+        let mut fallback_pending = false;
         for path in init {
             let outcome = if two_paged {
                 app.open_path_with_display_then(path, pdfcraft_ui_egui::canvas::PageLayout::TwoUp, false, None)
             } else {
                 app.open_path_then(path, None)
             };
-            if matches!(outcome, pdfcraft_ui_egui::OpenOutcome::Opened | pdfcraft_ui_egui::OpenOutcome::Focused)
-                && let Some(id) = app.active.and_then(|i| app.views.get(i)).map(|v| v.id)
-            {
-                fallback_doc = Some(id);
+            match outcome {
+                pdfcraft_ui_egui::OpenOutcome::Opened | pdfcraft_ui_egui::OpenOutcome::Focused if app.password_prompt.is_none() => {
+                    if let Some(id) = app.active.and_then(|i| app.views.get(i)).map(|v| v.id) {
+                        fallback_doc = Some(id);
+                        fallback_pending = false;
+                    }
+                }
+                pdfcraft_ui_egui::OpenOutcome::Opened | pdfcraft_ui_egui::OpenOutcome::Focused | pdfcraft_ui_egui::OpenOutcome::Pending => {
+                    fallback_pending = true;
+                }
+                pdfcraft_ui_egui::OpenOutcome::Failed => {}
             }
         }
         app.launch_fallback_doc = fallback_doc;
+        app.launch_fallback_pending = fallback_pending;
         let outcome = app.open_path_with_launch_options(last, display_override, None, post_open.clone());
         match outcome {
-            pdfcraft_ui_egui::OpenOutcome::Opened | pdfcraft_ui_egui::OpenOutcome::Focused => {
+            pdfcraft_ui_egui::OpenOutcome::Opened | pdfcraft_ui_egui::OpenOutcome::Focused if app.password_prompt.is_none() => {
                 app.launch_fallback_doc = None;
+                app.launch_fallback_pending = false;
             }
             pdfcraft_ui_egui::OpenOutcome::Failed => {
                 app.apply_failed_launch_options(&post_open);
             }
-            pdfcraft_ui_egui::OpenOutcome::Pending => {}
+            pdfcraft_ui_egui::OpenOutcome::Opened | pdfcraft_ui_egui::OpenOutcome::Focused | pdfcraft_ui_egui::OpenOutcome::Pending => {}
         }
     }
 }
@@ -809,6 +819,24 @@ mod tests {
         app.submit_password(None);
         assert!(app.views.is_empty());
         assert!(matches!(app.dialog, Some(pdfcraft_ui_egui::Dialog::Preferences)), "--dialog preferences opens after cancelling password prompt");
+
+        // `encrypted.pdf missing.pdf --page 2`: when the final file fails on the worker while an
+        // earlier CLI file is awaiting a password prompt, `--page 2` reaches `encrypted.pdf`
+        // regardless of whether the user unlocks before or after the missing-file error arrives.
+        let mut app = PdfCraftApp::new();
+        let path_str = encrypted.to_str().unwrap().to_string();
+        let missing = encrypted.with_extension("missing.pdf").to_string_lossy().into_owned();
+        let opts = vec![("page".into(), "2".into())];
+        open_files_with_options(&mut app, &egui::Context::default(), &[path_str, missing], false, None, &opts, false);
+        assert!(app.views.is_empty(), "waiting for password");
+        app.submit_password(Some("secret".into()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while app.views.first().is_some_and(|v| v.current != 1) && std::time::Instant::now() < deadline {
+            app.poll_pending_opens();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(app.views.len(), 1);
+        assert_eq!(app.views[0].current, 1, "page 2 applied to earlier pending CLI file once unlocked");
 
         std::fs::remove_file(encrypted).unwrap();
     }

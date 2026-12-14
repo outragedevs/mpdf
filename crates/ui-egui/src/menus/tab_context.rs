@@ -159,8 +159,22 @@ impl crate::PdfCraftApp {
         let Some(promoted) = promoter() else {
             return false;
         };
+        let local_recent = std::mem::take(&mut self.local_recent_opens);
         if let Some(json) = promoted.saved_json {
             self.restore(&json);
+        }
+        // Keep an explicit `--javascript=on|off` launch override active even if the closing
+        // primary window saved a different value in `app.ron`.
+        if let Some(js) = self.javascript_override {
+            self.session.set_javascript(js);
+        }
+        // Merge files opened locally while this window was read-only onto the front of `recent`.
+        if !local_recent.is_empty() && self.recent_limit > 0 {
+            for entry in local_recent.into_iter().rev() {
+                self.recent.retain(|r| r.path != entry.path);
+                self.recent.insert(0, entry);
+            }
+            self.recent.truncate(self.recent_limit);
         }
         self.read_only_settings = false;
         self.settings_writer = Some(promoted.writer);
@@ -871,14 +885,19 @@ mod ui_tests {
         let mut app = crate::PdfCraftApp::new();
         app.recent.push(crate::RecentFile { name: "a.pdf".into(), path: "/tmp/a.pdf".into(), pages: 1, size: 1024 });
         app.read_only_settings = true;
+        app.javascript_override = Some(false);
+        app.session.set_javascript(false);
+        let pdf = pdfcraft_engine::Session::new().create_blank(595.0, 842.0, 1).unwrap();
+        app.open_bytes("local.pdf", Some("/tmp/local.pdf".into()), pdf.to_vec()).unwrap();
 
         // While read-only, clearing recent files is blocked with a clear notice.
         app.execute("file.clear_recent");
-        assert_eq!(app.recent.len(), 1);
+        assert_eq!(app.recent.len(), 2);
         assert!(app.toast.is_some());
 
         // Once the primary window closes and the promoter grants ownership, latest settings are
-        // reloaded and persistent writes (including clearing recent files) work normally.
+        // reloaded while preserving the explicit `--javascript=off` override and locally opened
+        // recent files.
         let lock_free = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = std::sync::Arc::clone(&lock_free);
         let saved = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -889,7 +908,13 @@ mod ui_tests {
             }
             let sink = std::sync::Arc::clone(&saved_sink);
             Some(crate::PromotedSettings {
-                saved_json: Some(serde_json::json!({ "javascript": false }).to_string()),
+                saved_json: Some(
+                    serde_json::json!({
+                        "javascript": true,
+                        "recent": [{"name": "primary.pdf", "path": "/tmp/primary.pdf", "pages": 2, "size": 512}]
+                    })
+                    .to_string(),
+                ),
                 writer: std::sync::Arc::new(move |json| {
                     sink.lock().unwrap().push(json.to_owned());
                     Ok(())
@@ -903,7 +928,12 @@ mod ui_tests {
         lock_free.store(true, std::sync::atomic::Ordering::Release);
         assert!(app.try_promote_settings());
         assert!(!app.read_only_settings);
-        assert!(!app.session.javascript(), "promoted window reloads latest settings from app.ron");
+        assert!(!app.session.javascript(), "explicit --javascript=off override survives promotion");
+        assert_eq!(
+            app.recent.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+            ["/tmp/local.pdf", "/tmp/primary.pdf"],
+            "locally opened recent files are merged ahead of primary app.ron entries"
+        );
         assert!(app.settings_writer.is_some());
 
         app.execute("file.clear_recent");

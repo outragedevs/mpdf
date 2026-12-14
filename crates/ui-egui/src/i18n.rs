@@ -1156,6 +1156,10 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Recent files can only be cleared in the primary PdfCraft window.",
         "Zuletzt geöffnete Dateien können nur im ersten PdfCraft-Fenster gelöscht werden.",
     ),
+    (
+        "Trusted certificates can only be changed in the primary PdfCraft window.",
+        "Vertrauenswürdige Zertifikate können nur im ersten PdfCraft-Fenster geändert werden.",
+    ),
     ("Couldn't save settings: {e}", "Einstellungen konnten nicht gespeichert werden: {e}"),
 ];
 

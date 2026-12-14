@@ -651,6 +651,10 @@ impl PdfCraftApp {
 
     /// Trust a certificate (Signatures panel ▸ Add to trusted certificates), revalidating.
     pub fn trust_certificate(&mut self, cert: Certificate) {
+        if self.read_only_settings {
+            self.notify_tr("Trusted certificates can only be changed in the primary PdfCraft window.");
+            return;
+        }
         let mut certs = self.session.trusted_certificates().to_vec();
         if !certs.iter().any(|c| c.raw == cert.raw) {
             certs.push(cert);

@@ -612,6 +612,15 @@ pub struct PdfCraftApp {
     /// Last document opened earlier in this startup's CLI file list, used as fallback target for
     /// view options (`--page`, `--zoom`, …) when the final CLI file fails to open.
     pub launch_fallback_doc: Option<DocId>,
+    /// Whether an earlier file in this startup's CLI file list is still pending (password prompt
+    /// or background worker) and may become the fallback target if the final CLI file fails.
+    pub launch_fallback_pending: bool,
+    /// Explicit `--javascript=on|off` passed at launch, preserved across settings promotion so
+    /// reloading `app.ron` from an exiting primary window never silently re-enables scripts.
+    pub javascript_override: Option<bool>,
+    /// Files opened locally in this window while it was read-only, merged onto `recent` if this
+    /// window later promotes to settings owner so they are not lost when `app.ron` is reloaded.
+    pub(crate) local_recent_opens: Vec<RecentFile>,
     /// Explicit starting window position (`--window-pos`) to apply once on the first frame for
     /// backends whose persisted window geometry may otherwise override `ViewportBuilder::position`.
     pub initial_window_pos: Option<egui::Pos2>,
