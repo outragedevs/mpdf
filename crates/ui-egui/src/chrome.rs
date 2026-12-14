@@ -574,6 +574,9 @@ fn tab_drag(app: &mut PdfCraftApp, ui: &egui::Ui, slots: &[(usize, Rect)], strip
             }
         });
         crate::drag_pointer::set_tab_drag_active(ui.ctx(), place_bit, false);
+        if place == Place::Main {
+            app.tab_drag_detach_cache = None;
+        }
         return None;
     };
     let recorded_button: Option<egui::PointerButton> = ui.ctx().data(|d| d.get_temp(button_id));
@@ -667,8 +670,9 @@ fn tab_drag(app: &mut PdfCraftApp, ui: &egui::Ui, slots: &[(usize, Rect)], strip
         TabDrop::NewWindow => {
             if !released {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                paint_tear_off_hint(ui, content, pos, app.tab_detach_block_reason(from));
+                paint_tear_off_hint(ui, content, pos, app.cached_tab_detach_block_reason(from));
             } else if !busy {
+                app.tab_drag_detach_cache = None;
                 let drop_pos = crate::drag_pointer::drop_window_position(ui.ctx(), pos, app.ui_scale, app.system_text_scale, app.monitor_at.as_ref());
                 app.open_tab_in_new_window(from, drop_pos);
             }

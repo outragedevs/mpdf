@@ -1316,7 +1316,6 @@ impl PdfCraftApp {
             Ok(bundle) => bundle,
             Err(e) => {
                 let msg = e.to_string();
-                self.remove_handoff(name);
                 if let Some((store, ack)) = open_ack {
                     store.write_open_ack(&ack, false);
                 }
@@ -1334,9 +1333,10 @@ impl PdfCraftApp {
         let prepared = match context.prepare_open(&meta.name, None, bytes.clone(), None) {
             Ok(prepared) => prepared,
             Err(pdfcraft_render::OpenError::NeedsPassword | pdfcraft_render::OpenError::WrongPassword) => {
-                self.remove_handoff(name);
                 if let Some((store, ack)) = open_ack {
                     store.write_open_ack(&ack, false);
+                } else {
+                    self.remove_handoff(name);
                 }
                 let msg = "encrypted documents cannot be handed off".to_string();
                 self.notify_fmt("Couldn't open the handed-off document: {e}", &[("e", &msg)]);
@@ -1344,7 +1344,6 @@ impl PdfCraftApp {
             }
             Err(e) => {
                 let msg = e.to_string();
-                self.remove_handoff(name);
                 if let Some((store, ack)) = open_ack {
                     store.write_open_ack(&ack, false);
                 }
@@ -1355,7 +1354,6 @@ impl PdfCraftApp {
         let id = match self.finish_open(&meta.name, None, bytes.len(), prepared, true) {
             Ok(id) => id,
             Err(e) => {
-                self.remove_handoff(name);
                 if let Some((store, ack)) = open_ack {
                     store.write_open_ack(&ack, false);
                 }
@@ -1371,9 +1369,10 @@ impl PdfCraftApp {
             if let Some(idx) = view_idx {
                 self.close_tab(idx);
             }
-            self.remove_handoff(name);
             if let Some((store, ack)) = open_ack {
                 store.write_open_ack(&ack, false);
+            } else {
+                self.remove_handoff(name);
             }
             let msg = "encrypted documents cannot be handed off".to_string();
             self.notify_fmt("Couldn't open the handed-off document: {e}", &[("e", &msg)]);
@@ -1400,9 +1399,11 @@ impl PdfCraftApp {
         }
         // Persist a durable recovery snapshot BEFORE removing the handoff bundle or confirming
         // `--open-ack` so there is never a crash-recovery gap after the parent closes its tab.
+        // On failure (e.g. full disk), leave the handoff bundle intact on disk: a live parent
+        // removes it upon seeing `OpenAckState::Failed`, while if the parent already crashed this
+        // bundle remains recoverable once disk space is freed.
         if !self.autosave_doc_now(id) {
             self.close_tab(view_idx);
-            self.remove_handoff(name);
             if let Some((store, ack)) = open_ack {
                 store.write_open_ack(&ack, false);
             }

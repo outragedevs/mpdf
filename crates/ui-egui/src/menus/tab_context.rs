@@ -7,6 +7,28 @@ const PENDING_WINDOW_MOVE_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// Gentle poll cadence while waiting for a child window's open confirmation.
 const PENDING_WINDOW_MOVE_POLL: std::time::Duration = std::time::Duration::from_millis(120);
 
+/// A staged `--handoff` bundle prepared on a background worker thread and ready for the UI thread
+/// to launch a new window and register its [`PendingWindowMove`].
+struct StagedHandoff {
+    tab_key: u64,
+    doc_id: DocId,
+    expected_path: Option<String>,
+    expected_generation: u64,
+    expected_fingerprint: String,
+    close_source_tab: bool,
+    handoff_name: String,
+    ack_name: Option<String>,
+    store: crate::RecoveryStore,
+    request: crate::new_window::NewWindowRequest,
+}
+
+/// An in-flight background worker staging a `--handoff` bundle off the UI thread so writing and
+/// syncing large PDFs to slow/network storage cannot stall the UI.
+pub(crate) struct PendingHandoffStage {
+    tab_key: u64,
+    receiver: std::sync::mpsc::Receiver<Result<StagedHandoff, String>>,
+}
+
 /// A source tab waiting for a newly spawned child window to confirm that the document opened
 /// before closing it here (so a missing file, read error, replaced file on disk, active Save As
 /// dialog, parent edit during launch, or cancelled password prompt never loses work).
@@ -229,16 +251,45 @@ impl crate::PdfCraftApp {
         }
     }
 
-    /// Poll child windows that are opening tabs moved from this window; close a source tab only
-    /// after its child confirms the exact same document bytes opened, no Save As / modal dialog is
-    /// in flight, and no new edits or typing occurred in this window since the launch.
+    /// Poll background handoff staging workers and child windows opening tabs moved from this
+    /// window; close a source tab only after its child confirms the exact same document bytes
+    /// opened, no Save As / modal dialog is in flight, and no new edits or typing occurred in this
+    /// window since the launch.
     pub(crate) fn poll_pending_window_moves(&mut self, ctx: &egui::Context) {
-        if self.pending_window_moves.is_empty() {
+        if self.pending_handoff_stages.is_empty() && self.pending_window_moves.is_empty() {
             return;
+        }
+        let mut ready_stages = Vec::new();
+        let mut stage_errors = Vec::new();
+        let mut still_pending = false;
+        self.pending_handoff_stages.retain(|stage| match stage.receiver.try_recv() {
+            Ok(Ok(staged)) => {
+                ready_stages.push(staged);
+                false
+            }
+            Ok(Err(err)) => {
+                stage_errors.push(err);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                still_pending = true;
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                stage_errors.push("document handoff worker stopped unexpectedly".into());
+                false
+            }
+        });
+        for err in stage_errors {
+            self.notify_fmt("Couldn't open a new window: {e}", &[("e", &err)]);
+        }
+        for staged in ready_stages {
+            if let Err(err) = self.finish_staged_handoff(staged) {
+                self.notify_fmt("Couldn't open a new window: {e}", &[("e", &err)]);
+            }
         }
         let defer_close = self.pickers.pending() || self.modal_open() || self.fixed_pdf_job.is_some();
         let mut to_close = Vec::new();
-        let mut still_pending = false;
         self.pending_window_moves.retain_mut(|pending| {
             if pending.confirmed.is_none() {
                 if let Some(ack) = &pending.ack_name {
@@ -327,8 +378,45 @@ impl crate::PdfCraftApp {
         }
     }
 
+    /// Launch the new window for a staged handoff bundle and register its [`PendingWindowMove`],
+    /// cleaning up the bundle and confirmation marker immediately if spawning fails.
+    fn finish_staged_handoff(&mut self, staged: StagedHandoff) -> Result<(), String> {
+        if let Err(e) = self.launch_new_window(&staged.request) {
+            staged.store.remove_handoff(&staged.handoff_name);
+            if let Some(ack) = &staged.ack_name {
+                staged.store.remove_open_ack(ack);
+            }
+            return Err(e);
+        }
+        self.pending_window_moves.push(PendingWindowMove {
+            tab_key: staged.tab_key,
+            doc_id: staged.doc_id,
+            expected_path: staged.expected_path,
+            expected_generation: staged.expected_generation,
+            expected_fingerprint: staged.expected_fingerprint,
+            close_source_tab: staged.close_source_tab && staged.ack_name.is_some(),
+            handoff_name: Some(staged.handoff_name),
+            ack_name: staged.ack_name,
+            store: staged.store,
+            started: std::time::Instant::now(),
+            confirmed: None,
+        });
+        if let Some(ctx) = &self.ctx {
+            ctx.request_repaint_after(PENDING_WINDOW_MOVE_POLL);
+        }
+        Ok(())
+    }
+
     /// Remove any unconsumed open-confirmation markers and handoff bundles when this window exits.
     pub(crate) fn cleanup_pending_window_moves(&mut self) {
+        for stage in self.pending_handoff_stages.drain(..) {
+            if let Ok(Ok(staged)) = stage.receiver.try_recv() {
+                staged.store.remove_handoff(&staged.handoff_name);
+                if let Some(ack) = &staged.ack_name {
+                    staged.store.remove_open_ack(ack);
+                }
+            }
+        }
         for pending in self.pending_window_moves.drain(..) {
             if pending.confirmed.is_none() {
                 if let Some(ack) = &pending.ack_name {
@@ -339,6 +427,23 @@ impl crate::PdfCraftApp {
                 }
             }
         }
+    }
+
+    /// Cached version of [`Self::tab_detach_block_reason`] for the per-frame tear-off drag badge,
+    /// avoiding repeated AcroForm/XFA scans while hovering outside the window. On drop,
+    /// [`Self::open_tab_in_new_window_result`] always re-runs the full uncached check.
+    pub(crate) fn cached_tab_detach_block_reason(&mut self, index: usize) -> Option<&'static str> {
+        let view = self.views.get(index)?;
+        let doc = self.session.get(view.id)?;
+        let key = (view.view_key(), view.id, doc.edit_generation(), doc.dirty);
+        if let Some((k_view, k_doc, k_gen, k_dirty, reason)) = self.tab_drag_detach_cache
+            && (k_view, k_doc, k_gen, k_dirty) == key
+        {
+            return reason;
+        }
+        let reason = self.tab_detach_block_reason(index);
+        self.tab_drag_detach_cache = Some((key.0, key.1, key.2, key.3, reason));
+        reason
     }
 
     /// If tab `index` cannot currently be opened in a new window, returns the English UI message
@@ -471,6 +576,9 @@ impl crate::PdfCraftApp {
         let Some(store) = self.recovery.clone().or_else(|| self.restart_store.clone()) else {
             return Err("Save the document first to open it in a new window.".into());
         };
+        if self.pending_handoff_stages.iter().any(|s| s.tab_key == tab_key) {
+            return Ok(());
+        }
         let meta = crate::HandoffMeta {
             name: doc.name.clone(),
             path: clean_path.clone(),
@@ -481,51 +589,64 @@ impl crate::PdfCraftApp {
         };
         let expected_generation = doc.edit_generation();
         let bytes = self.session.save_bytes(id).map_err(|e| e.to_string())?;
-        let expected_fingerprint = crate::RecoveryStore::content_fingerprint(&bytes);
-        let handoff_name = store.write_handoff(&meta, &bytes).map_err(|e| format!("couldn't prepare document handoff: {e}"))?;
+        if bytes.len() as u64 > crate::recovery::MAX_HANDOFF_BYTES {
+            return Err("couldn't prepare document handoff: handoff document is too large".into());
+        }
         let close_source_tab = self.views.len() > 1;
-        // Always try to create an open confirmation marker for staged handoffs (even when this
-        // window keeps its single tab) so failed or crashed child launches clean up the bundle.
-        let ack_name = match store.create_open_ack() {
-            Ok(name) => Some(name),
-            Err(e) => {
-                log::warn!("couldn't create open confirmation marker: {e}");
-                None
-            }
+        let position_physical = position.is_some() && !cfg!(target_os = "macos");
+        let javascript = Some(self.session.javascript());
+        let build_staged = move || -> Result<StagedHandoff, String> {
+            let expected_fingerprint = crate::RecoveryStore::content_fingerprint(&bytes);
+            let handoff_name = store.write_handoff(&meta, &bytes).map_err(|e| format!("couldn't prepare document handoff: {e}"))?;
+            // Always try to create an open confirmation marker for staged handoffs (even when this
+            // window keeps its single tab) so failed or crashed child launches clean up the bundle.
+            let ack_name = match store.create_open_ack() {
+                Ok(name) => Some(name),
+                Err(e) => {
+                    log::warn!("couldn't create open confirmation marker: {e}");
+                    None
+                }
+            };
+            let request = crate::new_window::NewWindowRequest {
+                path: None,
+                handoff: Some(handoff_name.clone()),
+                page: Some(page),
+                zoom_percent,
+                position,
+                position_physical,
+                open_ack: ack_name.clone(),
+                javascript,
+            };
+            Ok(StagedHandoff {
+                tab_key,
+                doc_id: id,
+                expected_path: clean_path,
+                expected_generation,
+                expected_fingerprint,
+                close_source_tab,
+                handoff_name,
+                ack_name,
+                store,
+                request,
+            })
         };
-        let request = crate::new_window::NewWindowRequest {
-            path: None,
-            handoff: Some(handoff_name.clone()),
-            page: Some(page),
-            zoom_percent,
-            position,
-            position_physical: position.is_some() && !cfg!(target_os = "macos"),
-            open_ack: ack_name.clone(),
-            javascript: Some(self.session.javascript()),
+        if self.run_inline || self.ctx.is_none() {
+            let staged = build_staged()?;
+            return self.finish_staged_handoff(staged);
+        }
+        let Some(ctx) = self.ctx.clone() else {
+            let staged = build_staged()?;
+            return self.finish_staged_handoff(staged);
         };
-        if let Err(e) = self.launch_new_window(&request) {
-            store.remove_handoff(&handoff_name);
-            if let Some(ack) = ack_name {
-                store.remove_open_ack(&ack);
-            }
-            return Err(e);
-        }
-        self.pending_window_moves.push(PendingWindowMove {
-            tab_key,
-            doc_id: id,
-            expected_path: clean_path,
-            expected_generation,
-            expected_fingerprint,
-            close_source_tab: close_source_tab && ack_name.is_some(),
-            handoff_name: Some(handoff_name),
-            ack_name,
-            store,
-            started: std::time::Instant::now(),
-            confirmed: None,
-        });
-        if let Some(ctx) = &self.ctx {
-            ctx.request_repaint_after(PENDING_WINDOW_MOVE_POLL);
-        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("pdfcraft-handoff".into())
+            .spawn(move || {
+                let _ = tx.send(build_staged());
+                ctx.request_repaint();
+            })
+            .map_err(|e| format!("couldn't start document handoff worker: {e}"))?;
+        self.pending_handoff_stages.push(PendingHandoffStage { tab_key, receiver: rx });
         Ok(())
     }
 
@@ -1423,6 +1544,42 @@ mod tests {
         let mut child_no_rec_clean = crate::PdfCraftApp::new();
         child_no_rec_clean.restart_store = Some(pathless_store.clone());
         assert!(child_no_rec_clean.open_handoff_with_launch_options(&pathless_handoff, None, Vec::new()).is_err());
+        // Failed autosave leaves the handoff bundle intact on disk so a dead parent's work is not lost.
+        assert!(pathless_store.has_handoff(&pathless_handoff), "failed child autosave leaves handoff bundle recoverable");
+
+        // 3. `renew_recovery` (e.g. Sanitize / Apply Redactions) preserves `recovered_paths`, so a
+        //    subsequent Save still requires Save As instead of overwriting the sidecar path.
+        child_crafted.renew_recovery(crafted_id);
+        assert!(child_crafted.recovered_paths.contains(&crafted_id), "renew_recovery keeps recovered_paths intact (#3923)");
+
+        // 4. Orphaned handoff recovery preserves placed_signature and redactions across a crash
+        //    and promotes the bundle into a normal recovery key (never storing `handoff-*` in
+        //    `recovery_keys`).
+        let orphan_dir = dir.join("orphan-meta");
+        let orphan_store = crate::RecoveryStore::new(&orphan_dir);
+        let orphan_name = orphan_store
+            .write_handoff(
+                &crate::HandoffMeta {
+                    name: "signed-redacted.pdf".into(),
+                    path: Some("/tmp/signed-redacted.pdf".into()),
+                    dirty: true,
+                    placed_signature: true,
+                    redactions: crate::Redactions { applied: 2, ..Default::default() },
+                    instance: None,
+                },
+                base_pdf,
+            )
+            .unwrap();
+        let mut recover_app = crate::PdfCraftApp::new();
+        recover_app.enable_recovery(crate::RecoveryStore::new(&orphan_dir));
+        assert_eq!(recover_app.recoverable.len(), 1);
+        assert!(recover_app.recoverable[0].placed_signature);
+        assert_eq!(recover_app.recoverable[0].redactions.applied, 2);
+        recover_app.recover(std::slice::from_ref(&orphan_name));
+        let rec_id = recover_app.views[0].id;
+        assert!(recover_app.placed_signatures.contains(&rec_id), "placed_signature restored from orphaned handoff");
+        assert_eq!(recover_app.redactions.get(&rec_id).copied().unwrap_or_default().applied, 2, "redactions restored from orphaned handoff");
+        assert!(!orphan_store.has_handoff(&orphan_name), "promoted orphaned handoff removed once normal snapshot persisted");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1727,7 +1884,14 @@ mod ui_tests {
         h.run_steps(2);
         assert!(h.query_by_label("Open in new window").is_some(), "non-encrypted unsaved tab is detachable via handoff");
         h.event(Event::PointerButton { pos: outside, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
-        h.run_steps(4);
+        // Background handoff staging runs off the UI thread when `ctx` is live; pump frames until it finishes.
+        for _ in 0..80 {
+            h.run_steps(2);
+            if launched.lock().unwrap().len() >= 2 && h.state().views.len() == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert_eq!(launched.lock().unwrap().len(), 2, "non-encrypted unsaved tab launches via --handoff");
         assert!(launched.lock().unwrap()[1].handoff.is_some());
         assert_eq!(h.state().views.len(), 1, "unsaved source tab closed after child confirmed handoff");

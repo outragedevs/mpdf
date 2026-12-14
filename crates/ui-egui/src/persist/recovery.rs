@@ -56,6 +56,13 @@ pub struct RecoveryMeta {
     /// dataset import and opening scripts to preserve user edits.
     #[serde(default)]
     pub xfa_initialized: bool,
+    /// A Fill & Sign signature/initials was placed since the last save, so the first save after
+    /// recovery still asks whether to lock it (#2149).
+    #[serde(default)]
+    pub placed_signature: bool,
+    /// Pending redaction save-naming state (`_Redacted` / avoiding overwrite of redacted files).
+    #[serde(default)]
+    pub redactions: crate::Redactions,
 }
 
 /// The recovery folder.
@@ -285,6 +292,8 @@ impl RecoveryStore {
                         encrypted: false,
                         instance: None,
                         xfa_initialized: false,
+                        placed_signature: false,
+                        redactions: crate::Redactions::default(),
                     }
                 }));
             } else if ext == Some("bin") && Self::is_handoff_name(key) {
@@ -298,9 +307,9 @@ impl RecoveryStore {
                     .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(0, |d| d.as_secs());
-                let (name, orig_path) = match handoff_meta {
-                    Some(m) => (m.name, m.path),
-                    None => (format!("{key}.pdf"), None),
+                let (name, orig_path, placed_signature, redactions) = match handoff_meta {
+                    Some(m) => (m.name, m.path, m.placed_signature, m.redactions),
+                    None => (format!("{key}.pdf"), None, false, crate::Redactions::default()),
                 };
                 out.push(RecoveryMeta {
                     key: key.to_string(),
@@ -310,6 +319,8 @@ impl RecoveryStore {
                     encrypted: false,
                     instance: None,
                     xfa_initialized: true,
+                    placed_signature,
+                    redactions,
                 });
             }
         }
@@ -651,10 +662,13 @@ impl RecoveryStore {
         let name = format!("{HANDOFF_START}{}-{}-{}", now_secs(), std::process::id(), CLAIMS.fetch_add(1, Ordering::Relaxed));
         let bin_path = self.dir.join(format!("{name}{HANDOFF_BIN_END}"));
         let meta_path = self.dir.join(format!("{name}{HANDOFF_META_END}"));
-        crate::editing::write_atomically(&bin_path.to_string_lossy(), bytes)?;
+        // Publish `.meta` (carrying the live owner's instance lock) BEFORE `.bin`: `list()` scans
+        // `*.bin` and skips bundles owned by a live instance, so another window scanning mid-write
+        // can never mistake a live handoff for an orphaned `.bin` without metadata.
         let json = serde_json::to_vec(&stamped).map_err(std::io::Error::other)?;
-        if let Err(e) = crate::editing::write_atomically(&meta_path.to_string_lossy(), &json) {
-            let _ = std::fs::remove_file(&bin_path);
+        crate::editing::write_atomically(&meta_path.to_string_lossy(), &json)?;
+        if let Err(e) = crate::editing::write_atomically(&bin_path.to_string_lossy(), bytes) {
+            let _ = std::fs::remove_file(&meta_path);
             return Err(e);
         }
         Ok(name)
@@ -790,6 +804,7 @@ struct PendingWrite {
     meta: RecoveryMeta,
     bytes: Arc<Vec<u8>>,
     wake: Option<egui::Context>,
+    cleanup_handoff: Option<String>,
 }
 
 #[derive(Default)]
@@ -884,9 +899,16 @@ impl AutosaveWriter {
         meta: RecoveryMeta,
         bytes: Arc<Vec<u8>>,
         wake: Option<egui::Context>,
+        cleanup_handoff: Option<String>,
     ) -> std::io::Result<()> {
         if !self.ensure_thread() {
-            return store.write(&meta, &bytes);
+            let res = store.write(&meta, &bytes);
+            if res.is_ok()
+                && let Some(handoff) = &cleanup_handoff
+            {
+                store.remove_handoff(handoff);
+            }
+            return res;
         }
         let mut state = lock_writer(&self.shared.state);
         state.next_seq = state.next_seq.wrapping_add(1);
@@ -894,7 +916,7 @@ impl AutosaveWriter {
         state.latest_seq.insert(meta.key.clone(), seq);
         state.failed.retain(|(_, k)| k != &meta.key);
         self.shared.has_failures.store(!state.failed.is_empty(), Ordering::Release);
-        let job = PendingWrite { seq, doc, store, meta, bytes, wake };
+        let job = PendingWrite { seq, doc, store, meta, bytes, wake, cleanup_handoff };
         if let Some(existing) = state.pending.iter_mut().find(|p| p.meta.key == job.meta.key) {
             *existing = job;
         } else {
@@ -1093,6 +1115,10 @@ fn autosave_worker(shared: Arc<WriterShared>) {
         };
         if cancelled_after_write {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.store.remove(&job.meta.key)));
+        } else if result.is_ok()
+            && let Some(handoff) = &job.cleanup_handoff
+        {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.store.remove_handoff(handoff)));
         }
         let mut notify_wake = None;
         {
@@ -1185,8 +1211,11 @@ impl PdfCraftApp {
                 encrypted: snap.encrypted,
                 instance: store.instance(),
                 xfa_initialized: snap.xfa_initialized,
+                placed_signature: self.placed_signatures.contains(&snap.doc),
+                redactions: self.redactions.get(&snap.doc).copied().unwrap_or_default(),
             };
-            if let Err(e) = self.autosave_writer.enqueue(snap.doc, store.clone(), meta, snap.bytes, Some(ctx.clone())) {
+            let cleanup_handoff = self.orphaned_handoff_keys.get(&snap.doc).cloned();
+            if let Err(e) = self.autosave_writer.enqueue(snap.doc, store.clone(), meta, snap.bytes, Some(ctx.clone()), cleanup_handoff) {
                 log::warn!("autosave failed: {e}");
                 self.session.autosave_failed(snap.doc);
             }
@@ -1206,12 +1235,16 @@ impl PdfCraftApp {
                 encrypted: snap.encrypted,
                 instance: store.instance(),
                 xfa_initialized: snap.xfa_initialized,
+                placed_signature: self.placed_signatures.contains(&snap.doc),
+                redactions: self.redactions.get(&snap.doc).copied().unwrap_or_default(),
             };
             if let Err(e) = store.write(&meta, &snap.bytes) {
                 log::warn!("autosave failed: {e}");
                 // Still due: the next autosave writes it. After `renew_recovery` there is no
                 // older snapshot to fall back on.
                 self.session.autosave_failed(snap.doc);
+            } else if let Some(handoff) = self.orphaned_handoff_keys.remove(&snap.doc) {
+                store.remove_handoff(&handoff);
             }
         }
     }
@@ -1265,23 +1298,34 @@ impl PdfCraftApp {
         store.take_handoff(name)
     }
 
-    /// Drop a document's recovery entry (it was saved, discarded or closed).
-    pub(crate) fn forget_recovery(&mut self, doc: pdfcraft_engine::DocId) {
-        // Saved (to a destination the user chose), closed or reloaded from its file: the path is
-        // no longer only what the sidecar said.
-        self.recovered_paths.remove(&doc);
+    /// Drop a document's on-disk recovery snapshot without clearing [`Self::recovered_paths`]
+    /// (used when replacing a snapshot in place via [`Self::renew_recovery`], where the user has
+    /// not yet confirmed the path via Save).
+    fn drop_recovery_snapshot(&mut self, doc: pdfcraft_engine::DocId) {
         if let (Some(store), Some(key)) = (&self.recovery, self.recovery_keys.remove(&doc))
             && self.autosave_writer.cancel_and_wait_key(&key)
         {
             store.remove(&key);
         }
+        if let (Some(store), Some(handoff)) = (&self.recovery, self.orphaned_handoff_keys.remove(&doc)) {
+            store.remove_handoff(&handoff);
+        }
+    }
+
+    /// Drop a document's recovery entry (it was saved, discarded or closed).
+    pub(crate) fn forget_recovery(&mut self, doc: pdfcraft_engine::DocId) {
+        // Saved (to a destination the user chose), closed or reloaded from its file: the path is
+        // no longer only what the sidecar said.
+        self.recovered_paths.remove(&doc);
+        self.drop_recovery_snapshot(doc);
     }
 
     /// Replace a document's recovery snapshot with its current state now. After an edit that takes
     /// content out (Apply Redactions, Sanitize, Remove Hidden Information), the last snapshot still
     /// holds what went, until the next autosave, and for good if the app is killed before then.
+    /// Keeps `recovered_paths` intact so a sidecar-suggested path still requires Save As (#3923).
     pub(crate) fn renew_recovery(&mut self, doc: pdfcraft_engine::DocId) {
-        self.forget_recovery(doc);
+        self.drop_recovery_snapshot(doc);
         self.autosave_now();
     }
 
@@ -1372,17 +1416,21 @@ impl PdfCraftApp {
         if meta.path.is_some() {
             self.recovered_paths.insert(id);
         }
+        if meta.placed_signature {
+            self.placed_signatures.insert(id);
+        }
+        if meta.redactions.applied > 0 || meta.redactions.restores_saved() {
+            self.redactions.insert(id, meta.redactions);
+        }
         // Recovering an orphaned `handoff-*` bundle promotes it into a normal recovery snapshot
-        // owned by this instance before deleting the old `.bin`/`.meta` files.
+        // owned by this instance before deleting the old `.bin`/`.meta` files. If promotion fails
+        // right now (e.g. full disk), remember the old handoff key separately rather than storing
+        // a `handoff-*` stem in `recovery_keys`, so the next autosave writes under a normal key
+        // and cleans up the old bundle only after succeeding.
         if RecoveryStore::is_handoff_name(&meta.key) {
+            self.orphaned_handoff_keys.insert(id, meta.key.clone());
             self.session.autosave_failed(id);
-            if self.autosave_doc_now(id) {
-                if let Some(store) = &self.recovery {
-                    store.remove_handoff(&meta.key);
-                }
-            } else {
-                self.recovery_keys.insert(id, meta.key.clone());
-            }
+            let _ = self.autosave_doc_now(id);
             return;
         }
         self.recovery_keys.insert(id, meta.key.clone());
@@ -1394,6 +1442,8 @@ impl PdfCraftApp {
                 meta.encrypted = doc.info.encrypted;
                 meta.xfa_initialized = doc.info.xfa.is_some();
             }
+            meta.placed_signature = self.placed_signatures.contains(&id);
+            meta.redactions = self.redactions.get(&id).copied().unwrap_or_default();
             store.repair_meta(&meta);
         }
     }
@@ -1494,6 +1544,8 @@ mod idle_tests {
             encrypted: false,
             instance: store.instance(),
             xfa_initialized: false,
+            placed_signature: false,
+            redactions: crate::Redactions::default(),
         };
         store.write(&meta, b"%PDF-1.7").unwrap();
         assert!(RecoveryStore::new(dir.path()).list().is_empty(), "held by a live instance");
@@ -1708,6 +1760,8 @@ mod sidecar_tests {
             encrypted: false,
             instance: None,
             xfa_initialized: false,
+            placed_signature: false,
+            redactions: crate::Redactions::default(),
         };
         store.write(&meta, b"%PDF-1.7\n").unwrap();
         let listed = store.list();
@@ -1922,16 +1976,18 @@ mod async_autosave_tests {
             encrypted: false,
             instance: None,
             xfa_initialized: false,
+            placed_signature: false,
+            redactions: crate::Redactions::default(),
         };
-        writer.enqueue(pdfcraft_engine::DocId(1), store.clone(), meta("k1"), Arc::new(b"%PDF-1.7-k1".to_vec()), None).unwrap();
+        writer.enqueue(pdfcraft_engine::DocId(1), store.clone(), meta("k1"), Arc::new(b"%PDF-1.7-k1".to_vec()), None, None).unwrap();
         entered.recv_timeout(Duration::from_secs(5)).expect("k1 write started");
 
         // While k1 is blocked in flight, enqueue two versions of k2; the first must be coalesced
         // away and only the newest bytes written once.
         let v1 = Arc::new(b"%PDF-1.7-v1".to_vec());
         let v1_weak = Arc::downgrade(&v1);
-        writer.enqueue(pdfcraft_engine::DocId(2), store.clone(), meta("k2"), v1, None).unwrap();
-        writer.enqueue(pdfcraft_engine::DocId(2), store.clone(), meta("k2"), Arc::new(b"%PDF-1.7-v2".to_vec()), None).unwrap();
+        writer.enqueue(pdfcraft_engine::DocId(2), store.clone(), meta("k2"), v1, None, None).unwrap();
+        writer.enqueue(pdfcraft_engine::DocId(2), store.clone(), meta("k2"), Arc::new(b"%PDF-1.7-v2".to_vec()), None, None).unwrap();
         assert!(v1_weak.upgrade().is_none(), "superseded snapshot buffer must be dropped immediately");
 
         gate.release();
@@ -2040,8 +2096,10 @@ mod async_autosave_tests {
             encrypted: false,
             instance: None,
             xfa_initialized: false,
+            placed_signature: false,
+            redactions: crate::Redactions::default(),
         };
-        writer.enqueue(pdfcraft_engine::DocId(1), store.clone(), meta, Arc::new(b"%PDF-1.7-hung".to_vec()), None).unwrap();
+        writer.enqueue(pdfcraft_engine::DocId(1), store.clone(), meta, Arc::new(b"%PDF-1.7-hung".to_vec()), None, None).unwrap();
         entered.recv_timeout(Duration::from_secs(5)).expect("hung write started");
 
         let started = Instant::now();
@@ -2125,8 +2183,10 @@ mod async_autosave_tests {
             encrypted: false,
             instance: None,
             xfa_initialized: false,
+            placed_signature: false,
+            redactions: crate::Redactions::default(),
         };
-        writer.enqueue(pdfcraft_engine::DocId(1), store.clone(), meta, Arc::new(b"%PDF-1.7-partial".to_vec()), None).unwrap();
+        writer.enqueue(pdfcraft_engine::DocId(1), store.clone(), meta, Arc::new(b"%PDF-1.7-partial".to_vec()), None, None).unwrap();
         entered.recv_timeout(Duration::from_secs(5)).expect("partial write started");
         assert!(!writer.cancel_and_wait_key("partial"));
 
@@ -2151,8 +2211,10 @@ mod async_autosave_tests {
             encrypted: false,
             instance: None,
             xfa_initialized: false,
+            placed_signature: false,
+            redactions: crate::Redactions::default(),
         };
-        writer.enqueue(pdfcraft_engine::DocId(1), store.clone(), meta("first"), Arc::new(b"%PDF-1.7-1".to_vec()), None).unwrap();
+        writer.enqueue(pdfcraft_engine::DocId(1), store.clone(), meta("first"), Arc::new(b"%PDF-1.7-1".to_vec()), None, None).unwrap();
         let flushed = writer.flush();
         assert!(flushed.completed && flushed.failures.is_empty());
 
@@ -2181,7 +2243,7 @@ mod async_autosave_tests {
         assert!(started.elapsed() < Duration::from_secs(2), "waiters must not hang when worker has exited");
 
         // Enqueueing a new snapshot must respawn the worker and write cleanly.
-        writer.enqueue(pdfcraft_engine::DocId(2), store.clone(), meta("second"), Arc::new(b"%PDF-1.7-2".to_vec()), None).unwrap();
+        writer.enqueue(pdfcraft_engine::DocId(2), store.clone(), meta("second"), Arc::new(b"%PDF-1.7-2".to_vec()), None, None).unwrap();
         let flushed = writer.flush();
         assert!(flushed.completed && flushed.failures.is_empty());
         assert_eq!(store.read("second").unwrap(), b"%PDF-1.7-2");
