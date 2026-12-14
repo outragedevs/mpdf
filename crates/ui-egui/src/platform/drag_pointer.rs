@@ -195,12 +195,16 @@ pub(crate) fn step_lost_tab_drag(
     }
     let saw_touch = any_touches || raw.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
     let has_release = raw.events.iter().any(|e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }));
+    // Capture `pointer_gone` BEFORE updating it from this frame's events so if a release was lost
+    // outside the window and the cursor re-entered before the next tick, we still check the
+    // physical button state and synthesize the missed release instead of leaving the drag stuck.
+    let was_pointer_gone = state.pointer_gone;
     advance_pointer_gone(&raw.events, window, &mut state.pointer_gone);
     if saw_touch {
         state.mouse_held = false;
         return false;
     }
-    if has_release || !state.mouse_held || !state.pointer_gone {
+    if has_release || !state.mouse_held || !(was_pointer_gone || state.pointer_gone) {
         return false;
     }
     if button_down() != Some(false) {
@@ -267,48 +271,58 @@ fn os_screen_cursor() -> Option<egui::Pos2> {
     None
 }
 
-/// Work area of the monitor containing desktop point `point` (physical pixels on Windows;
-/// top-down screen points on macOS), so subtracting the tab-bar offset never pushes a drop near
-/// a monitor's left/top edge back onto the adjacent screen.
+/// Work area and optional native backing scale of the monitor containing desktop point `point`
+/// (physical pixels on Windows; top-down screen points on macOS), so subtracting the tab-bar
+/// offset never pushes a drop near a monitor's left/top edge back onto the adjacent screen and
+/// macOS cross-Retina drops scale the offset for the destination screen.
 #[cfg(all(windows, not(test)))]
-fn monitor_work_area_at(point: egui::Pos2) -> Option<egui::Rect> {
+fn os_monitor_at(point: egui::Pos2) -> (Option<egui::Rect>, Option<f32>) {
     if !(point.x.is_finite() && point.y.is_finite()) {
-        return None;
+        return (None, None);
     }
     let pt = winsafe::POINT { x: point.x.round() as i32, y: point.y.round() as i32 };
-    winsafe::HMONITOR::MonitorFromPoint(pt, winsafe::co::MONITOR::DEFAULTTONEAREST).GetMonitorInfo().ok().map(|mi| {
+    let bounds = winsafe::HMONITOR::MonitorFromPoint(pt, winsafe::co::MONITOR::DEFAULTTONEAREST).GetMonitorInfo().ok().map(|mi| {
         let r = mi.rcWork;
         egui::Rect::from_min_max(egui::pos2(r.left as f32, r.top as f32), egui::pos2(r.right as f32, r.bottom as f32))
-    })
+    });
+    (bounds, None)
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
-fn monitor_work_area_at(point: egui::Pos2) -> Option<egui::Rect> {
+fn os_monitor_at(point: egui::Pos2) -> (Option<egui::Rect>, Option<f32>) {
     use objc2_app_kit::NSScreen;
     if !(point.x.is_finite() && point.y.is_finite()) {
-        return None;
+        return (None, None);
     }
-    let mtm = objc2::MainThreadMarker::new()?;
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return (None, None);
+    };
     let screens = NSScreen::screens(mtm);
-    let top = screens.firstObject()?.frame().size.height;
+    let Some(first) = screens.firstObject() else {
+        return (None, None);
+    };
+    let top = first.frame().size.height;
     let cocoa_x = f64::from(point.x);
     let cocoa_y = top - f64::from(point.y);
     for screen in screens {
         let f = screen.frame();
         if cocoa_x >= f.origin.x && cocoa_x < f.origin.x + f.size.width && cocoa_y >= f.origin.y && cocoa_y < f.origin.y + f.size.height {
             let v = screen.visibleFrame();
-            return Some(egui::Rect::from_min_max(
+            let bounds = egui::Rect::from_min_max(
                 egui::pos2(v.origin.x as f32, (top - (v.origin.y + v.size.height)) as f32),
                 egui::pos2((v.origin.x + v.size.width) as f32, (top - v.origin.y) as f32),
-            ));
+            );
+            let backing = screen.backingScaleFactor() as f32;
+            let scale = (backing.is_finite() && backing > 0.0).then_some(backing);
+            return (Some(bounds), scale);
         }
     }
-    None
+    (None, None)
 }
 
 #[cfg(any(test, not(any(target_os = "macos", windows))))]
-fn monitor_work_area_at(_point: egui::Pos2) -> Option<egui::Rect> {
-    None
+fn os_monitor_at(_point: egui::Pos2) -> (Option<egui::Rect>, Option<f32>) {
+    (None, None)
 }
 
 /// Pure helper computing a new window's `--window-pos` from the release event's window-local
@@ -316,11 +330,11 @@ fn monitor_work_area_at(_point: egui::Pos2) -> Option<egui::Rect> {
 /// selecting the destination monitor and target offset scale from that exact drop coordinate.
 ///
 /// - `source_coord_scale`: scale converting egui points `(inner_rect.min + local_pos)` into
-///   desktop `--window-pos` units (`ctx.pixels_per_point()` on Windows; `ctx.zoom_factor()` on
-///   macOS/Linux).
-/// - `monitor_bounds_at`: work area of the destination monitor containing the desktop drop point.
+///   desktop `--window-pos` units (`ctx.pixels_per_point()` on Windows/Linux; `ctx.zoom_factor()`
+///   on macOS).
+/// - `monitor_bounds_at`: work area / bounds of the destination monitor containing the drop point.
 /// - `dest_offset_scale_at`: scale converting `TEAR_OFF_TAB_OFFSET` (egui points) into desktop
-///   units on the **destination** monitor (e.g. `dest_monitor_dpi * zoom` on Windows).
+///   units on the **destination** monitor.
 fn compute_drop_window_position(
     inner_rect: Option<egui::Rect>,
     local_pos: egui::Pos2,
@@ -353,31 +367,45 @@ fn compute_drop_window_position(
 /// Top-left desktop position (`--window-pos`) for a tab torn off at window-local `local_pos`.
 ///
 /// On Windows and Linux (X11), desktop coordinates are unified physical screen pixels (matching
-/// `startup::place_on_monitors` and `winit::dpi::PhysicalPosition`), and the tab-bar offset is
-/// scaled with [`crate::ui_scale::drawn`] for the destination monitor so both Auto and fixed
-/// Interface size settings place the new window's tab bar under the cursor across mixed-DPI
-/// displays. On macOS, coordinates are top-down Cocoa screen points.
+/// `startup::place_on_monitors` and `winit::dpi::PhysicalPosition`), the tab-bar offset is scaled
+/// with [`crate::ui_scale::drawn`] for the destination monitor, and the result is clamped inside
+/// the destination monitor's work area (or physical bounds from `monitor_at` on X11) so drops near
+/// a monitor edge never snap back onto the previous screen. On macOS, coordinates are top-down
+/// Cocoa screen points and the offset uses [`crate::ui_scale::zoom`] for the destination screen's
+/// `backingScaleFactor`.
 pub(crate) fn drop_window_position(
     ctx: &egui::Context,
     local_pos: egui::Pos2,
     ui_scale_pref: Option<f32>,
     system_text_scale: f32,
-    monitor_scale_at: Option<&crate::MonitorScaleQuery>,
+    monitor_at: Option<&crate::MonitorAtQuery>,
 ) -> Option<egui::Pos2> {
     let inner = ctx.input(|i| i.viewport().inner_rect);
     let zoom = ctx.zoom_factor().max(0.01);
     let source_coord_scale = if cfg!(target_os = "macos") { zoom } else { ctx.pixels_per_point() };
     let os_fallback = inner.is_none().then(os_screen_cursor).flatten();
-    compute_drop_window_position(inner, local_pos, source_coord_scale, os_fallback, monitor_work_area_at, |cursor| {
-        if cfg!(target_os = "macos") {
-            Some(zoom)
-        } else {
-            monitor_scale_at
-                .and_then(|query| query(cursor))
-                .filter(|s| s.is_finite() && *s > 0.0)
-                .map(|native| crate::ui_scale::drawn(ui_scale_pref, system_text_scale, native))
-        }
-    })
+    compute_drop_window_position(
+        inner,
+        local_pos,
+        source_coord_scale,
+        os_fallback,
+        |cursor| {
+            let (os_bounds, _) = os_monitor_at(cursor);
+            os_bounds.or_else(|| monitor_at.and_then(|query| query(cursor)).map(|m| m.bounds))
+        },
+        |cursor| {
+            if cfg!(target_os = "macos") {
+                let (_, backing) = os_monitor_at(cursor);
+                Some(backing.map_or(zoom, |native| crate::ui_scale::zoom(ui_scale_pref, system_text_scale, native)))
+            } else {
+                monitor_at
+                    .and_then(|query| query(cursor))
+                    .map(|m| m.scale)
+                    .filter(|s| s.is_finite() && *s > 0.0)
+                    .map(|native| crate::ui_scale::drawn(ui_scale_pref, system_text_scale, native))
+            }
+        },
+    )
 }
 
 /// Wheel input with no known pointer: after Alt+Tab back to the window, the windowing layer sends
@@ -534,11 +562,27 @@ mod tests {
         assert!(!step_lost_tab_drag(&mut raw_touch_event, &mut mouse_then_touch, false, window, Some(outside), || Some(false), || Some(outside)));
         assert!(!mouse_then_touch.mouse_held, "touch input disarms physical-mouse fallback");
 
-        // 4. Re-entering the window (PointerMoved inside `window` after PointerGone) clears pointer_gone.
+        // 4. Re-entering the window (PointerMoved inside `window` after PointerGone) while the
+        //    physical button is STILL held clears pointer_gone without synthesizing a release.
         let mut reentered = TabDragRecovery { active_places: 1, mouse_held: true, pointer_gone: true };
         let mut raw_back = egui::RawInput { events: vec![egui::Event::PointerMoved(egui::pos2(50.0, 50.0))], ..Default::default() };
-        assert!(!step_lost_tab_drag(&mut raw_back, &mut reentered, false, window, Some(outside), || Some(false), || Some(outside)));
+        assert!(!step_lost_tab_drag(&mut raw_back, &mut reentered, false, window, Some(outside), || Some(true), || Some(egui::pos2(50.0, 50.0))));
         assert!(!reentered.pointer_gone);
+
+        // 4b. Re-entering the window AFTER a lost release outside (button is already up!) STILL
+        //     synthesizes the missed release instead of leaving the drag stuck until the next click.
+        let mut reentered_up = TabDragRecovery { active_places: 1, mouse_held: true, pointer_gone: true };
+        let inside = egui::pos2(50.0, 50.0);
+        let mut raw_back_up = egui::RawInput { events: vec![egui::Event::PointerMoved(inside)], ..Default::default() };
+        assert!(step_lost_tab_drag(&mut raw_back_up, &mut reentered_up, false, window, Some(outside), || Some(false), || Some(inside)));
+        assert_eq!(
+            raw_back_up.events,
+            vec![
+                egui::Event::PointerMoved(inside),
+                egui::Event::PointerMoved(inside),
+                egui::Event::PointerButton { pos: inside, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ]
+        );
 
         // 5. PointerGone arriving on the same frame a drag starts is preserved unless a later
         //    in-window PointerMoved returns the cursor inside the window.

@@ -595,8 +595,7 @@ fn tab_drag(
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                 paint_tear_off_hint(ui, window, pos, app.tab_can_open_in_new_window(from));
             } else if !busy {
-                let drop_pos =
-                    crate::drag_pointer::drop_window_position(ui.ctx(), pos, app.ui_scale, app.system_text_scale, app.monitor_scale_at.as_ref());
+                let drop_pos = crate::drag_pointer::drop_window_position(ui.ctx(), pos, app.ui_scale, app.system_text_scale, app.monitor_at.as_ref());
                 app.open_tab_in_new_window(from, drop_pos);
             }
             None

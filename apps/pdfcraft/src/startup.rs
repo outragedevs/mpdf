@@ -312,10 +312,10 @@ pub(super) fn place_on_monitors(pos_px: egui::Pos2, monitors: &[MonitorInfo]) ->
         .map_or((pos_px, None), |(logical, phys)| (logical, Some(phys)))
 }
 
-/// Return the scale factor of the monitor containing physical desktop point `pos_px` (or the
-/// nearest monitor when slightly outside all monitor rectangles).
+/// Return the native scale factor and physical rectangle of the monitor containing physical
+/// desktop point `pos_px` (or the nearest monitor when slightly outside all monitor rectangles).
 #[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code, reason = "used on Windows/Linux and tests"))]
-pub(super) fn monitor_scale_for_point(pos_px: egui::Pos2, monitors: &[MonitorInfo]) -> Option<f32> {
+pub(super) fn destination_monitor_for_point(pos_px: egui::Pos2, monitors: &[MonitorInfo]) -> Option<pdfcraft_ui_egui::DestinationMonitor> {
     if !(pos_px.x.is_finite() && pos_px.y.is_finite()) {
         return None;
     }
@@ -341,7 +341,15 @@ pub(super) fn monitor_scale_for_point(pos_px: egui::Pos2, monitors: &[MonitorInf
             dist(*a).total_cmp(&dist(*b))
         })
     })?;
-    (chosen.scale.is_finite() && chosen.scale > 0.0).then_some(chosen.scale as f32)
+    if !(chosen.scale.is_finite() && chosen.scale > 0.0) {
+        return None;
+    }
+    let min = egui::pos2(chosen.origin_px.0 as f32, chosen.origin_px.1 as f32);
+    let max = egui::pos2(
+        (chosen.origin_px.0 as f64 + f64::from(chosen.size_px.0)) as f32,
+        (chosen.origin_px.1 as f64 + f64::from(chosen.size_px.1)) as f32,
+    );
+    Some(pdfcraft_ui_egui::DestinationMonitor { scale: chosen.scale as f32, bounds: egui::Rect::from_min_max(min, max) })
 }
 
 /// UI-state options that must run *after* command-line files open (e.g. `--home on report.pdf`
@@ -765,11 +773,21 @@ mod tests {
         assert_eq!(place_on_monitors(egui::pos2(9000.0, 200.0), &forward), (egui::pos2(3136.0, 200.0 / 1.5), Some((4704, 200))));
         // Empty monitor list returns position unchanged with no physical override.
         assert_eq!(place_on_monitors(egui::pos2(40.0, 50.0), &[]), (egui::pos2(40.0, 50.0), None));
-        assert_eq!(monitor_scale_for_point(egui::pos2(1600.0, 150.0), &forward), Some(1.0));
-        assert_eq!(monitor_scale_for_point(egui::pos2(2400.0, 150.0), &forward), Some(1.5));
-        assert_eq!(monitor_scale_for_point(egui::pos2(2400.0, 150.0), &reversed), Some(1.5));
-        assert_eq!(monitor_scale_for_point(egui::pos2(9000.0, 200.0), &forward), Some(1.5));
-        assert_eq!(monitor_scale_for_point(egui::pos2(40.0, 50.0), &[]), None);
+        assert_eq!(
+            destination_monitor_for_point(egui::pos2(1600.0, 150.0), &forward),
+            Some(pdfcraft_ui_egui::DestinationMonitor {
+                scale: 1.0,
+                bounds: egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1920.0, 1080.0)),
+            })
+        );
+        let right = Some(pdfcraft_ui_egui::DestinationMonitor {
+            scale: 1.5,
+            bounds: egui::Rect::from_min_max(egui::pos2(1920.0, 0.0), egui::pos2(4800.0, 1620.0)),
+        });
+        assert_eq!(destination_monitor_for_point(egui::pos2(2400.0, 150.0), &forward), right);
+        assert_eq!(destination_monitor_for_point(egui::pos2(2400.0, 150.0), &reversed), right);
+        assert_eq!(destination_monitor_for_point(egui::pos2(9000.0, 200.0), &forward), right);
+        assert_eq!(destination_monitor_for_point(egui::pos2(40.0, 50.0), &[]), None);
     }
 
     #[test]

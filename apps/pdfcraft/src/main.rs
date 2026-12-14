@@ -1110,7 +1110,7 @@ fn configure_platform_window(
     #[cfg(not(target_os = "windows"))]
     let scale_window = cc.winit_window().cloned();
     if let Some(window) = scale_window {
-        app.monitor_scale_at = Some(std::sync::Arc::new(move |pos_px| {
+        app.monitor_at = Some(std::sync::Arc::new(move |pos_px| {
             let monitors: Vec<startup::MonitorInfo> = window
                 .available_monitors()
                 .map(|m| {
@@ -1119,7 +1119,7 @@ fn configure_platform_window(
                     startup::MonitorInfo { origin_px: (origin.x, origin.y), size_px: (size.width, size.height), scale: m.scale_factor() }
                 })
                 .collect();
-            startup::monitor_scale_for_point(pos_px, &monitors)
+            startup::destination_monitor_for_point(pos_px, &monitors)
         }));
     }
     #[cfg(target_os = "windows")]

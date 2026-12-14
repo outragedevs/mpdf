@@ -140,7 +140,7 @@ impl PdfCraftApp {
             dialog: None,
             printer_source: None,
             new_window_launcher: None,
-            monitor_scale_at: None,
+            monitor_at: None,
             read_only_settings: false,
             settings_writer: None,
             settings_promoter: None,
