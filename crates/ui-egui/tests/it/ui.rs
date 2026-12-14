@@ -1496,6 +1496,285 @@ fn an_open_finishing_after_combine_keeps_the_combine_tab() {
 }
 
 #[test]
+fn print_and_save_fixed_from_the_operating_system() {
+    use pdfcraft_ui_egui::{Dialog, OsEvent};
+    let dir = std::env::temp_dir().join(format!("pdfcraft-os-actions-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths: Vec<String> = ["first.pdf", "second.pdf"]
+        .iter()
+        .map(|n| {
+            let p = dir.join(n);
+            std::fs::write(&p, FIXTURE).unwrap();
+            p.to_string_lossy().into_owned()
+        })
+        .collect();
+    let queue = std::rc::Rc::new(std::cell::RefCell::new(vec![OsEvent::Print(vec![paths[0].clone()])]));
+    let q = queue.clone();
+    let mut h = harness(move |app| app.os_events = Some(Box::new(move || q.borrow_mut().drain(..).collect())));
+    support::wait_until(&mut h, "print dialog after OsEvent::Print", |app| app.views.len() == 1 && matches!(app.dialog, Some(Dialog::Print)));
+
+    // Same file handed off for SaveFixed focuses the open tab and opens SaveFixed without duplicating it.
+    h.state_mut().dialog = None;
+    queue.borrow_mut().push(OsEvent::SaveFixed(vec![paths[0].clone()]));
+    h.step();
+    assert_eq!(h.state().views.len(), 1);
+    assert_eq!(h.state().active, Some(0));
+    assert!(matches!(h.state().dialog, Some(Dialog::SaveFixed)));
+
+    // A second file handed off for SaveFixed opens in a new tab and shows SaveFixed.
+    h.state_mut().dialog = None;
+    queue.borrow_mut().push(OsEvent::SaveFixed(vec![paths[1].clone()]));
+    support::wait_until(&mut h, "save-fixed dialog for second file", |app| {
+        app.views.len() == 2 && app.active == Some(1) && matches!(app.dialog, Some(Dialog::SaveFixed))
+    });
+
+    // Print on the first already-open file switches back to tab 0 and shows Print.
+    h.state_mut().dialog = None;
+    queue.borrow_mut().push(OsEvent::Print(vec![paths[0].clone()]));
+    h.step();
+    assert_eq!(h.state().views.len(), 2);
+    assert_eq!(h.state().active, Some(0));
+    assert!(matches!(h.state().dialog, Some(Dialog::Print)));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn queued_os_events_wait_behind_an_open_dialog() {
+    use pdfcraft_ui_egui::{Dialog, OsEvent};
+    let dir = std::env::temp_dir().join(format!("pdfcraft-os-dialog-queue-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths: Vec<String> = ["first.pdf", "second.pdf"]
+        .iter()
+        .map(|n| {
+            let p = dir.join(n);
+            std::fs::write(&p, FIXTURE).unwrap();
+            p.to_string_lossy().into_owned()
+        })
+        .collect();
+    let queue = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let q = queue.clone();
+    let p0 = paths[0].clone();
+    let p1 = paths[1].clone();
+    let mut h = harness(move |app| {
+        app.open_path(&p0);
+        app.open_path(&p1);
+        app.active = Some(0);
+        app.os_events = Some(Box::new(move || q.borrow_mut().drain(..).collect()));
+    });
+    queue.borrow_mut().push(OsEvent::Print(vec![paths[0].clone()]));
+    h.step();
+    assert_eq!(h.state().active, Some(0));
+    assert!(matches!(h.state().dialog, Some(Dialog::Print)));
+
+    // An action arriving while a dialog is already open waits in line instead of replacing it,
+    // and multiple already-open PDFs run one after another as each dialog closes.
+    queue.borrow_mut().push(OsEvent::SaveFixed(vec![paths[1].clone(), paths[0].clone()]));
+    h.step();
+    assert_eq!(h.state().active, Some(0));
+    assert!(matches!(h.state().dialog, Some(Dialog::Print)), "current dialog stays intact");
+
+    h.state_mut().dialog = None;
+    h.run_steps(2);
+    assert_eq!(h.state().active, Some(1));
+    assert!(matches!(h.state().dialog, Some(Dialog::SaveFixed)), "queued second file runs next");
+
+    h.state_mut().dialog = None;
+    h.run_steps(2);
+    assert_eq!(h.state().active, Some(0));
+    assert!(matches!(h.state().dialog, Some(Dialog::SaveFixed)), "queued first file runs after it");
+
+    // Plain Open of another already-open tab while a dialog is open must not switch tabs away
+    // from the dialog's target document; it activates once the dialog closes.
+    queue.borrow_mut().push(OsEvent::Open(vec![paths[1].clone()]));
+    h.step();
+    assert_eq!(h.state().active, Some(0), "open dialog keeps its document active");
+    assert!(matches!(h.state().dialog, Some(Dialog::SaveFixed)));
+
+    h.state_mut().dialog = None;
+    h.run_steps(2);
+    assert_eq!(h.state().active, Some(1), "deferred plain Open switches tab once dialog closes");
+    assert!(h.state().dialog.is_none());
+
+    // A queued SaveFixed runs cleanly after an earlier export finishes.
+    let out_a = dir.join("first_fixiert.pdf");
+    h.state_mut().fixed_pdf_path_override = Some(out_a.to_string_lossy().into_owned());
+    queue.borrow_mut().push(OsEvent::SaveFixed(vec![paths[0].clone(), paths[1].clone()]));
+    h.run_steps(2);
+    assert_eq!(h.state().active, Some(0));
+    assert!(matches!(h.state().dialog, Some(Dialog::SaveFixed)));
+    h.get_by_label("Save as…").click();
+    h.run_steps(1);
+    support::wait_until(&mut h, "second queued SaveFixed opens after first export finishes", |app| {
+        out_a.exists() && app.active == Some(1) && matches!(app.dialog, Some(Dialog::SaveFixed))
+    });
+
+    // Combine followed by Open of an already-open tab while SaveFixed is open must keep their
+    // arrival order once SaveFixed closes: Combine adds the file, then the later Open brings its
+    // document to the front (instead of older Combine hiding it).
+    queue.borrow_mut().extend([OsEvent::Combine(vec![paths[0].clone()]), OsEvent::Open(vec![paths[0].clone()])]);
+    h.step();
+    assert_eq!(h.state().active, Some(1), "queued Combine and Open wait behind open dialog");
+    assert!(!h.state().combine_showing());
+    assert!(matches!(h.state().dialog, Some(Dialog::SaveFixed)));
+
+    h.state_mut().dialog = None;
+    h.run_steps(2);
+    assert_eq!(h.state().combine_draft.len(), 1, "deferred Combine ran");
+    assert!(!h.state().combine_showing() && h.state().active == Some(0), "later deferred Open wins the front");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn os_events_wait_behind_full_screen_prompt() {
+    use pdfcraft_ui_egui::{Dialog, OsEvent};
+    let dir = std::env::temp_dir().join(format!("pdfcraft-os-fullscreen-queue-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths: Vec<String> = ["first.pdf", "second.pdf"]
+        .iter()
+        .map(|n| {
+            let p = dir.join(n);
+            std::fs::write(&p, FIXTURE).unwrap();
+            p.to_string_lossy().into_owned()
+        })
+        .collect();
+    let queue = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let q = queue.clone();
+    let p0 = paths[0].clone();
+    let p1 = paths[1].clone();
+    let mut h = harness(move |app| {
+        app.open_path(&p0);
+        app.open_path(&p1);
+        app.active = Some(0);
+        app.os_events = Some(Box::new(move || q.borrow_mut().drain(..).collect()));
+    });
+    let active_id = h.state().views[0].id;
+    h.state_mut().pending_full_screen = Some(active_id);
+    queue.borrow_mut().push(OsEvent::Print(vec![paths[1].clone()]));
+    h.step();
+    assert_eq!(h.state().active, Some(0), "pending full-screen prompt keeps its tab active");
+    assert!(h.state().dialog.is_none());
+
+    h.state_mut().pending_full_screen = None;
+    h.run_steps(2);
+    assert_eq!(h.state().active, Some(1), "queued Print runs once full-screen prompt clears");
+    assert!(matches!(h.state().dialog, Some(Dialog::Print)));
+
+    // A newly opened PDF with `/PageMode /FullScreen` via OsEvent::Print must wait for the
+    // full-screen prompt instead of displaying Print on top of it.
+    h.state_mut().dialog = None;
+    let fs_path = dir.join("fullscreen.pdf");
+    let mut raw = String::from_utf8_lossy(FIXTURE).into_owned();
+    if let Some(pos) = raw.find("/Type /Catalog") {
+        raw.insert_str(pos + "/Type /Catalog".len(), " /PageMode /FullScreen");
+    }
+    std::fs::write(&fs_path, raw.as_bytes()).unwrap();
+    queue.borrow_mut().push(OsEvent::Print(vec![fs_path.to_string_lossy().into_owned()]));
+    support::wait_until(&mut h, "full-screen PDF opens with prompt and defers Print", |app| {
+        app.views.len() == 3 && app.pending_full_screen.is_some()
+    });
+    assert!(h.state().dialog.is_none(), "Print must not open on top of the full-screen prompt");
+
+    h.state_mut().pending_full_screen = None;
+    h.run_steps(2);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(h.state().active, Some(2));
+    assert!(matches!(h.state().dialog, Some(Dialog::Print)), "deferred Print opens once full-screen prompt clears");
+}
+
+#[test]
+fn print_batch_preserves_order_when_second_file_is_already_opening() {
+    use pdfcraft_ui_egui::{Dialog, OsEvent};
+    let dir = std::env::temp_dir().join(format!("pdfcraft-os-print-order-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths: Vec<String> = ["first.pdf", "second.pdf"]
+        .iter()
+        .map(|n| {
+            let p = dir.join(n);
+            std::fs::write(&p, FIXTURE).unwrap();
+            p.to_string_lossy().into_owned()
+        })
+        .collect();
+    let queue = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let q = queue.clone();
+    let mut h = harness(move |app| app.os_events = Some(Box::new(move || q.borrow_mut().drain(..).collect())));
+    h.run_steps(2);
+    // second.pdf starts opening in the background first, then Print asks for [first.pdf, second.pdf].
+    // first.pdf must still show its Print dialog before second.pdf.
+    queue.borrow_mut().extend([OsEvent::Open(vec![paths[1].clone()]), OsEvent::Print(vec![paths[0].clone(), paths[1].clone()])]);
+    support::wait_until(&mut h, "first.pdf opens Print before second.pdf", |app| matches!(app.dialog, Some(Dialog::Print)));
+    let first_doc_name = h.state().active.and_then(|i| h.state().views.get(i)).and_then(|v| h.state().session.get(v.id)).map(|d| d.name.clone());
+    assert_eq!(first_doc_name.as_deref(), Some("first.pdf"));
+
+    h.state_mut().dialog = None;
+    support::wait_until(&mut h, "second.pdf opens Print next", |app| matches!(app.dialog, Some(Dialog::Print)));
+    let second_doc_name = h.state().active.and_then(|i| h.state().views.get(i)).and_then(|v| h.state().session.get(v.id)).map(|d| d.name.clone());
+    assert_eq!(second_doc_name.as_deref(), Some("second.pdf"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn combine_waits_for_an_in_flight_print_open_to_finish() {
+    use pdfcraft_ui_egui::{Dialog, OsEvent};
+    let dir = std::env::temp_dir().join(format!("pdfcraft-os-print-then-combine-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths: Vec<String> = ["print_me.pdf", "combine_me.pdf"]
+        .iter()
+        .map(|n| {
+            let p = dir.join(n);
+            std::fs::write(&p, FIXTURE).unwrap();
+            p.to_string_lossy().into_owned()
+        })
+        .collect();
+    let queue = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let q = queue.clone();
+    let mut h = harness(move |app| app.os_events = Some(Box::new(move || q.borrow_mut().drain(..).collect())));
+    h.run_steps(2);
+    // Print starts opening print_me.pdf on the worker and Combine arrives immediately behind it:
+    // Combine must wait until Print opens and closes instead of showing early and getting hidden.
+    queue.borrow_mut().extend([OsEvent::Print(vec![paths[0].clone()]), OsEvent::Combine(vec![paths[1].clone()])]);
+    support::wait_until(&mut h, "Print opens before deferred Combine", |app| {
+        app.views.len() == 1 && !app.combine_showing() && matches!(app.dialog, Some(Dialog::Print))
+    });
+    h.state_mut().dialog = None;
+    h.run_steps(2);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(h.state().combine_showing(), "Combine shows once Print closes");
+    assert_eq!(h.state().combine_draft.len(), 1);
+}
+
+#[test]
+fn print_activates_a_pending_open_that_combine_backgrounded() {
+    use pdfcraft_ui_egui::{Dialog, OsEvent};
+    let dir = std::env::temp_dir().join(format!("pdfcraft-os-print-pending-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths: Vec<String> = ["opening.pdf", "combined.pdf"]
+        .iter()
+        .map(|n| {
+            let p = dir.join(n);
+            std::fs::write(&p, FIXTURE).unwrap();
+            p.to_string_lossy().into_owned()
+        })
+        .collect();
+    let queue = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let q = queue.clone();
+    let mut h = harness(move |app| app.os_events = Some(Box::new(move || q.borrow_mut().drain(..).collect())));
+    h.run_steps(2);
+    // Open starts in the background, Combine marks it inactive, then Print asks for that same
+    // file: it must activate once ready and open Print on it instead of failing on Combine.
+    queue.borrow_mut().extend([
+        OsEvent::Open(vec![paths[0].clone()]),
+        OsEvent::Combine(vec![paths[1].clone()]),
+        OsEvent::Print(vec![paths[0].clone()]),
+    ]);
+    support::wait_until(&mut h, "pending file activates and opens Print", |app| {
+        app.views.len() == 1 && app.active == Some(0) && !app.combine_showing() && matches!(app.dialog, Some(Dialog::Print))
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn default_workspace_mode_persists_and_tolerates_invalid_settings() {
     use pdfcraft_ui_egui::Mode;
     for mode in [Mode::AllTools, Mode::Read, Mode::Edit, Mode::Convert, Mode::Sign] {

@@ -789,6 +789,56 @@ mod tests {
     }
 
     #[test]
+    fn queued_save_fixed_waits_for_running_fixed_pdf_job() {
+        let dir = std::env::temp_dir().join(format!("pdfcraft-queued-fixed-job-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.pdf");
+        let b = dir.join("b.pdf");
+        let fixture = include_bytes!("../../tests/data/form.pdf");
+        std::fs::write(&a, fixture).unwrap();
+        std::fs::write(&b, fixture).unwrap();
+        let state = Arc::new(Mutex::new(FixedPdfState::Running { done: 0, total: 1 }));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let queue = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let q = queue.clone();
+        let a_str = a.to_string_lossy().into_owned();
+        let b_str = b.to_string_lossy().into_owned();
+        let mut h = egui_kittest::Harness::new_eframe({
+            let state = state.clone();
+            let cancel = cancel.clone();
+            let a_str = a_str.clone();
+            let b_str = b_str.clone();
+            let out_a = dir.join("a_fixiert.pdf");
+            move |_| {
+                let mut app = PdfCraftApp::new();
+                app.set_option("language", "en").unwrap();
+                app.open_path(&a_str);
+                app.open_path(&b_str);
+                app.active = Some(0);
+                app.os_events = Some(Box::new(move || q.borrow_mut().drain(..).collect()));
+                app.fixed_pdf_job = Some(FixedPdfJob { dest: out_a, initial_stamp: None, preset: FixedPdfPreset::Standard, state, cancel });
+                app
+            }
+        });
+        h.run_steps(2);
+        // SaveFixed for b.pdf arrives while a.pdf's fixed-PDF job is still running: it must wait
+        // without switching tabs, dropping the request, or showing a busy error toast.
+        queue.borrow_mut().push(crate::OsEvent::SaveFixed(vec![b_str]));
+        h.run_steps(3);
+        assert_eq!(h.state().active, Some(0));
+        assert!(h.state().dialog.is_none());
+        assert!(h.state().toast.is_none(), "unexpected toast: {:?}", h.state().toast);
+
+        // Once the background job finishes (cancelled), b.pdf activates and shows SaveFixed.
+        *state.lock().unwrap() = FixedPdfState::Ready(Err(FixedPdfError::Cancelled));
+        h.run_steps(4);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(h.state().fixed_pdf_job.is_none());
+        assert_eq!(h.state().active, Some(1));
+        assert!(matches!(h.state().dialog, Some(crate::Dialog::SaveFixed)));
+    }
+
+    #[test]
     fn size_limit_hint_matches_active_preset() {
         crate::i18n::set_current(crate::i18n::Lang::EN);
         let err = FixedPdfError::SizeLimitExceeded { limit_mib: 200, page: 12 };

@@ -260,9 +260,9 @@ impl PdfCraftApp {
         for Picked { target, paths, then } in self.pickers.take() {
             // The pick is in hand: the next picker may show, including one `then` asks for.
             self.pickers.showing.store(false, Ordering::SeqCst);
-            // Opens were polled before this pick was consumed. Wake their retained replies
-            // once, including after cancellation, without polling while a picker waits.
-            if !self.pending_opens.is_empty()
+            // Opens and queued actions were polled before this pick was consumed. Wake their
+            // retained replies once, including after cancellation, without polling while waiting.
+            if (!self.pending_opens.is_empty() || !self.deferred_opens.is_empty() || !self.deferred_os_events.is_empty())
                 && let Some(ctx) = &self.ctx
             {
                 ctx.request_repaint();
@@ -375,6 +375,7 @@ mod tests {
             recovered: None,
             then: None,
             display_override: None,
+            launch_options: Vec::new(),
             ready: None,
         });
         let got = Arc::new(Mutex::new(Vec::new()));

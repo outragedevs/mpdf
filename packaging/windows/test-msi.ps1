@@ -185,18 +185,23 @@ if ([int] $remove[0] -le [int] $validate[0] -or [int] $remove[0] -ge [int] $init
   throw "RemoveExistingProducts ($($remove[0])) must run between InstallValidate and InstallInitialize"
 }
 
-# Image context menu (#190) opens the DPI chooser. Its own component, gated by INSTALLIMAGECONTEXTMENU
+# Image and text context menu (#190): "In PDF mit mPDF umwandeln…" opens the DPI chooser for
+# images and converts text files directly. Its own component, gated by INSTALLIMAGECONTEXTMENU
 # (on for a first install, kept on update only while present, secure), with the .png label as key
-# path so uninstall removes every row. No image default association is changed.
+# path so uninstall removes every row. No image or text default association is changed.
 $imageKey = 'Software\Classes\SystemFileAssociations\.png\shell\PdfCraft.CreatePdf'
-foreach ($ext in @('png', 'jpg', 'jpeg', 'tif', 'tiff', 'bmp')) {
+foreach ($ext in @('png', 'jpg', 'jpeg', 'tif', 'tiff', 'bmp', 'txt')) {
   $key = 'Software\Classes\SystemFileAssociations\.' + $ext + '\shell\PdfCraft.CreatePdf'
   $menu = Read-Row ('SELECT `Value`, `Component_`, `Root` FROM `Registry` WHERE `Key` = ''' + $key + ''' AND `Name` IS NULL') 3
-  Assert-Equal $menu[0] 'Create PDF with mPDF…' "$ext context menu label"
+  Assert-Equal $menu[0] 'In PDF mit mPDF umwandeln…' "$ext context menu label"
   Assert-Equal $menu[1] 'PdfcraftImageContextMenu' "$ext context menu component"
   Assert-Equal $menu[2] '-1' "$ext context menu context-sensitive root"
+  $icon = Read-Row ('SELECT `Value`, `Component_` FROM `Registry` WHERE `Key` = ''' + $key + ''' AND `Name` = ''Icon''') 2
+  Assert-Equal $icon[0] '"[#PdfcraftExe]",0' "$ext context menu icon"
+  Assert-Equal $icon[1] 'PdfcraftImageContextMenu' "$ext context menu icon component"
   $command = Read-Row ('SELECT `Value`, `Component_` FROM `Registry` WHERE `Key` = ''' + $key + '\command''') 2
-  Assert-Equal $command[0] '"[#PdfcraftExe]" --create-images "%1"' "$ext context menu command"
+  $expectedCmd = if ($ext -eq 'txt') { '"[#PdfcraftExe]" "%1"' } else { '"[#PdfcraftExe]" --create-images "%1"' }
+  Assert-Equal $command[0] $expectedCmd "$ext context menu command"
   Assert-Equal $command[1] 'PdfcraftImageContextMenu' "$ext context menu command component"
   $selection = Read-Row ('SELECT `Value`, `Component_` FROM `Registry` WHERE `Key` = ''' + $key + ''' AND `Name` = ''MultiSelectModel''') 2
   Assert-Equal $selection[0] 'Single' "$ext context menu selection"
@@ -221,18 +226,31 @@ $imageComponent = Read-Row 'SELECT `KeyPath`, `Attributes` FROM `Component` WHER
 Assert-Equal $imageComponent[0] $imageKeyPath[0] 'Image context menu key path'
 # msidbComponentAttributesRegistryKeyPath (4).
 if (([int] $imageComponent[1] -band 4) -eq 0) { throw "Image context menu key path is not a registry value: attributes $($imageComponent[1])" }
-Assert-KeptOnUpdate 'INSTALLIMAGECONTEXTMENU' 'IMAGECONTEXTMENURELEASE' 'EXISTINGIMAGECONTEXTMENU' 'Create PDF with mPDF…' 'PdfcraftImageContextMenu' 'Image context menu'
+Assert-KeptOnUpdate 'INSTALLIMAGECONTEXTMENU' 'IMAGECONTEXTMENURELEASE' 'EXISTINGIMAGECONTEXTMENU' 'In PDF mit mPDF umwandeln…' 'PdfcraftImageContextMenu' 'Image context menu'
 Assert-MenuSearch 'EXISTINGIMAGECONTEXTMENU' $imageKey 'IMAGECONTEXTMENURELEASE' '0.4.0' 'Image context menu'
 if (($secure[0] -split ';') -notcontains 'INSTALLIMAGECONTEXTMENU') { throw "INSTALLIMAGECONTEXTMENU is not secure: '$($secure[0])'" }
 
-# PDF context menu (#682): "Edit with mPDF" opens the file in PdfCraft. Its own component, gated
-# by INSTALLPDFCONTEXTMENU (on for a first install, kept on update only while present, secure, welcome
-# checkbox), with its menu value as key path so uninstall removes it. Several selected PDFs each start mpdf.exe "%1" (Document), which the
-# single-instance hand-off opens as tabs. The .pdf default is never set, so the user's default app
-# stays.
+# Standard print verb on the ProgID and Applications\mpdf.exe, gated by INSTALLPDFCONTEXTMENU
+# and hidden from Explorer menus (ProgrammaticAccessOnly) so only "Mit mPDF drucken…" is shown.
+foreach ($printBase in @('Software\Classes\PdfCraft.Document\shell\print', 'Software\Classes\Applications\mpdf.exe\shell\print')) {
+  $progOnly = Read-Row ('SELECT `Value`, `Component_`, `Root` FROM `Registry` WHERE `Key` = ''' + $printBase + ''' AND `Name` = ''ProgrammaticAccessOnly''') 3
+  Assert-Equal $progOnly[0] '' "$printBase ProgrammaticAccessOnly"
+  Assert-Equal $progOnly[1] 'PdfcraftPdfContextMenu' "$printBase ProgrammaticAccessOnly component"
+  Assert-Equal $progOnly[2] '-1' "$printBase ProgrammaticAccessOnly root"
+  $row = Read-Row ('SELECT `Value`, `Component_`, `Root` FROM `Registry` WHERE `Key` = ''' + $printBase + '\command'' AND `Name` IS NULL') 3
+  Assert-Equal $row[0] '"[#PdfcraftExe]" --print "%1"' "$printBase\command"
+  Assert-Equal $row[1] 'PdfcraftPdfContextMenu' "$printBase\command component"
+  Assert-Equal $row[2] '-1' "$printBase\command root"
+}
+
+# PDF context menu (#682): "Mit mPDF bearbeiten", "Mit mPDF drucken…", "Als nicht bearbeitbares PDF
+# speichern…" and "Dateien in mPDF kombinieren…". Its own component, gated by INSTALLPDFCONTEXTMENU
+# (on for a first install, kept on update only while present, secure, welcome checkbox), with its
+# Edit menu value as key path so uninstall removes all rows. The .pdf default is never set, so the
+# user's default app stays.
 $pdfKey = 'Software\Classes\SystemFileAssociations\.pdf\shell\PdfCraft.Edit'
 $pdfMenu = Read-Row ('SELECT `Registry`, `Value`, `Component_`, `Root` FROM `Registry` WHERE `Key` = ''' + $pdfKey + ''' AND `Name` IS NULL') 4
-Assert-Equal $pdfMenu[1] 'Edit with mPDF' 'PDF context menu label'
+Assert-Equal $pdfMenu[1] 'Mit mPDF bearbeiten' 'PDF context menu label'
 Assert-Equal $pdfMenu[2] 'PdfcraftPdfContextMenu' 'PDF context menu component'
 Assert-Equal $pdfMenu[3] '-1' 'PDF context menu context-sensitive root'
 foreach ($value in @(@('Icon', '"[#PdfcraftExe]",0'), @('MultiSelectModel', 'Document'))) {
@@ -243,10 +261,28 @@ foreach ($value in @(@('Icon', '"[#PdfcraftExe]",0'), @('MultiSelectModel', 'Doc
 $pdfCommand = Read-Row ('SELECT `Value`, `Component_` FROM `Registry` WHERE `Key` = ''' + $pdfKey + '\command''') 2
 Assert-Equal $pdfCommand[0] '"[#PdfcraftExe]" "%1"' 'PDF context menu command'
 Assert-Equal $pdfCommand[1] 'PdfcraftPdfContextMenu' 'PDF context menu command component'
+foreach ($extra in @(
+  @('PdfCraft.Print', 'Mit mPDF drucken…', '"[#PdfcraftExe]" --print "%1"'),
+  @('PdfCraft.SaveFixed', 'Als nicht bearbeitbares PDF speichern…', '"[#PdfcraftExe]" --save-fixed "%1"')
+)) {
+  $extraKey = 'Software\Classes\SystemFileAssociations\.pdf\shell\' + $extra[0]
+  $row = Read-Row ('SELECT `Value`, `Component_`, `Root` FROM `Registry` WHERE `Key` = ''' + $extraKey + ''' AND `Name` IS NULL') 3
+  Assert-Equal $row[0] $extra[1] "$($extra[0]) label"
+  Assert-Equal $row[1] 'PdfcraftPdfContextMenu' "$($extra[0]) component"
+  Assert-Equal $row[2] '-1' "$($extra[0]) root"
+  foreach ($value in @(@('Icon', '"[#PdfcraftExe]",0'), @('MultiSelectModel', 'Single'))) {
+    $vrow = Read-Row ('SELECT `Value`, `Component_` FROM `Registry` WHERE `Key` = ''' + $extraKey + ''' AND `Name` = ''' + $value[0] + '''') 2
+    Assert-Equal $vrow[0] $value[1] "$($extra[0]) $($value[0])"
+    Assert-Equal $vrow[1] 'PdfcraftPdfContextMenu' "$($extra[0]) $($value[0]) component"
+  }
+  $crow = Read-Row ('SELECT `Value`, `Component_` FROM `Registry` WHERE `Key` = ''' + $extraKey + '\command''') 2
+  Assert-Equal $crow[0] $extra[2] "$($extra[0]) command"
+  Assert-Equal $crow[1] 'PdfcraftPdfContextMenu' "$($extra[0]) command component"
+}
 $pdfComponent = Read-Row 'SELECT `Condition`, `KeyPath` FROM `Component` WHERE `Component` = ''PdfcraftPdfContextMenu''' 2
 Assert-Equal $pdfComponent[0] 'INSTALLPDFCONTEXTMENU = 1' 'PDF context menu condition'
 Assert-Equal $pdfComponent[1] $pdfMenu[0] 'PDF context menu key path'
-Assert-KeptOnUpdate 'INSTALLPDFCONTEXTMENU' 'PDFCONTEXTMENURELEASE' 'EXISTINGPDFCONTEXTMENU' 'Edit with mPDF' 'PdfcraftPdfContextMenu' 'PDF context menu'
+Assert-KeptOnUpdate 'INSTALLPDFCONTEXTMENU' 'PDFCONTEXTMENURELEASE' 'EXISTINGPDFCONTEXTMENU' 'Mit mPDF bearbeiten' 'PdfcraftPdfContextMenu' 'PDF context menu'
 Assert-MenuSearch 'EXISTINGPDFCONTEXTMENU' $pdfKey 'PDFCONTEXTMENURELEASE' '0.7.1' 'PDF context menu'
 if (($secure[0] -split ';') -notcontains 'INSTALLPDFCONTEXTMENU') { throw "INSTALLPDFCONTEXTMENU is not secure: '$($secure[0])'" }
 $pdfCheckbox = Read-Row 'SELECT `Type`, `Property`, `Text` FROM `Control` WHERE `Dialog_` = ''InstallWelcome'' AND `Control` = ''PdfContextMenu''' 3
@@ -256,15 +292,15 @@ if ($pdfCheckbox[2] -notmatch '&Edit' -or $pdfCheckbox[2] -notmatch 'Combine fil
 $pdfChecked = Read-Row 'SELECT `Value` FROM `CheckBox` WHERE `Property` = ''INSTALLPDFCONTEXTMENU''' 1
 Assert-Equal $pdfChecked[0] '1' 'Welcome PDF context-menu value'
 Assert-NoRow 'SELECT `Registry` FROM `Registry` WHERE `Key` = ''Software\Classes\.pdf'' AND `Name` IS NULL' '.pdf default app'
-# "Combine files in mPDF" (#585): in the PDF menu's component, so the one switch covers both
-# verbs. Each selected file starts `pdfcraft --combine "<file>"` (Document), and the running
-# PdfCraft collects them into its Combine files tab.
-$combineKey = 'Software\Classes\SystemFileAssociations\.pdf\shell\PdfCraft.Combine'
+# "Dateien in mPDF kombinieren…" (#585): under *\shell with AppliesTo so PDFs, images, text files
+# and mixed selections all show the verb once without cluttering unsupported file types.
+$combineKey = 'Software\Classes\*\shell\PdfCraft.Combine'
 $combineMenu = Read-Row ('SELECT `Value`, `Component_`, `Root` FROM `Registry` WHERE `Key` = ''' + $combineKey + ''' AND `Name` IS NULL') 3
-Assert-Equal $combineMenu[0] 'Combine files in mPDF' 'Combine verb label'
+Assert-Equal $combineMenu[0] 'Dateien in mPDF kombinieren…' 'Combine verb label'
 Assert-Equal $combineMenu[1] 'PdfcraftPdfContextMenu' 'Combine verb component'
 Assert-Equal $combineMenu[2] '-1' 'Combine verb context-sensitive root'
-foreach ($value in @(@('Icon', '"[#PdfcraftExe]",0'), @('MultiSelectModel', 'Document'))) {
+$combineAppliesTo = 'System.FileExtension:=".pdf" OR System.FileExtension:=".png" OR System.FileExtension:=".jpg" OR System.FileExtension:=".jpeg" OR System.FileExtension:=".tif" OR System.FileExtension:=".tiff" OR System.FileExtension:=".bmp" OR System.FileExtension:=".txt"'
+foreach ($value in @(@('Icon', '"[#PdfcraftExe]",0'), @('MultiSelectModel', 'Document'), @('AppliesTo', $combineAppliesTo))) {
   $row = Read-Row ('SELECT `Value`, `Component_` FROM `Registry` WHERE `Key` = ''' + $combineKey + ''' AND `Name` = ''' + $value[0] + '''') 2
   Assert-Equal $row[0] $value[1] "Combine verb $($value[0])"
   Assert-Equal $row[1] 'PdfcraftPdfContextMenu' "Combine verb $($value[0]) component"

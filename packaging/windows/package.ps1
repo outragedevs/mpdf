@@ -180,8 +180,10 @@ if ($HasCraftFontLicences -eq 1) {
 }
 # portable.txt beside mpdf.exe switches on portable mode: settings, logs, recovery files and new
 # digital IDs go to mPDFData\ next to the exe instead of %APPDATA% (#157; see
-# crates/ui-egui/src/portable.rs).
-Copy-Item (Join-Path $PSScriptRoot 'portable.txt') $Portable
+# crates/ui-egui/src/portable.rs). Ship the Explorer context-menu helper scripts alongside it.
+foreach ($f in 'portable.txt', 'register-context-menu.ps1', 'unregister-context-menu.ps1') {
+  Copy-Item (Join-Path $PSScriptRoot $f) $Portable
+}
 $Zip = Join-Path $Dist "mpdf-$Version-windows-$Arch-portable.zip"
 Remove-Item -Force $Zip -ErrorAction SilentlyContinue
 Compress-Archive -Path $Portable -DestinationPath $Zip

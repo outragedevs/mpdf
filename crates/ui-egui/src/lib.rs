@@ -246,6 +246,7 @@ struct PendingOpen {
     recovered: Option<RecoveryMeta>,
     then: Option<&'static str>,
     display_override: Option<(canvas::PageLayout, bool)>,
+    launch_options: Vec<(String, String)>,
     /// A reply taken from `receiver` and kept back for later (a password prompt waiting for an
     /// earlier file's password retry).
     ready: Option<open_worker::ResultKind>,
@@ -257,6 +258,13 @@ struct DeferredOpen {
     after_open: Option<pdfcraft_render::RemoteDestination>,
     then: Option<&'static str>,
     display_override: Option<(canvas::PageLayout, bool)>,
+    launch_options: Vec<(String, String)>,
+}
+
+struct PendingDocThen {
+    doc: DocId,
+    launch_options: Vec<(String, String)>,
+    command: Option<&'static str>,
 }
 
 /// Puts `(html, plain_text)` on a clipboard; `false` when it couldn't, and plain-text Copy is
@@ -501,6 +509,9 @@ pub struct PdfCraftApp {
     pending_opens: Vec<PendingOpen>,
     /// Files waiting for room in the worker's bounded queue, in the order they were named.
     deferred_opens: std::collections::VecDeque<DeferredOpen>,
+    /// OS events (Open, Combine, Print, SaveFixed) deferred while a modal dialog or picker is open,
+    /// kept in one FIFO queue so their arrival order is preserved once it closes.
+    deferred_os_events: std::collections::VecDeque<OsEvent>,
     /// The open retrying a closed password prompt's file with its password: replies behind it
     /// wait for it.
     password_retry: Option<u64>,
@@ -839,6 +850,9 @@ pub struct PdfCraftApp {
     /// A document just opened asks to be shown in Full Screen mode (`/PageMode /FullScreen`):
     /// the person is asked first, as in Acrobat, and this is the document waiting for the answer.
     pub pending_full_screen: Option<DocId>,
+    /// Launch options and follow-up command (`--print` / `--save-fixed`) waiting for
+    /// `pending_full_screen` or an async named-destination lookup on that document.
+    pending_doc_then: Option<PendingDocThen>,
     /// A document just opened asks for its window to fit its first page or to be centred
     /// (`FitWindow`, `CenterWindow`): done once the page is laid out.
     pub pending_window: Option<viewer_prefs::PendingWindow>,

@@ -44,6 +44,18 @@
     ],
     [
       "-1",
+      "Software\\Classes\\PdfCraft.Document\\shell\\print",
+      "ProgrammaticAccessOnly",
+      ""
+    ],
+    [
+      "-1",
+      "Software\\Classes\\PdfCraft.Document\\shell\\print\\command",
+      "",
+      "\"[#PdfcraftExe]\" --print \"%1\""
+    ],
+    [
+      "-1",
       "Software\\Classes\\PdfCraft.Document",
       "TypeOverlay",
       ""
@@ -77,6 +89,18 @@
       "Software\\Classes\\Applications\\mpdf.exe\\shell\\open\\command",
       "",
       "\"[#PdfcraftExe]\" \"%1\""
+    ],
+    [
+      "-1",
+      "Software\\Classes\\Applications\\mpdf.exe\\shell\\print",
+      "ProgrammaticAccessOnly",
+      ""
+    ],
+    [
+      "-1",
+      "Software\\Classes\\Applications\\mpdf.exe\\shell\\print\\command",
+      "",
+      "\"[#PdfcraftExe]\" --print \"%1\""
     ],
     [
       "-1",
@@ -124,7 +148,7 @@
       "-1",
       "Software\\Classes\\SystemFileAssociations\\.pdf\\shell\\PdfCraft.Edit",
       "",
-      "Edit with mPDF"
+      "Mit mPDF bearbeiten"
     ],
     [
       "-1",
@@ -146,9 +170,93 @@
     ],
     [
       "-1",
+      "Software\\Classes\\SystemFileAssociations\\.pdf\\shell\\PdfCraft.Print",
+      "",
+      "Mit mPDF drucken\u2026"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\SystemFileAssociations\\.pdf\\shell\\PdfCraft.Print",
+      "Icon",
+      "\"[#PdfcraftExe]\",0"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\SystemFileAssociations\\.pdf\\shell\\PdfCraft.Print",
+      "MultiSelectModel",
+      "Single"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\SystemFileAssociations\\.pdf\\shell\\PdfCraft.Print\\command",
+      "",
+      "\"[#PdfcraftExe]\" --print \"%1\""
+    ],
+    [
+      "-1",
+      "Software\\Classes\\SystemFileAssociations\\.pdf\\shell\\PdfCraft.SaveFixed",
+      "",
+      "Als nicht bearbeitbares PDF speichern\u2026"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\SystemFileAssociations\\.pdf\\shell\\PdfCraft.SaveFixed",
+      "Icon",
+      "\"[#PdfcraftExe]\",0"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\SystemFileAssociations\\.pdf\\shell\\PdfCraft.SaveFixed",
+      "MultiSelectModel",
+      "Single"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\SystemFileAssociations\\.pdf\\shell\\PdfCraft.SaveFixed\\command",
+      "",
+      "\"[#PdfcraftExe]\" --save-fixed \"%1\""
+    ],
+    [
+      "-1",
+      "Software\\Classes\\*\\shell\\PdfCraft.Combine",
+      "",
+      "Dateien in mPDF kombinieren\u2026"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\*\\shell\\PdfCraft.Combine",
+      "Icon",
+      "\"[#PdfcraftExe]\",0"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\*\\shell\\PdfCraft.Combine",
+      "MultiSelectModel",
+      "Document"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\*\\shell\\PdfCraft.Combine",
+      "AppliesTo",
+      "System.FileExtension:=\".pdf\" OR System.FileExtension:=\".png\" OR System.FileExtension:=\".jpg\" OR System.FileExtension:=\".jpeg\" OR System.FileExtension:=\".tif\" OR System.FileExtension:=\".tiff\" OR System.FileExtension:=\".bmp\" OR System.FileExtension:=\".txt\""
+    ],
+    [
+      "-1",
+      "Software\\Classes\\*\\shell\\PdfCraft.Combine\\command",
+      "",
+      "\"[#PdfcraftExe]\" --combine \"%1\""
+    ],
+    [
+      "-1",
       "Software\\Classes\\SystemFileAssociations\\.png\\shell\\PdfCraft.CreatePdf",
       "",
-      "Create PDF with mPDF\u2026"
+      "In PDF mit mPDF umwandeln\u2026"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\SystemFileAssociations\\.png\\shell\\PdfCraft.CreatePdf",
+      "Icon",
+      "\"[#PdfcraftExe]\",0"
     ],
     [
       "-1",
@@ -166,7 +274,13 @@
       "-1",
       "Software\\Classes\\SystemFileAssociations\\.jpg\\shell\\PdfCraft.CreatePdf",
       "",
-      "Create PDF with mPDF\u2026"
+      "In PDF mit mPDF umwandeln\u2026"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\SystemFileAssociations\\.jpg\\shell\\PdfCraft.CreatePdf",
+      "Icon",
+      "\"[#PdfcraftExe]\",0"
     ],
     [
       "-1",
@@ -184,7 +298,13 @@
       "-1",
       "Software\\Classes\\SystemFileAssociations\\.jpeg\\shell\\PdfCraft.CreatePdf",
       "",
-      "Create PDF with mPDF\u2026"
+      "In PDF mit mPDF umwandeln\u2026"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\SystemFileAssociations\\.jpeg\\shell\\PdfCraft.CreatePdf",
+      "Icon",
+      "\"[#PdfcraftExe]\",0"
     ],
     [
       "-1",
@@ -202,7 +322,13 @@
       "-1",
       "Software\\Classes\\SystemFileAssociations\\.tif\\shell\\PdfCraft.CreatePdf",
       "",
-      "Create PDF with mPDF\u2026"
+      "In PDF mit mPDF umwandeln\u2026"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\SystemFileAssociations\\.tif\\shell\\PdfCraft.CreatePdf",
+      "Icon",
+      "\"[#PdfcraftExe]\",0"
     ],
     [
       "-1",
@@ -220,7 +346,13 @@
       "-1",
       "Software\\Classes\\SystemFileAssociations\\.tiff\\shell\\PdfCraft.CreatePdf",
       "",
-      "Create PDF with mPDF\u2026"
+      "In PDF mit mPDF umwandeln\u2026"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\SystemFileAssociations\\.tiff\\shell\\PdfCraft.CreatePdf",
+      "Icon",
+      "\"[#PdfcraftExe]\",0"
     ],
     [
       "-1",
@@ -238,7 +370,13 @@
       "-1",
       "Software\\Classes\\SystemFileAssociations\\.bmp\\shell\\PdfCraft.CreatePdf",
       "",
-      "Create PDF with mPDF\u2026"
+      "In PDF mit mPDF umwandeln\u2026"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\SystemFileAssociations\\.bmp\\shell\\PdfCraft.CreatePdf",
+      "Icon",
+      "\"[#PdfcraftExe]\",0"
     ],
     [
       "-1",
@@ -251,6 +389,30 @@
       "Software\\Classes\\SystemFileAssociations\\.bmp\\shell\\PdfCraft.CreatePdf\\command",
       "",
       "\"[#PdfcraftExe]\" --create-images \"%1\""
+    ],
+    [
+      "-1",
+      "Software\\Classes\\SystemFileAssociations\\.txt\\shell\\PdfCraft.CreatePdf",
+      "",
+      "In PDF mit mPDF umwandeln\u2026"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\SystemFileAssociations\\.txt\\shell\\PdfCraft.CreatePdf",
+      "Icon",
+      "\"[#PdfcraftExe]\",0"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\SystemFileAssociations\\.txt\\shell\\PdfCraft.CreatePdf",
+      "MultiSelectModel",
+      "Single"
+    ],
+    [
+      "-1",
+      "Software\\Classes\\SystemFileAssociations\\.txt\\shell\\PdfCraft.CreatePdf\\command",
+      "",
+      "\"[#PdfcraftExe]\" \"%1\""
     ]
   ],
   "mode": "dualScope"

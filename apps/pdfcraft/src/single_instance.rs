@@ -48,6 +48,16 @@ const TAKE_OVER_EVERY: Duration = Duration::from_millis(250);
 #[cfg(windows)]
 const TAKE_OVER_FOR: Duration = Duration::from_secs(15);
 
+/// What the running app should do with handed-off files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Action {
+    #[default]
+    Open,
+    Combine,
+    Print,
+    SaveFixed,
+}
+
 /// What this launch should do.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub enum Claim {
@@ -124,10 +134,10 @@ impl Server {
     }
 }
 
-/// Queue files from another launch (to open, or to combine) and wake the UI; `false`, queueing
-/// nothing, once the [`Server`] is dropped.
+/// Queue files from another launch (to open, combine, print or save fixed) and wake the UI;
+/// `false`, queueing nothing, once the [`Server`] is dropped.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn deliver(inbox: &Mutex<Inbox>, paths: Vec<String>, combine: bool) -> bool {
+fn deliver(inbox: &Mutex<Inbox>, paths: Vec<String>, action: Action) -> bool {
     let mut inbox = inbox.lock().unwrap_or_else(PoisonError::into_inner);
     if inbox.closed {
         return false;
@@ -136,11 +146,16 @@ fn deliver(inbox: &Mutex<Inbox>, paths: Vec<String>, combine: bool) -> bool {
         return true;
     }
     // A run of requests of one kind (File Explorer starts one launch per selected file) stays
-    // one event; a request of the other kind starts a new one after it.
-    match (inbox.events.last_mut(), combine) {
-        (Some(OsEvent::Combine(queued)), true) | (Some(OsEvent::Open(queued)), false) => queued.extend(paths),
-        (_, true) => inbox.events.push(OsEvent::Combine(paths)),
-        (_, false) => inbox.events.push(OsEvent::Open(paths)),
+    // one event; a request of another kind starts a new one after it.
+    match (inbox.events.last_mut(), action) {
+        (Some(OsEvent::Open(queued)), Action::Open)
+        | (Some(OsEvent::Combine(queued)), Action::Combine)
+        | (Some(OsEvent::Print(queued)), Action::Print)
+        | (Some(OsEvent::SaveFixed(queued)), Action::SaveFixed) => queued.extend(paths),
+        (_, Action::Open) => inbox.events.push(OsEvent::Open(paths)),
+        (_, Action::Combine) => inbox.events.push(OsEvent::Combine(paths)),
+        (_, Action::Print) => inbox.events.push(OsEvent::Print(paths)),
+        (_, Action::SaveFixed) => inbox.events.push(OsEvent::SaveFixed(paths)),
     }
     if let Some(wake) = &inbox.wake {
         wake();
@@ -148,32 +163,65 @@ fn deliver(inbox: &Mutex<Inbox>, paths: Vec<String>, combine: bool) -> bool {
     true
 }
 
-/// The request a launch sends: `{"open":[…]}` (with `"combine":true` for `--combine`) and a
-/// newline.
+/// The request a launch sends: `{"open":[…]}` (with `"combine":true` for `--combine`), or
+/// `{"action":"print"|"save_fixed","files":[…]}` so older running instances that only understand
+/// `"open"` reject the request instead of silently opening a tab and replying `ok`.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn request(paths: &[String], combine: bool) -> String {
-    let mut value = serde_json::json!({ "open": paths });
-    if combine {
-        value["combine"] = serde_json::Value::Bool(true);
-    }
+pub fn request(paths: &[String], action: Action) -> String {
+    let value = match action {
+        Action::Open => serde_json::json!({ "open": paths }),
+        Action::Combine => serde_json::json!({ "open": paths, "combine": true }),
+        Action::Print => serde_json::json!({ "action": "print", "files": paths }),
+        Action::SaveFixed => serde_json::json!({ "action": "save_fixed", "files": paths }),
+    };
     let mut line = value.to_string();
     line.push('\n');
     line
 }
 
-/// The paths a request names and whether they are for Combine files, or `None` when it isn't a
-/// request: anything but one JSON object whose `open` is a non-empty list of non-empty strings
-/// (`combine`, when there, must be a boolean).
+/// The confirmation line the server writes for `action`, and the launcher requires before exiting.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn parse_request(line: &str) -> Option<(Vec<String>, bool)> {
+fn expected_reply(action: Action) -> &'static str {
+    match action {
+        Action::Open | Action::Combine => "ok\n",
+        Action::Print => "ok:print\n",
+        Action::SaveFixed => "ok:save_fixed\n",
+    }
+}
+
+fn parse_paths(array: &[serde_json::Value]) -> Option<Vec<String>> {
+    let paths = array.iter().map(|p| p.as_str().filter(|s| !s.is_empty()).map(str::to_string)).collect::<Option<Vec<String>>>()?;
+    (!paths.is_empty()).then_some(paths)
+}
+
+/// The paths a request names and what to do with them, or `None` when it isn't a valid request:
+/// either `{"open":[…]}` (with optional boolean `"combine"`), or
+/// `{"action":"print"|"save_fixed","files":[…]}`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn parse_request(line: &str) -> Option<(Vec<String>, Action)> {
     let value: serde_json::Value = serde_json::from_str(line.trim_end()).ok()?;
-    let open = value.get("open")?.as_array()?;
-    let paths = open.iter().map(|p| p.as_str().filter(|s| !s.is_empty()).map(str::to_string)).collect::<Option<Vec<String>>>()?;
+    if let Some(action_val) = value.get("action") {
+        if value.get("open").is_some() || value.get("combine").is_some() {
+            return None;
+        }
+        let action = match action_val.as_str()? {
+            "print" => Action::Print,
+            "save_fixed" => Action::SaveFixed,
+            _ => return None,
+        };
+        let files = parse_paths(value.get("files")?.as_array()?)?;
+        return Some((files, action));
+    }
+    if value.get("files").is_some() {
+        return None;
+    }
+    let paths = parse_paths(value.get("open")?.as_array()?)?;
     let combine = match value.get("combine") {
         None => false,
         Some(c) => c.as_bool()?,
     };
-    (!paths.is_empty()).then_some((paths, combine))
+    let action = if combine { Action::Combine } else { Action::Open };
+    Some((paths, action))
 }
 
 /// File arguments made absolute against this launch's working folder, which the running app
@@ -194,13 +242,13 @@ pub fn absolute(paths: &[String]) -> Vec<String> {
 }
 
 /// Decide what this launch does. `files` are absolute ([`absolute`]); `may_hand_off` is false
-/// when the launch asked for anything besides opening (or, with `combine`, combining) files, so
-/// it gets its own window.
-pub fn claim(files: &[String], may_hand_off: bool, combine: bool) -> Claim {
+/// when the launch asked for anything besides opening (or combining, printing or saving fixed)
+/// files, so it gets its own window.
+pub fn claim(files: &[String], may_hand_off: bool, action: Action) -> Claim {
     #[cfg(windows)]
     {
         match socket_path() {
-            Some(path) => claim_at(&path, files, may_hand_off, combine),
+            Some(path) => claim_at(&path, files, may_hand_off, action),
             None => Claim::Alone,
         }
     }
@@ -208,7 +256,7 @@ pub fn claim(files: &[String], may_hand_off: bool, combine: bool) -> Claim {
     // for development) every launch gets its own window.
     #[cfg(not(windows))]
     {
-        let _ = (files, may_hand_off, combine);
+        let _ = (files, may_hand_off, action);
         Claim::Alone
     }
 }
@@ -217,12 +265,13 @@ pub fn claim(files: &[String], may_hand_off: bool, combine: bool) -> Claim {
 /// `%LOCALAPPDATA%` is unset.
 #[cfg(windows)]
 fn socket_path() -> Option<std::path::PathBuf> {
-    let name = socket_name(session_id(), std::env::var("SESSIONNAME").ok().as_deref());
+    let exe = std::env::current_exe().ok();
+    let portable = pdfcraft_ui_egui::portable::data_dir().is_some();
+    let name = socket_name_for_exe(session_id(), std::env::var("SESSIONNAME").ok().as_deref(), portable, exe.as_deref());
     // %LOCALAPPDATA% is private to the user's sign-in, so other accounts can't receive this
     // user's file paths or send it files to open. A portable copy uses it too (#889), under its
     // own name so it never hands files to an installed copy (which keeps its settings elsewhere).
     // Never the portable folder itself: it may sit where other accounts can write (`C:\Tools`).
-    let name = if pdfcraft_ui_egui::portable::data_dir().is_some() { format!("portable-{name}") } else { name };
     std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|d| std::path::PathBuf::from(d).join("mPDF").join(name))
 }
 
@@ -253,6 +302,32 @@ fn socket_name(session: Option<u32>, session_name: Option<&str>) -> String {
     if name.is_empty() { "instance.sock".to_string() } else { format!("instance-{name}.sock") }
 }
 
+/// Prefix the session socket name with portable mode and a short hash of the executable path so
+/// two separate mPDF copies in the same Windows session (e.g. MSI + a second registered copy)
+/// never hand Explorer actions across to each other, while multiple launches of the same copy
+/// still share one window.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn socket_name_for_exe(session: Option<u32>, session_name: Option<&str>, portable: bool, exe: Option<&std::path::Path>) -> String {
+    let base = socket_name(session, session_name);
+    let kind = if portable { 'p' } else { 'i' };
+    match exe {
+        Some(path) => {
+            let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            let normalized = canonical.to_string_lossy().replace('/', "\\").to_lowercase();
+            let mut hash: u64 = 0xcbf29ce484222325;
+            for b in normalized.as_bytes() {
+                hash ^= u64::from(*b);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+            // Keep the prefix compact (9 bytes, same length as `portable-`) to stay well under
+            // Windows' 108-byte Unix domain socket path limit.
+            format!("{kind}{:07x}-{base}", ((hash ^ (hash >> 32)) as u32) & 0x0fff_ffff)
+        }
+        None if portable => format!("portable-{base}"),
+        None => base,
+    }
+}
+
 /// Held while a launch finds out whether it is the first, so launches that start together (several
 /// files selected in Explorer and opened at once) take turns: the first one is listening before
 /// the next one looks. Without it a launch could find the socket bound but not yet listening,
@@ -280,7 +355,7 @@ fn election(socket: &std::path::Path) -> Option<std::fs::File> {
 
 /// [`claim`] with the socket at `path`.
 #[cfg(windows)]
-fn claim_at(path: &std::path::Path, files: &[String], may_hand_off: bool, combine: bool) -> Claim {
+fn claim_at(path: &std::path::Path, files: &[String], may_hand_off: bool, action: Action) -> Claim {
     // Released when this function returns: by then this launch listens, or has handed over.
     let _election = election(path);
     // Two launches can start together: the one that loses the race to bind hands over to the
@@ -297,7 +372,7 @@ fn claim_at(path: &std::path::Path, files: &[String], may_hand_off: bool, combin
                     }
                     return Claim::Alone;
                 }
-                return match hand_off(&stream, files, combine) {
+                return match hand_off(&stream, files, action) {
                     Ok(()) => Claim::HandedOff,
                     // Refused by a PdfCraft that is closing (the one that starts itself again on
                     // wgpu), or it didn't answer: this window takes the socket over once it is
@@ -344,17 +419,17 @@ fn claim_at(path: &std::path::Path, files: &[String], may_hand_off: bool, combin
     Claim::Alone
 }
 
-/// Send `files` over `stream` and wait for the running app's `ok`.
+/// Send `files` over `stream` and wait for the running app's action-specific confirmation.
 #[cfg(windows)]
-fn hand_off(stream: &UnixStream, files: &[String], combine: bool) -> std::io::Result<()> {
+fn hand_off(stream: &UnixStream, files: &[String], action: Action) -> std::io::Result<()> {
     use std::io::{BufRead, Read, Write};
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     let mut writer = stream;
-    writer.write_all(request(files, combine).as_bytes())?;
+    writer.write_all(request(files, action).as_bytes())?;
     let mut reply = String::new();
-    std::io::BufReader::new(stream.take(16)).read_line(&mut reply)?;
-    if reply == "ok\n" { Ok(()) } else { Err(std::io::Error::other("the running PdfCraft didn't confirm")) }
+    std::io::BufReader::new(stream.take(32)).read_line(&mut reply)?;
+    if reply == expected_reply(action) { Ok(()) } else { Err(std::io::Error::other("the running PdfCraft didn't confirm the requested action")) }
 }
 
 /// Accept launches on a background thread until the [`Server`] is dropped ([`accept`]).
@@ -506,13 +581,13 @@ fn receive(stream: &UnixStream, inbox: &Mutex<Inbox>) -> std::io::Result<()> {
         }
         return Ok(());
     }
-    let (paths, combine) = parse_request(&line).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "not an open request"))?;
+    let (paths, action) = parse_request(&line).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "not an open request"))?;
     // No `ok`: the launch opens its own window instead.
-    if !deliver(inbox, paths, combine) {
+    if !deliver(inbox, paths, action) {
         return Err(std::io::Error::other("closing, so the launch opens its own window"));
     }
     let mut writer = stream;
-    writer.write_all(b"ok\n")
+    writer.write_all(expected_reply(action).as_bytes())
 }
 
 #[cfg(test)]
@@ -522,12 +597,22 @@ mod tests {
     #[test]
     fn a_request_names_the_paths_and_round_trips() {
         let paths = vec![r"C:\Users\me\Documents\Quote.pdf".to_string(), r"D:\Scans\Plan „A“ 1.pdf".to_string()];
-        let line = request(&paths, false);
+        let line = request(&paths, Action::Open);
         assert!(line.ends_with('\n') && !line.trim_end().contains('\n'), "one line");
-        assert_eq!(parse_request(&line), Some((paths.clone(), false)));
-        assert!(!line.contains("combine"), "an open request says nothing about combining");
-        let line = request(&paths, true);
-        assert_eq!(parse_request(&line), Some((paths, true)), "a --combine launch's request");
+        assert_eq!(parse_request(&line), Some((paths.clone(), Action::Open)));
+        assert!(!line.contains("combine") && !line.contains("action"), "an open request says nothing extra");
+        assert_eq!(expected_reply(Action::Open), "ok\n");
+        let line = request(&paths, Action::Combine);
+        assert_eq!(parse_request(&line), Some((paths.clone(), Action::Combine)), "a --combine launch's request");
+        assert_eq!(expected_reply(Action::Combine), "ok\n");
+        let line = request(&paths, Action::Print);
+        assert!(!line.contains("\"open\""), "older servers must reject print instead of opening a plain tab");
+        assert_eq!(parse_request(&line), Some((paths.clone(), Action::Print)), "a --print launch's request");
+        assert_eq!(expected_reply(Action::Print), "ok:print\n");
+        let line = request(&paths, Action::SaveFixed);
+        assert!(!line.contains("\"open\""), "older servers must reject save_fixed instead of opening a plain tab");
+        assert_eq!(parse_request(&line), Some((paths, Action::SaveFixed)), "a --save-fixed launch's request");
+        assert_eq!(expected_reply(Action::SaveFixed), "ok:save_fixed\n");
     }
 
     #[test]
@@ -543,10 +628,17 @@ mod tests {
             "[\"a.pdf\"]",
             r#"{"open":["a.pdf"],"combine":"yes"}"#,
             r#"{"open":["a.pdf"],"combine":1}"#,
+            r#"{"action":"print","files":[]}"#,
+            r#"{"action":"print","files":[""]}"#,
+            r#"{"action":"unknown","files":["a.pdf"]}"#,
+            r#"{"action":1,"files":["a.pdf"]}"#,
+            r#"{"open":["a.pdf"],"action":"print"}"#,
+            r#"{"open":["a.pdf"],"files":["a.pdf"]}"#,
+            r#"{"action":"print","files":["a.pdf"],"combine":true}"#,
         ] {
             assert_eq!(parse_request(line), None, "{line:?}");
         }
-        assert_eq!(parse_request(r#"{"open":["a.pdf"],"combine":false}"#), Some((vec!["a.pdf".to_string()], false)));
+        assert_eq!(parse_request(r#"{"open":["a.pdf"],"combine":false}"#), Some((vec!["a.pdf".to_string()], Action::Open)));
     }
 
     #[test]
@@ -593,34 +685,50 @@ mod tests {
         assert_eq!(socket_name(None, Some(r"..\x/y:z")), "instance-xyz.sock", "never a path");
         assert_eq!(socket_name(None, None), "instance.sock");
         assert_eq!(socket_name(None, Some("")), "instance.sock");
+        // Separate installations in the same session get separate sockets; casing/slashes of the
+        // same installation share one socket and keep the session suffix.
+        let msi = std::path::Path::new(r"C:\Program Files\Merkel\mPDF\mpdf.exe");
+        let msi_lower = std::path::Path::new("c:/program files/merkel/mpdf/mpdf.exe");
+        let other = std::path::Path::new(r"C:\Apps\mPDF-Test\mpdf.exe");
+        assert_eq!(socket_name_for_exe(Some(1), None, false, Some(msi)), socket_name_for_exe(Some(1), None, false, Some(msi_lower)));
+        assert_ne!(socket_name_for_exe(Some(1), None, false, Some(msi)), socket_name_for_exe(Some(1), None, false, Some(other)));
+        assert!(socket_name_for_exe(Some(1), None, false, Some(msi)).ends_with("instance-s1.sock"));
+        assert!(socket_name_for_exe(Some(1), None, true, Some(msi)).starts_with('p'));
+        assert!(socket_name_for_exe(Some(1), None, true, Some(msi)).len() <= "portable-instance-s1.sock".len());
     }
 
     #[test]
     fn delivered_files_reach_the_ui_once_wake_it_and_bring_the_window_forward() {
         let server = Server::new();
         // Before the window exists: queued, nothing to wake yet.
-        deliver(&server.inbox, vec!["a.pdf".into()], false);
+        deliver(&server.inbox, vec!["a.pdf".into()], Action::Open);
         let ctx = egui::Context::default();
         let mut poll = server.connect(&ctx);
-        deliver(&server.inbox, vec!["b.pdf".into()], false);
+        deliver(&server.inbox, vec!["b.pdf".into()], Action::Open);
         let events = poll();
         assert!(matches!(events.as_slice(), [OsEvent::Open(p)] if p == &["a.pdf", "b.pdf"]));
         assert!(poll().is_empty(), "each file is delivered once");
         // Files to combine (one launch each, from File Explorer) arrive as one Combine event,
         // apart from files to open.
-        deliver(&server.inbox, vec!["c.pdf".into()], true);
-        deliver(&server.inbox, vec!["e.pdf".into()], true);
+        deliver(&server.inbox, vec!["c.pdf".into()], Action::Combine);
+        deliver(&server.inbox, vec!["e.pdf".into()], Action::Combine);
         let events = poll();
         assert!(matches!(events.as_slice(), [OsEvent::Combine(c)] if c == &["c.pdf", "e.pdf"]), "{events:?}");
         // #2503 review: requests reach the UI in the order they arrived, so an Open after a
         // Combine is handled after it and comes to the front instead of opening behind the
         // Combine files tab.
-        deliver(&server.inbox, vec!["f.pdf".into()], true);
-        deliver(&server.inbox, vec!["g.pdf".into()], false);
-        deliver(&server.inbox, vec!["h.pdf".into()], true);
+        deliver(&server.inbox, vec!["f.pdf".into()], Action::Combine);
+        deliver(&server.inbox, vec!["g.pdf".into()], Action::Open);
+        deliver(&server.inbox, vec!["h.pdf".into()], Action::Combine);
+        deliver(&server.inbox, vec!["i.pdf".into()], Action::Print);
+        deliver(&server.inbox, vec!["j.pdf".into()], Action::SaveFixed);
         let events = poll();
         assert!(
-            matches!(events.as_slice(), [OsEvent::Combine(f), OsEvent::Open(g), OsEvent::Combine(h)] if f == &["f.pdf"] && g == &["g.pdf"] && h == &["h.pdf"]),
+            matches!(
+                events.as_slice(),
+                [OsEvent::Combine(f), OsEvent::Open(g), OsEvent::Combine(h), OsEvent::Print(i), OsEvent::SaveFixed(j)]
+                    if f == &["f.pdf"] && g == &["g.pdf"] && h == &["h.pdf"] && i == &["i.pdf"] && j == &["j.pdf"]
+            ),
             "{events:?}"
         );
         assert!(poll().is_empty());
@@ -630,9 +738,9 @@ mod tests {
     fn a_dropped_server_takes_no_more_files() {
         let server = Server::new();
         let inbox = Arc::clone(&server.inbox);
-        assert!(deliver(&inbox, vec!["a.pdf".into()], false));
+        assert!(deliver(&inbox, vec!["a.pdf".into()], Action::Open));
         drop(server);
-        assert!(!deliver(&inbox, vec!["b.pdf".into()], false), "refused once the window is going away");
+        assert!(!deliver(&inbox, vec!["b.pdf".into()], Action::Open), "refused once the window is going away");
         let events = std::mem::take(&mut inbox.lock().unwrap().events);
         assert!(matches!(events.as_slice(), [OsEvent::Open(p)] if p == &["a.pdf"]), "{events:?}");
     }
@@ -644,10 +752,10 @@ mod tests {
     #[test]
     fn a_refused_launch_takes_over_once_the_first_drops_its_server() {
         let path = socket("dropped");
-        let Claim::Primary(first) = claim_at(&path, &[], true, false) else { panic!("the first launch listens") };
+        let Claim::Primary(first) = claim_at(&path, &[], true, Action::Open) else { panic!("the first launch listens") };
         let mut first_poll = first.connect(&egui::Context::default());
         drop(first);
-        let Claim::Primary(second) = claim_at(&path, &["C:\\a.pdf".into()], true, false) else {
+        let Claim::Primary(second) = claim_at(&path, &["C:\\a.pdf".into()], true, Action::Open) else {
             panic!("refused, the launch opens its own window and waits for the socket")
         };
         assert!(first_poll().is_empty(), "the closing window took nothing");
@@ -658,7 +766,7 @@ mod tests {
             assert!(Instant::now() < deadline, "the second window took the socket over");
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert!(matches!(claim_at(&path, &["C:\\b.pdf".into()], true, false), Claim::HandedOff));
+        assert!(matches!(claim_at(&path, &["C:\\b.pdf".into()], true, Action::Open), Claim::HandedOff));
         assert!(matches!(poll().as_slice(), [OsEvent::Open(p)] if p == &["C:\\b.pdf"]));
     }
 
@@ -669,13 +777,13 @@ mod tests {
         let server = Server::new();
         let inbox = Arc::clone(&server.inbox);
         let mut poll = server.connect(&egui::Context::default());
-        assert!(deliver(&inbox, vec!["taken.pdf".into()], false));
+        assert!(deliver(&inbox, vec!["taken.pdf".into()], Action::Open));
         assert_eq!(poll().len(), 1, "picked up by the UI");
-        assert!(deliver(&inbox, vec!["a.pdf".into()], false));
-        assert!(deliver(&inbox, vec!["b.pdf".into()], true));
+        assert!(deliver(&inbox, vec!["a.pdf".into()], Action::Open));
+        assert!(deliver(&inbox, vec!["b.pdf".into()], Action::Combine));
         let left = server.close();
         assert_eq!(left, [OsEvent::Open(vec!["a.pdf".into()]), OsEvent::Combine(vec!["b.pdf".into()])]);
-        assert!(!deliver(&inbox, vec!["c.pdf".into()], false), "refused once closed");
+        assert!(!deliver(&inbox, vec!["c.pdf".into()], Action::Open), "refused once closed");
         assert!(poll().is_empty());
     }
 
@@ -696,18 +804,18 @@ mod tests {
     #[test]
     fn a_launch_without_files_takes_over_from_a_closing_window() {
         let path = socket("closing-no-files");
-        let Claim::Primary(first) = claim_at(&path, &[], true, false) else { panic!("the first launch listens") };
+        let Claim::Primary(first) = claim_at(&path, &[], true, Action::Open) else { panic!("the first launch listens") };
         // While the first runs, a launch without files keeps its own window.
-        assert!(matches!(claim_at(&path, &[], false, false), Claim::Alone));
+        assert!(matches!(claim_at(&path, &[], false, Action::Open), Claim::Alone));
         drop(first);
-        let Claim::Primary(second) = claim_at(&path, &[], false, false) else { panic!("told the first is closing, it waits for the socket") };
+        let Claim::Primary(second) = claim_at(&path, &[], false, Action::Open) else { panic!("told the first is closing, it waits for the socket") };
         let mut poll = second.connect(&egui::Context::default());
         let deadline = Instant::now() + Duration::from_secs(5);
         while UnixStream::connect(&path).is_err() {
             assert!(Instant::now() < deadline, "the second window took the socket over");
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert!(matches!(claim_at(&path, &["C:\\b.pdf".into()], true, false), Claim::HandedOff));
+        assert!(matches!(claim_at(&path, &["C:\\b.pdf".into()], true, Action::Open), Claim::HandedOff));
         assert!(matches!(poll().as_slice(), [OsEvent::Open(p)] if p == &["C:\\b.pdf"]));
     }
 
@@ -778,15 +886,20 @@ mod tests {
     #[test]
     fn a_second_launch_hands_its_files_to_the_first() {
         let path = socket("hand-off");
-        let Claim::Primary(first) = claim_at(&path, &[], true, false) else { panic!("the first launch listens") };
+        let Claim::Primary(first) = claim_at(&path, &[], true, Action::Open) else { panic!("the first launch listens") };
         let mut poll = first.connect(&egui::Context::default());
-        assert!(matches!(claim_at(&path, &["C:\\a.pdf".into()], true, false), Claim::HandedOff));
+        assert!(matches!(claim_at(&path, &["C:\\a.pdf".into()], true, Action::Open), Claim::HandedOff));
         assert!(matches!(poll().as_slice(), [OsEvent::Open(p)] if p == &["C:\\a.pdf"]));
         // A --combine launch hands its file over for the Combine files tab (#585).
-        assert!(matches!(claim_at(&path, &["C:\\c.pdf".into()], true, true), Claim::HandedOff));
+        assert!(matches!(claim_at(&path, &["C:\\c.pdf".into()], true, Action::Combine), Claim::HandedOff));
         assert!(matches!(poll().as_slice(), [OsEvent::Combine(p)] if p == &["C:\\c.pdf"]));
+        // --print and --save-fixed launches hand over too.
+        assert!(matches!(claim_at(&path, &["C:\\p.pdf".into()], true, Action::Print), Claim::HandedOff));
+        assert!(matches!(poll().as_slice(), [OsEvent::Print(p)] if p == &["C:\\p.pdf"]));
+        assert!(matches!(claim_at(&path, &["C:\\f.pdf".into()], true, Action::SaveFixed), Claim::HandedOff));
+        assert!(matches!(poll().as_slice(), [OsEvent::SaveFixed(p)] if p == &["C:\\f.pdf"]));
         // A launch with options keeps its own window and doesn't take over the socket.
-        assert!(matches!(claim_at(&path, &["C:\\b.pdf".into()], false, false), Claim::Alone));
+        assert!(matches!(claim_at(&path, &["C:\\b.pdf".into()], false, Action::Open), Claim::Alone));
         assert!(poll().is_empty());
     }
 
@@ -801,7 +914,7 @@ mod tests {
                 let (path, barrier) = (path.clone(), Arc::clone(&barrier));
                 std::thread::spawn(move || {
                     barrier.wait();
-                    claim_at(&path, &[format!("C:\\{i}.pdf")], true, false)
+                    claim_at(&path, &[format!("C:\\{i}.pdf")], true, Action::Open)
                 })
             })
             .collect();
@@ -822,6 +935,6 @@ mod tests {
         }));
         // `symlink_metadata`, not `exists`, which follows the socket's reparse point and can fail.
         assert!(std::fs::symlink_metadata(&path).is_ok(), "the socket file stays behind");
-        assert!(matches!(claim_at(&path, &["C:\\a.pdf".into()], true, false), Claim::Primary(_)));
+        assert!(matches!(claim_at(&path, &["C:\\a.pdf".into()], true, Action::Open), Claim::Primary(_)));
     }
 }

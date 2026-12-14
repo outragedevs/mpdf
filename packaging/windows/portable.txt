@@ -45,3 +45,23 @@ keeps pointing PDF files at the removed entry), then run:
 
 The last lines delete the .pdf keys only when nothing else is left in them, so another app's entry
 there stays.
+
+Windows Explorer right-click menu
+
+To add mPDF's right-click menu entries ("Mit mPDF bearbeiten", "Mit mPDF drucken…", "Als nicht
+bearbeitbares PDF speichern…", "Dateien in mPDF kombinieren…", and "In PDF mit mPDF umwandeln…"
+for images and text files) without changing your default PDF app, run PowerShell in this folder:
+
+  Current user only (no administrator rights needed):
+    powershell -ExecutionPolicy Bypass -File .\register-context-menu.ps1
+
+  All users on the machine / RDS server (unpack a fresh copy without mPDFData into an
+  administrator-protected folder such as C:\Program Files\Merkel\mPDF, delete portable.txt /
+  mPDF.portable so every user keeps private settings in %APPDATA%\mPDF, then run PowerShell
+  as Administrator):
+    powershell -ExecutionPolicy Bypass -File .\register-context-menu.ps1 -AllUsers
+
+To remove the context-menu entries again:
+
+  powershell -ExecutionPolicy Bypass -File .\unregister-context-menu.ps1
+  powershell -ExecutionPolicy Bypass -File .\unregister-context-menu.ps1 -AllUsers

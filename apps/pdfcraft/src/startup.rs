@@ -12,6 +12,10 @@ pub(super) struct Arguments {
     pub create_images: bool,
     /// `--combine`: the files go to the Combine files tab.
     pub combine: bool,
+    /// `--print`: open the file(s) and show the Print dialog.
+    pub print: bool,
+    /// `--save-fixed`: open the file(s) and show the Save as non-editable PDF dialog.
+    pub save_fixed: bool,
     pub new_window: bool,
     pub two_paged: bool,
     pub version: bool,
@@ -19,8 +23,56 @@ pub(super) struct Arguments {
 }
 
 impl Arguments {
+    pub fn validation_error(&self) -> Option<String> {
+        let mut flags = Vec::new();
+        if self.create_images {
+            flags.push("--create-images");
+        }
+        if self.combine {
+            flags.push("--combine");
+        }
+        if self.print {
+            flags.push("--print");
+        }
+        if self.save_fixed {
+            flags.push("--save-fixed");
+        }
+        if flags.len() > 1 {
+            return Some(format!("conflicting options: {} cannot be used together", flags.join(" and ")));
+        }
+        if self.print && self.files.is_empty() {
+            return Some("--print requires at least one file".into());
+        }
+        if self.save_fixed && self.files.is_empty() {
+            return Some("--save-fixed requires at least one file".into());
+        }
+        None
+    }
+
+    pub fn has_conflicting_actions(&self) -> bool {
+        usize::from(self.create_images) + usize::from(self.combine) + usize::from(self.print) + usize::from(self.save_fixed) > 1
+    }
+
+    pub fn action(&self) -> super::single_instance::Action {
+        if self.combine {
+            super::single_instance::Action::Combine
+        } else if self.print {
+            super::single_instance::Action::Print
+        } else if self.save_fixed {
+            super::single_instance::Action::SaveFixed
+        } else {
+            super::single_instance::Action::Open
+        }
+    }
+
     pub fn may_hand_off(&self) -> bool {
-        !self.new_window && !self.files.is_empty() && self.options.is_empty() && self.control_file.is_none() && !self.create_images && !self.two_paged
+        !self.new_window
+            && !self.files.is_empty()
+            && self.options.is_empty()
+            && self.control_file.is_none()
+            && !self.create_images
+            && !self.two_paged
+            && !self.has_conflicting_actions()
     }
 
     pub fn parse(args: impl IntoIterator<Item = String>) -> Self {
@@ -42,6 +94,16 @@ impl Arguments {
                 // File Explorer's "Combine files in PdfCraft" (#585): the files go to the Combine
                 // files tab, of the running PdfCraft when there is one.
                 "--combine" => parsed.combine = true,
+                // File Explorer's print verb: open the file and show the Print dialog.
+                "--print" => parsed.print = true,
+                flag if flag.starts_with("--print=") => {
+                    log::warn!("{flag}: use --print without a value");
+                }
+                // File Explorer's Save as non-editable PDF verb: open the file and show the dialog.
+                "--save-fixed" => parsed.save_fixed = true,
+                flag if flag.starts_with("--save-fixed=") => {
+                    log::warn!("{flag}: use --save-fixed without a value");
+                }
                 "--new-window" => parsed.new_window = true,
                 "--two-paged" => parsed.two_paged = true,
                 flag if flag.starts_with("--two-paged=") => {
@@ -60,14 +122,65 @@ impl Arguments {
 }
 
 pub(super) fn open_files(app: &mut PdfCraftApp, files: &[String], two_paged: bool) {
+    open_files_then(app, files, two_paged, None);
+}
+
+pub(super) fn open_files_then(app: &mut PdfCraftApp, files: &[String], two_paged: bool, then: Option<&'static str>) {
     for path in files {
         if two_paged {
             // The per-file override wins over initial view without changing saved defaults.
-            app.open_path_with_display(path, pdfcraft_ui_egui::canvas::PageLayout::TwoUp, false);
+            app.open_path_with_display_then(path, pdfcraft_ui_egui::canvas::PageLayout::TwoUp, false, then);
         } else {
-            app.open_path(path);
+            app.open_path_then(path, then);
         }
     }
+}
+
+pub(super) fn apply_options(app: &mut PdfCraftApp, options: &[(String, String)], defer_layout: bool) {
+    for (k, v) in options {
+        let result = if defer_layout && k == "layout" { app.set_launch_layout(v) } else { app.set_option(k, v) };
+        if let Err(e) = result {
+            log::warn!("--{k} {v}: {e}");
+        }
+    }
+}
+
+/// Open command-line files, carry document-dependent options (`--page`, `--zoom`, `--layout`, …)
+/// into the first file so they survive password prompts and apply right before `--print` or
+/// `--save-fixed`, and queue any remaining files behind it.
+pub(super) fn open_files_with_options(
+    app: &mut PdfCraftApp,
+    ctx: &egui::Context,
+    files: &[String],
+    two_paged: bool,
+    then: Option<&'static str>,
+    options: &[(String, String)],
+    defer_layout: bool,
+) {
+    let Some(command) = then else {
+        open_files(app, files, two_paged);
+        apply_options(app, options, defer_layout);
+        return;
+    };
+    let Some((first, rest)) = files.split_first() else {
+        apply_options(app, options, defer_layout);
+        return;
+    };
+    let mut doc_options = Vec::new();
+    let mut app_options = Vec::new();
+    for (k, v) in options {
+        if PdfCraftApp::is_document_option(k) {
+            doc_options.push((k.clone(), v.clone()));
+        } else {
+            app_options.push((k.clone(), v.clone()));
+        }
+    }
+    apply_options(app, &app_options, false);
+    let display_override = two_paged.then_some((pdfcraft_ui_egui::canvas::PageLayout::TwoUp, false));
+    app.with_inline_context(ctx, |app| {
+        app.open_path_with_launch_options(first, display_override, Some(command), doc_options);
+        open_files_then(app, rest, two_paged, Some(command));
+    });
 }
 
 #[cfg(test)]
@@ -141,6 +254,119 @@ mod tests {
         assert!(!args.two_paged);
         assert_eq!(args.files, ["first.pdf", "second.pdf"]);
         assert_eq!(args.options, [("layout".into(), "single".into())]);
+        let print_bad = parse(&["--print=1", "first.pdf"]);
+        assert!(!print_bad.print && print_bad.files == ["first.pdf"] && print_bad.options.is_empty());
+        let fixed_bad = parse(&["--save-fixed=yes", "first.pdf"]);
+        assert!(!fixed_bad.save_fixed && fixed_bad.files == ["first.pdf"] && fixed_bad.options.is_empty());
+    }
+
+    #[test]
+    fn print_and_save_fixed_flags_hand_off_and_reject_conflicts() {
+        use super::super::single_instance::Action;
+        let p = parse(&["--print", "invoice.pdf"]);
+        assert!(p.print && !p.save_fixed && p.may_hand_off() && p.action() == Action::Print);
+        let f = parse(&["--save-fixed", "jab.pdf"]);
+        assert!(f.save_fixed && !f.print && f.may_hand_off() && f.action() == Action::SaveFixed);
+        let empty = parse(&["--print"]);
+        assert!(empty.print && !empty.may_hand_off());
+        let empty_msg = empty.validation_error().expect("--print without file must error");
+        assert!(empty_msg.contains("--print"), "{empty_msg}");
+        let empty_fixed = parse(&["--save-fixed"]);
+        let empty_fixed_msg = empty_fixed.validation_error().expect("--save-fixed without file must error");
+        assert!(empty_fixed_msg.contains("--save-fixed"), "{empty_fixed_msg}");
+        let conflict = parse(&["--print", "--save-fixed", "invoice.pdf"]);
+        assert!(conflict.has_conflicting_actions() && !conflict.may_hand_off());
+        let msg = conflict.validation_error().expect("conflict message");
+        assert!(msg.contains("--print") && msg.contains("--save-fixed"), "{msg}");
+        let conflict_combine = parse(&["--combine", "--print", "invoice.pdf"]);
+        assert!(conflict_combine.has_conflicting_actions() && !conflict_combine.may_hand_off());
+        let msg = conflict_combine.validation_error().expect("conflict message");
+        assert!(msg.contains("--combine") && msg.contains("--print"), "{msg}");
+    }
+
+    #[test]
+    fn open_files_then_opens_requested_dialog_and_queues_later_files() {
+        let path = std::env::temp_dir().join(format!("pdfcraft-open-then-{}.pdf", std::process::id()));
+        std::fs::write(&path, include_bytes!("../../../crates/ui-egui/tests/data/form.pdf")).unwrap();
+        let second_path = path.with_extension("second.pdf");
+        std::fs::copy(&path, &second_path).unwrap();
+        let first = path.to_str().unwrap().to_string();
+        let second = second_path.to_str().unwrap().to_string();
+
+        let mut app = PdfCraftApp::new();
+        let ctx = egui::Context::default();
+        let woke = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let woke_flag = std::sync::Arc::clone(&woke);
+        ctx.set_request_repaint_callback(move |_| {
+            woke_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        app.printer_source = Some(std::sync::Arc::new(move || {
+            let _ = done_tx.send(());
+            Vec::new()
+        }));
+        app.with_inline_context(&ctx, |app| {
+            open_files_then(app, &[first.clone(), second.clone()], false, Some("print.dialog"));
+        });
+        // First file opens and shows Print; second file waits until Print closes instead of
+        // replacing the dialog. Cold-start printer discovery wakes the window once done.
+        assert_eq!(app.views.len(), 1);
+        assert!(matches!(app.dialog, Some(pdfcraft_ui_egui::Dialog::Print)));
+        done_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("printer discovery finishes");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !woke.load(std::sync::atomic::Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(woke.load(std::sync::atomic::Ordering::SeqCst), "cold-start --print must wake the window when printer discovery finishes");
+
+        let mut app = PdfCraftApp::new();
+        open_files_then(&mut app, std::slice::from_ref(&first), false, Some("file.save_fixed"));
+        assert!(matches!(app.dialog, Some(pdfcraft_ui_egui::Dialog::SaveFixed)));
+
+        // `--page 999` with `#nameddest=Intro` and `--print` still parses the path fragment and
+        // clamps page 999 to the last page before `open_print` snapshots `current_page`.
+        let multi = path.with_extension("multi.pdf");
+        let two_page = pdfcraft_engine::Session::new().create_blank(595.0, 842.0, 2).unwrap();
+        std::fs::write(&multi, &*two_page).unwrap();
+        let multi_with_fragment = format!("{}#nameddest=Intro", multi.to_str().unwrap());
+        let mut app = PdfCraftApp::new();
+        let clamp_opts = vec![("page".to_string(), "999".to_string())];
+        open_files_with_options(&mut app, &egui::Context::default(), &[multi_with_fragment], false, Some("print.dialog"), &clamp_opts, false);
+        assert!(matches!(app.dialog, Some(pdfcraft_ui_egui::Dialog::Print)));
+        assert_eq!(app.print_draft.current_page, 1, "Print dialog clamps page 999 to last page (0-based index 1)");
+
+        // Document options (`--page`, `--zoom`, `--layout`) with `--print` on an encrypted PDF must
+        // not mutate an earlier restored tab and must apply to the encrypted PDF once unlocked.
+        let encrypted = path.with_extension("encrypted.pdf");
+        let mut enc_session = pdfcraft_engine::Session::new();
+        let enc_id = enc_session.open_new("enc.pdf", two_page.clone()).unwrap();
+        enc_session
+            .apply(enc_id, pdfcraft_engine::Edit::Protect(pdfcraft_engine::Protection { open_password: Some("secret".into()), ..Default::default() }))
+            .unwrap();
+        std::fs::write(&encrypted, &*enc_session.save_bytes(enc_id).unwrap()).unwrap();
+        let encrypted_str = encrypted.to_str().unwrap().to_string();
+        let mut app = PdfCraftApp::new();
+        app.set_option("default-layout", "continuous").unwrap();
+        app.open_bytes("restored.pdf", None, two_page.to_vec()).unwrap();
+        let restored_zoom = app.views[0].zoom;
+        assert_eq!(app.views[0].current, 0);
+        let enc_opts = vec![("page".into(), "2".into()), ("zoom".into(), "150".into()), ("layout".into(), "single".into())];
+        open_files_with_options(&mut app, &egui::Context::default(), &[encrypted_str], false, Some("print.dialog"), &enc_opts, false);
+        assert_eq!(app.views[0].current, 0, "restored tab stays on page 1 while encrypted PDF awaits password");
+        assert!((app.views[0].zoom - restored_zoom).abs() < 1e-4, "restored tab zoom is untouched");
+        assert!(app.views[0].continuous(), "restored tab layout is untouched");
+        assert!(app.dialog.is_none(), "Print waits for password");
+        app.submit_password(Some("secret".into()));
+        assert_eq!(app.views.len(), 2);
+        assert!(matches!(app.dialog, Some(pdfcraft_ui_egui::Dialog::Print)));
+        assert_eq!(app.print_draft.current_page, 1, "unlocked PDF opens Print on page 2");
+        assert!((app.views[1].zoom - 1.5).abs() < 1e-4, "unlocked PDF gets --zoom 150");
+        assert!(!app.views[1].continuous(), "unlocked PDF gets --layout single");
+
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(second_path).unwrap();
+        std::fs::remove_file(multi).unwrap();
+        std::fs::remove_file(encrypted).unwrap();
     }
 
     #[test]

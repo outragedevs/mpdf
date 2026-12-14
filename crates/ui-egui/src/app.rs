@@ -167,6 +167,7 @@ impl PdfCraftApp {
             open_worker: None,
             pending_opens: Vec::new(),
             deferred_opens: Default::default(),
+            deferred_os_events: Default::default(),
             password_retry: None,
             pending_destinations: Vec::new(),
             next_open_token: 0,
@@ -313,6 +314,7 @@ impl PdfCraftApp {
             last_opened_url: None,
             pending_link: None,
             pending_full_screen: None,
+            pending_doc_then: None,
             pending_window: None,
             pending_remote_link: None,
             protect_draft: Default::default(),
@@ -812,6 +814,22 @@ impl PdfCraftApp {
         if let Some(store) = &self.recovery {
             store.release();
         }
+        for event in std::mem::take(&mut self.deferred_os_events) {
+            let (kind, count) = match event {
+                OsEvent::Open(files) => ("open", files.len()),
+                OsEvent::Combine(files) => ("combine", files.len()),
+                OsEvent::Print(files) => ("print", files.len()),
+                OsEvent::SaveFixed(files) => ("save-fixed", files.len()),
+                OsEvent::Quit => continue,
+            };
+            if count > 0 {
+                log::warn!("skipped {count} queued {kind} file(s) while the window was restarting");
+            }
+        }
+        let deferred_count = std::mem::take(&mut self.deferred_opens).len();
+        if deferred_count > 0 {
+            log::warn!("skipped {deferred_count} deferred file open(s) while the window was restarting");
+        }
         restart::answer(ctx, list);
         self.close_request = None;
         self.allow_quit = true;
@@ -840,9 +858,10 @@ impl PdfCraftApp {
         if let Some(worker) = &self.open_worker {
             worker.set_context(ctx);
         }
-        self.poll_pending_opens();
-        self.show_reveal_errors();
         self.poll_pending_destinations();
+        self.poll_pending_opens();
+        self.drain_deferred_os_events();
+        self.show_reveal_errors();
         self.check_restored_recent();
         // Chinese wants its own faces before the Japanese ones (one baseline per line).
         let cjk = theme::CjkPreference::for_language(lang.code());
@@ -925,27 +944,18 @@ impl PdfCraftApp {
         }
         let os_events = self.os_events.as_mut().map(|poll| poll()).unwrap_or_default();
         for e in os_events {
-            match e {
-                OsEvent::Open(paths) => {
-                    paths.iter().for_each(|p| {
-                        self.open_path(p);
-                    });
-                    // Files handed to the running app (Finder, or another launch): bring its
-                    // window to the front, also when minimized or full screen on another Space.
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
-                // Combine from File Explorer's PDF menu, also handed to the running app: the dialog
-                // it opens has to be seen, so the window comes to the front as for Open.
-                OsEvent::Combine(paths) => {
-                    self.combine_paths(&paths);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
+            if matches!(e, OsEvent::Quit) {
                 // Like closing the window: `guard_quit` asks about unsaved changes.
-                OsEvent::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                continue;
             }
+            // Requests handed to the running app bring its window forward immediately, and pass
+            // through one FIFO queue so arrival order and modal/action admission never diverge.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.deferred_os_events.push_back(e);
         }
+        self.drain_deferred_os_events();
         self.present_portfolios();
         if let Some((_, id)) = self.active_ids() {
             let out = self.session.take_js_output(id);
@@ -1115,6 +1125,52 @@ impl PdfCraftApp {
         if let Some(mut control) = self.control.take() {
             control.finish_frame(&ctx, self);
             self.control = Some(control);
+        }
+    }
+}
+
+impl PdfCraftApp {
+    /// Whether a modal dialog, the full-screen confirmation prompt, or a native file picker is
+    /// currently waiting for the user on the active document.
+    pub fn has_blocking_prompt(&self) -> bool {
+        self.modal_open() || self.pending_full_screen.is_some() || self.pickers.pending()
+    }
+
+    fn dispatch_os_event(&mut self, event: OsEvent) {
+        match event {
+            OsEvent::Open(paths) => {
+                paths.iter().for_each(|p| {
+                    self.open_path(p);
+                });
+            }
+            OsEvent::Combine(paths) => self.combine_paths(&paths),
+            OsEvent::Print(paths) => {
+                paths.iter().for_each(|p| {
+                    self.open_path_then(p, Some("print.dialog"));
+                });
+            }
+            OsEvent::SaveFixed(paths) => {
+                paths.iter().for_each(|p| {
+                    self.open_path_then(p, Some("file.save_fixed"));
+                });
+            }
+            OsEvent::Quit => {}
+        }
+    }
+
+    fn drain_deferred_os_events(&mut self) {
+        while let Some(front) = self.deferred_os_events.front() {
+            let blocked = self.has_blocking_prompt()
+                || self.pending_doc_then.is_some()
+                || !self.deferred_opens.is_empty()
+                || self.pending_opens.iter().any(|p| p.then.is_some())
+                || (matches!(front, OsEvent::SaveFixed(_))
+                    && (self.fixed_pdf_job.is_some() || self.optimize_run.is_some() || self.scan_clean_run.is_some()));
+            if blocked {
+                break;
+            }
+            let Some(event) = self.deferred_os_events.pop_front() else { break };
+            self.dispatch_os_event(event);
         }
     }
 }
