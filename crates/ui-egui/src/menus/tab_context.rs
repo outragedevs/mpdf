@@ -447,16 +447,28 @@ impl crate::PdfCraftApp {
         Ok(())
     }
 
-    /// Cancel any in-flight background handoff staging for `tab_key` (e.g. the user closed the
-    /// tab and chose "Don't save" before the staging worker finished), ensuring the discarded
-    /// draft is never opened in a new window or left behind on disk (dropping the receiver also
-    /// triggers [`StagedHandoff::drop`] for any concurrently sent result).
+    /// Cancel any in-flight background handoff staging AND any unconfirmed launched handoff move
+    /// for `tab_key` (e.g. the user closed the tab and chose "Don't save" before the child opened
+    /// the bundle), ensuring the discarded draft is never opened in a new window or left behind on
+    /// disk (dropping the receiver also triggers [`StagedHandoff::drop`] for concurrent sends).
     pub(crate) fn cancel_pending_handoffs_for_tab(&mut self, tab_key: u64) {
         self.pending_handoff_stages.retain(|stage| {
             if stage.tab_key != tab_key {
                 return true;
             }
             stage.cancelled.store(true, std::sync::atomic::Ordering::Release);
+            false
+        });
+        self.pending_window_moves.retain(|pending| {
+            if pending.tab_key != tab_key || pending.confirmed.is_some() || pending.handoff_name.is_none() {
+                return true;
+            }
+            if let Some(ack) = &pending.ack_name {
+                pending.store.remove_open_ack(ack);
+            }
+            if let Some(handoff) = &pending.handoff_name {
+                pending.store.remove_handoff(handoff);
+            }
             false
         });
     }
@@ -640,6 +652,12 @@ impl crate::PdfCraftApp {
         if self.pending_handoff_stages.iter().any(|s| s.tab_key == tab_key) {
             return Ok(());
         }
+        // Check the size cap and take an O(1) Arc handle to the current working PDF bytes before
+        // any allocation or serialization on the UI thread (already verified non-encrypted and free
+        // of in-memory password field values above).
+        if doc.bytes.len() as u64 > crate::recovery::MAX_HANDOFF_BYTES {
+            return Err("couldn't prepare document handoff: handoff document is too large".into());
+        }
         let meta = crate::HandoffMeta {
             name: doc.name.clone(),
             path: clean_path.clone(),
@@ -647,12 +665,10 @@ impl crate::PdfCraftApp {
             placed_signature: self.placed_signatures.contains(&id),
             redactions: self.redactions.get(&id).copied().unwrap_or_default(),
             instance: store.instance(),
+            xfa_scripts_off: doc.xfa_scripts_off(),
         };
         let expected_generation = doc.edit_generation();
-        let bytes = self.session.save_bytes(id).map_err(|e| e.to_string())?;
-        if bytes.len() as u64 > crate::recovery::MAX_HANDOFF_BYTES {
-            return Err("couldn't prepare document handoff: handoff document is too large".into());
-        }
+        let bytes = doc.bytes.clone();
         let close_source_tab = self.views.len() > 1;
         let position_physical = position.is_some() && !cfg!(target_os = "macos");
         let javascript = Some(self.session.javascript());
@@ -1320,6 +1336,7 @@ mod tests {
                     placed_signature: false,
                     redactions: crate::Redactions::default(),
                     instance: store.instance(),
+                    xfa_scripts_off: false,
                 },
                 &enc_bytes,
             )
@@ -1551,6 +1568,7 @@ mod tests {
                     placed_signature: false,
                     redactions: crate::Redactions::default(),
                     instance: crash_store.instance(),
+                    xfa_scripts_off: false,
                 },
                 &xfa_bytes,
             )
@@ -1587,6 +1605,7 @@ mod tests {
                     placed_signature: false,
                     redactions: crate::Redactions::default(),
                     instance: None,
+                    xfa_scripts_off: false,
                 },
                 base_pdf,
             )
@@ -1611,6 +1630,7 @@ mod tests {
                     placed_signature: false,
                     redactions: crate::Redactions::default(),
                     instance: None,
+                    xfa_scripts_off: false,
                 },
                 base_pdf,
             )
@@ -1640,6 +1660,7 @@ mod tests {
                     placed_signature: true,
                     redactions: crate::Redactions { applied: 2, ..Default::default() },
                     instance: None,
+                    xfa_scripts_off: false,
                 },
                 base_pdf,
             )
@@ -1694,6 +1715,7 @@ mod tests {
                     placed_signature: false,
                     redactions: crate::Redactions::default(),
                     instance: cancel_store.instance(),
+                    xfa_scripts_off: false,
                 },
                 base_pdf,
             )
@@ -1739,6 +1761,7 @@ mod tests {
                     placed_signature: false,
                     redactions: crate::Redactions::default(),
                     instance: cancel_store.instance(),
+                    xfa_scripts_off: false,
                 },
                 base_pdf,
             )
@@ -1781,6 +1804,7 @@ mod tests {
                     placed_signature: false,
                     redactions: crate::Redactions::default(),
                     instance: cancel_store.instance(),
+                    xfa_scripts_off: false,
                 },
                 base_pdf,
             )
@@ -1831,6 +1855,7 @@ mod tests {
                     placed_signature: false,
                     redactions: crate::Redactions::default(),
                     instance: cancel_store.instance(),
+                    xfa_scripts_off: false,
                 },
                 base_pdf,
             )
@@ -1841,6 +1866,53 @@ mod tests {
         two_tab.active = Some(0);
         two_tab.save_override = Some(orig_path.to_string_lossy().into_owned());
         assert!(!two_tab.save_active(crate::SaveTarget::As), "saving handed-off draft refuses to overwrite path owned by another open tab");
+        // Conversely, the handed-off draft's sidecar path suggestion must NOT block renaming the
+        // saved original open beside it.
+        let orig_id = two_tab.views[1].id;
+        assert!(two_tab.session.rename_check(orig_id, "renamed-orig.pdf").is_ok(), "handed-off draft does not block renaming the saved original");
+
+        // 2b. Closing a tab after a handoff window was already launched (but before the child read
+        //     the bundle) cancels the unconfirmed PendingWindowMove and removes its bundle.
+        let mut abort_app = crate::PdfCraftApp::new();
+        abort_app.enable_recovery(cancel_store.clone());
+        abort_app.new_window_launcher = Some(std::sync::Arc::new(|_| Ok(())));
+        abort_app.open_bytes("abort-move.pdf", None, base_pdf.to_vec()).unwrap();
+        assert!(abort_app.open_tab_in_new_window(0, None));
+        assert_eq!(abort_app.pending_window_moves.len(), 1);
+        let abort_handoff = abort_app.pending_window_moves[0].handoff_name.clone().unwrap();
+        assert!(cancel_store.has_handoff(&abort_handoff));
+        abort_app.close_tab(0);
+        assert!(abort_app.pending_window_moves.is_empty(), "closing tab drops unconfirmed handoff move");
+        assert!(!cancel_store.has_handoff(&abort_handoff), "closing tab removes unconsumed handoff bundle");
+
+        // 2c. `xfa_scripts_off` lockout is preserved across handoff and crash recovery.
+        let xfa_off_store = crate::RecoveryStore::new(dir.join("xfa-off"));
+        let xfa_off_handoff = xfa_off_store
+            .write_handoff(
+                &crate::HandoffMeta {
+                    name: "locked-xfa.pdf".into(),
+                    path: None,
+                    dirty: true,
+                    placed_signature: false,
+                    redactions: crate::Redactions::default(),
+                    instance: None,
+                    xfa_scripts_off: true,
+                },
+                base_pdf,
+            )
+            .unwrap();
+        let mut xfa_off_child = crate::PdfCraftApp::new();
+        xfa_off_child.enable_recovery(xfa_off_store.clone());
+        xfa_off_child.open_handoff_with_launch_options(&xfa_off_handoff, None, Vec::new()).unwrap();
+        assert!(xfa_off_child.session.get(xfa_off_child.views[0].id).unwrap().xfa_scripts_off(), "xfa_scripts_off preserved across handoff");
+        xfa_off_store.release();
+        let mut xfa_off_rec = crate::PdfCraftApp::new();
+        xfa_off_rec.enable_recovery(crate::RecoveryStore::new(dir.join("xfa-off")));
+        let rec_keys: Vec<String> = xfa_off_rec.recoverable.iter().map(|m| m.key.clone()).collect();
+        assert_eq!(rec_keys.len(), 1);
+        assert!(xfa_off_rec.recoverable[0].xfa_scripts_off, "xfa_scripts_off persisted in recovery metadata");
+        xfa_off_rec.recover(&rec_keys);
+        assert!(xfa_off_rec.session.get(xfa_off_rec.views[0].id).unwrap().xfa_scripts_off(), "xfa_scripts_off restored after crash recovery");
 
         // 3. `ui.command("file.open_in_new_window")` (`open_tab_in_new_window_sync`) returns real
         //    launch errors synchronously even when `ctx` is live and `!run_inline`.

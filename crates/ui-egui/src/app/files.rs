@@ -1392,6 +1392,9 @@ impl PdfCraftApp {
         // a pathless attachment or crafted `dirty: false` sidecar is protected before the source
         // tab can close.
         self.session.mark_handed_off(id, suggested_path.clone(), true);
+        if meta.xfa_scripts_off {
+            self.session.disable_xfa_scripts(id);
+        }
         if suggested_path.is_some() {
             self.recovered_paths.insert(id);
         }

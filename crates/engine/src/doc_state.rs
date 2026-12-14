@@ -91,6 +91,8 @@ pub struct RecoverySnapshot {
     /// The document has no saved on-disk baseline for `File ▸ Revert` (e.g. handed off dirty from
     /// another window and not yet saved here).
     pub no_revert_base: bool,
+    /// XFA scripts were turned off for this document after running past their budget.
+    pub xfa_scripts_off: bool,
 }
 
 /// The recovered user password of an R2–R4 file as text for the renderer, which tries a password

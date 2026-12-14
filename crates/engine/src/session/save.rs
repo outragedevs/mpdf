@@ -369,6 +369,7 @@ impl Session {
                     encrypted: d.info.encrypted || d.editor.as_ref().is_some_and(|e| e.cos.security().is_some()),
                     xfa_initialized: d.info.xfa.is_some(),
                     no_revert_base: d.editor.as_ref().is_some_and(|e| e.no_revert_base),
+                    xfa_scripts_off: d.xfa_scripts_off,
                 });
             }
         }
@@ -404,6 +405,15 @@ impl Session {
             && let Some(e) = d.editor.as_mut()
         {
             e.no_revert_base = true;
+        }
+    }
+
+    /// Restore the `xfa_scripts_off` lockout on a handed-off or recovered XFA form whose scripts
+    /// previously ran past their budget, so editing a field in the new window cannot re-trigger them.
+    pub fn disable_xfa_scripts(&mut self, id: DocId) {
+        if let Some(d) = self.docs.iter_mut().find(|d| d.id == id) {
+            d.xfa_scripts_off = true;
+            d.xfa_template = None;
         }
     }
 
