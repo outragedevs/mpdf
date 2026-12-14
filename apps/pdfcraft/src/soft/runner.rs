@@ -100,6 +100,8 @@ pub(crate) struct Setup<'a> {
     pub settings_file: Option<PathBuf>,
     /// Secondary windows read `app.ron` once on startup and never write back to it.
     pub read_only_settings: bool,
+    /// True when `--window-pos-px` (tab tear-off) requested full-size fitting inside the target monitor.
+    pub window_pos_physical: bool,
     /// As `NativeOptions::clipboard_shortcuts`, so copy and paste keys behave as on eframe's path.
     pub clipboard_shortcuts: bool,
     /// The least time from one frame to the next.
@@ -735,6 +737,7 @@ impl<'a> Running<'a> {
             viewport,
             settings_file,
             read_only_settings,
+            window_pos_physical,
             clipboard_shortcuts,
             frame_interval: _,
             max_fps: _,
@@ -796,11 +799,21 @@ impl<'a> Running<'a> {
             Err(reason) => return Err(Failed::BeforeApp { reason, app_creator }),
         };
         if let Some(pos) = explicit_pos.filter(|_| restored.is_none()) {
-            let outer = window.outer_size();
-            let (_, clamped) = crate::startup::place_on_monitors(pos, (outer.width, outer.height), &explicit_monitors);
+            let clamped = if window_pos_physical {
+                let outer = window.outer_size();
+                let inner = window.inner_size();
+                let (resized, fitted_outer) =
+                    crate::startup::fit_window_to_monitor(pos, (outer.width, outer.height), (inner.width, inner.height), &explicit_monitors);
+                if let Some((w, h)) = resized {
+                    let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
+                }
+                crate::startup::place_on_monitors(pos, fitted_outer, &explicit_monitors).1
+            } else {
+                explicit_phys_pos
+            };
             if let Some((px, py)) = clamped.or(explicit_phys_pos) {
-                // Apply exact physical coordinates clamped by the real outer window size while the
-                // window is still hidden so mixed-DPI monitors land cleanly on-screen.
+                // Apply exact physical coordinates while the window is still hidden so mixed-DPI
+                // monitors land cleanly where requested.
                 window.set_outer_position(winit::dpi::PhysicalPosition::new(px, py));
             }
         } else if let Some(settings) = &restored {

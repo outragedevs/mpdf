@@ -328,6 +328,34 @@ pub(super) fn place_on_monitors(pos_px: egui::Pos2, window_size_px: (u32, u32), 
         .map_or((pos_px, None), |(logical, phys)| (logical, Some(phys)))
 }
 
+/// If the window's outer size `(outer_w, outer_h)` exceeds the destination monitor containing
+/// physical point `pos_px`, return `(Some((new_inner_w, new_inner_h)), fitted_outer)` so the
+/// torn-off window shrinks to fit smaller displays instead of extending past their right/bottom
+/// edges. Preserves native frame decorations (`outer - inner`).
+#[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code, reason = "used on Windows/Linux and tests"))]
+pub(super) fn fit_window_to_monitor(
+    pos_px: egui::Pos2,
+    outer: (u32, u32),
+    inner: (u32, u32),
+    monitors: &[MonitorInfo],
+) -> (Option<(u32, u32)>, (u32, u32)) {
+    let Some(dest) = destination_monitor_for_point(pos_px, monitors) else {
+        return (None, outer);
+    };
+    let mon_w = dest.bounds.width().max(1.0).round() as u32;
+    let mon_h = dest.bounds.height().max(1.0).round() as u32;
+    if outer.0 <= mon_w && outer.1 <= mon_h {
+        return (None, outer);
+    }
+    let frame_w = outer.0.saturating_sub(inner.0);
+    let frame_h = outer.1.saturating_sub(inner.1);
+    let max_inner_w = mon_w.saturating_sub(frame_w).max(1);
+    let max_inner_h = mon_h.saturating_sub(frame_h).max(1);
+    let new_inner = (inner.0.min(max_inner_w), inner.1.min(max_inner_h));
+    let fitted_outer = (outer.0.min(mon_w), outer.1.min(mon_h));
+    (Some(new_inner), fitted_outer)
+}
+
 /// Return the native scale factor and physical rectangle of the monitor containing physical
 /// desktop point `pos_px` (or the nearest monitor when slightly outside all monitor rectangles).
 #[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code, reason = "used on Windows/Linux and tests"))]
@@ -818,6 +846,14 @@ mod tests {
         assert_eq!(destination_monitor_for_point(egui::pos2(2400.0, 150.0), &reversed), right);
         assert_eq!(destination_monitor_for_point(egui::pos2(9000.0, 200.0), &forward), right);
         assert_eq!(destination_monitor_for_point(egui::pos2(40.0, 50.0), &[]), None);
+
+        // Tearing off a 1440x920 (outer 1444x952 with 4x32 frame) window onto a smaller 1280x720
+        // monitor shrinks the inner size to fit (1276x688) and clamps position to (1920, 0).
+        let small = MonitorInfo { origin_px: (1920, 0), size_px: (1280, 720), scale: 1.0 };
+        let (resized, fitted_outer) = fit_window_to_monitor(egui::pos2(2400.0, 300.0), (1444, 952), (1440, 920), &[primary, small]);
+        assert_eq!(resized, Some((1276, 688)));
+        assert_eq!(fitted_outer, (1280, 720));
+        assert_eq!(place_on_monitors(egui::pos2(2400.0, 300.0), fitted_outer, &[primary, small]), (egui::pos2(1920.0, 0.0), Some((1920, 0))));
     }
 
     #[test]

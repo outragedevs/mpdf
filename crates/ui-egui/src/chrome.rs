@@ -185,6 +185,7 @@ pub fn tab_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                             // (with whether it was just released).
                             let mut slots = Vec::with_capacity(app.views.len());
                             let mut dragged = None;
+                            let mut pressed_on_tab = false;
                             // Mirrored, the tabs read from the right: the first is beside Home.
                             let mut order = app.tabs_in(Place::Main);
                             if mirrored {
@@ -216,6 +217,10 @@ pub fn tab_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                                     &mut close,
                                 );
                                 slots.push((i, response.rect));
+                                if response.is_pointer_button_down_on() {
+                                    pressed_on_tab = true;
+                                    record_tab_press_button(ui.ctx(), Place::Main);
+                                }
                                 if response.dragged() || response.drag_stopped() {
                                     dragged = Some((i, response.drag_stopped()));
                                 }
@@ -240,7 +245,12 @@ pub fn tab_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                                     close = Some(i);
                                 }
                             }
-                            drag_x = tab_drag(app, ui, &slots, dragged, Place::Main, close.is_some() || action.is_some(), mirrored);
+                            drag_x = tab_drag(
+                                app,
+                                ui,
+                                &slots,
+                                TabDragStrip { dragged, pressed_on_tab, place: Place::Main, busy: close.is_some() || action.is_some(), mirrored },
+                            );
                             if let Some(i) = close
                                 && let Some(view) = app.views.get(i)
                             {
@@ -497,6 +507,27 @@ fn outer_window_bounds(inner: Option<Rect>, outer: Option<Rect>, content: Rect) 
     content
 }
 
+/// Record the pointer button that first pressed down on a tab in `place`'s strip before the drag
+/// threshold is crossed, so adding a second button mid-press cannot reclassify a middle-button
+/// gesture as a primary tear-off drag.
+fn record_tab_press_button(ctx: &egui::Context, place: Place) {
+    let button_id = egui::Id::unique(("tab-drag-button", place));
+    if ctx.data(|d| d.get_temp::<egui::PointerButton>(button_id)).is_some() {
+        return;
+    }
+    let pressed = ctx
+        .input(|i| {
+            i.events.iter().find_map(|event| match event {
+                egui::Event::PointerButton { button, pressed: true, .. } => Some(*button),
+                _ => None,
+            })
+        })
+        .or_else(|| held_drag_button(ctx));
+    if let Some(btn) = pressed {
+        ctx.data_mut(|d| d.insert_temp(button_id, btn));
+    }
+}
+
 /// Which pointer button is currently holding the drag (preferring Primary if multiple are held).
 fn held_drag_button(ctx: &egui::Context) -> Option<egui::PointerButton> {
     ctx.input(|i| {
@@ -512,15 +543,16 @@ fn held_drag_button(ctx: &egui::Context) -> Option<egui::PointerButton> {
 /// badge shows "Open in new window", and letting go spawns a new window at the drop position.
 /// Pressing Escape cancels the drag. `busy` is a close or menu choice this frame, which wins.
 /// Returns the pointer's x while the tab moves along the strip, for scrolling at the strip's edges.
-fn tab_drag(
-    app: &mut PdfCraftApp,
-    ui: &egui::Ui,
-    slots: &[(usize, Rect)],
+struct TabDragStrip {
     dragged: Option<(usize, bool)>,
+    pressed_on_tab: bool,
     place: Place,
     busy: bool,
     mirrored: bool,
-) -> Option<f32> {
+}
+
+fn tab_drag(app: &mut PdfCraftApp, ui: &egui::Ui, slots: &[(usize, Rect)], strip: TabDragStrip) -> Option<f32> {
+    let TabDragStrip { dragged, pressed_on_tab, place, busy, mirrored } = strip;
     let place_bit = match place {
         Place::Main => 1,
         Place::Second => 2,
@@ -530,7 +562,9 @@ fn tab_drag(
     let Some((from, released)) = dragged else {
         ui.ctx().data_mut(|d| {
             d.remove::<bool>(cancel_id);
-            d.remove::<egui::PointerButton>(button_id);
+            if !pressed_on_tab {
+                d.remove::<egui::PointerButton>(button_id);
+            }
         });
         crate::drag_pointer::set_tab_drag_active(ui.ctx(), place_bit, false);
         return None;
@@ -595,6 +629,9 @@ fn tab_drag(
         TabDrop::NewWindow if !primary_drag => TabDrop::Strip,
         other => other,
     };
+    if !released {
+        crate::drag_pointer::set_tab_drag_armed(ui.ctx(), primary_drag && target == TabDrop::NewWindow);
+    }
     match target {
         TabDrop::Strip => {
             let x = pos.x;
@@ -659,6 +696,7 @@ pub(crate) fn pane_tab_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui, strip: Re
     let mut action = None;
     let mut slots = Vec::with_capacity(tabs.len());
     let mut dragged = None;
+    let mut pressed_on_tab = false;
     for &i in &tabs {
         let Some(view) = app.views.get(i) else { continue };
         let Some(doc) = app.session.get(view.id) else { continue };
@@ -681,6 +719,10 @@ pub(crate) fn pane_tab_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui, strip: Re
         };
         let response = tab(&mut row, spec, &mut close);
         slots.push((i, response.rect));
+        if response.is_pointer_button_down_on() {
+            pressed_on_tab = true;
+            record_tab_press_button(row.ctx(), place);
+        }
         if response.dragged() || response.drag_stopped() {
             dragged = Some((i, response.drag_stopped()));
         }
@@ -694,7 +736,7 @@ pub(crate) fn pane_tab_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui, strip: Re
             close = Some(i);
         }
     }
-    tab_drag(app, &row, &slots, dragged, place, close.is_some() || action.is_some(), false);
+    tab_drag(app, &row, &slots, TabDragStrip { dragged, pressed_on_tab, place, busy: close.is_some() || action.is_some(), mirrored: false });
     if let Some(i) = close
         && let Some(view) = app.views.get(i)
     {

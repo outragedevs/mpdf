@@ -598,6 +598,7 @@ fn run_in_software(
         viewport,
         settings_file,
         read_only_settings,
+        window_pos_physical: launch.window_pos_physical,
         clipboard_shortcuts,
         // Explicit PDFCRAFT_MAX_FPS wins; otherwise remote sessions pace at ~30 fps and local at 60 fps.
         frame_interval: soft::pacing::frame_interval(machine.shown_remotely(), launch.max_fps),
@@ -1116,8 +1117,20 @@ fn configure_platform_window(
                     }
                 })
                 .collect();
-            let outer = window.outer_size();
-            let (_, phys) = startup::place_on_monitors(pos, (outer.width, outer.height), &monitors);
+            let clamp_size = if window_pos_physical {
+                let outer = window.outer_size();
+                let inner = window.inner_size();
+                let (resized, fitted_outer) =
+                    startup::fit_window_to_monitor(pos, (outer.width, outer.height), (inner.width, inner.height), &monitors);
+                if let Some((w, h)) = resized {
+                    let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
+                }
+                fitted_outer
+            } else {
+                // Keep the original 64 pt edge margin for explicit `--window-pos` launches.
+                (0, 0)
+            };
+            let (_, phys) = startup::place_on_monitors(pos, clamp_size, &monitors);
             window.set_fullscreen(None);
             window.set_maximized(false);
             let (px, py) = phys.unwrap_or((pos.x.round() as i32, pos.y.round() as i32));
