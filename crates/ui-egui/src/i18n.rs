@@ -1152,6 +1152,10 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ),
     ("Digital IDs can only be changed in the primary PdfCraft window.", "Digitale IDs können nur im ersten PdfCraft-Fenster geändert werden."),
     ("Custom actions can only be changed in the primary PdfCraft window.", "Eigene Aktionen können nur im ersten PdfCraft-Fenster geändert werden."),
+    (
+        "Recent files can only be cleared in the primary PdfCraft window.",
+        "Zuletzt geöffnete Dateien können nur im ersten PdfCraft-Fenster gelöscht werden.",
+    ),
     ("Couldn't save settings: {e}", "Einstellungen konnten nicht gespeichert werden: {e}"),
 ];
 

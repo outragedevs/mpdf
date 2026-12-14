@@ -247,7 +247,11 @@ pub fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                 app.reveal_path(std::path::Path::new(&p));
             }
             if let Some(p) = remove {
-                app.recent.retain(|r| r.path != p);
+                if app.read_only_settings {
+                    app.notify_tr("Recent files can only be cleared in the primary PdfCraft window.");
+                } else {
+                    app.recent.retain(|r| r.path != p);
+                }
             }
             if clear {
                 app.execute("file.clear_recent");

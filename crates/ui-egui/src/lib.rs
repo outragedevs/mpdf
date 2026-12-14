@@ -311,8 +311,22 @@ impl Redactions {
 }
 
 /// Writer invoked by `PdfCraftApp::save` when eframe's own `FileStorage` is isolated from `app.ron`
-/// (e.g. `--window-pos` skips restoring window geometry) while this window still owns settings.
+/// (e.g. `--window-pos` skips restoring window geometry, or a secondary window promoted itself to
+/// settings owner after the primary closed).
 pub type SettingsWriter = std::sync::Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
+/// Result returned when a read-only secondary window acquires `settings.lock` after the previous
+/// primary window exits.
+pub struct PromotedSettings {
+    /// Latest `"pdfcraft"` JSON read from `app.ron`, applied before enabling writes so changes
+    /// saved by the previous primary window are never clobbered.
+    pub saved_json: Option<String>,
+    /// Writer persisting `"pdfcraft"` into `app.ron` (preserving `"window"` / `"egui"`).
+    pub writer: SettingsWriter,
+}
+
+/// Callback invoked by a read-only secondary window to probe and claim `settings.lock`.
+pub type SettingsPromoter = std::sync::Arc<dyn Fn() -> Option<PromotedSettings> + Send + Sync>;
 
 pub struct PdfCraftApp {
     /// Split view (`panes`); which pane shows each tab is its view's.
@@ -590,6 +604,14 @@ pub struct PdfCraftApp {
     /// Optional writer used when `eframe`'s storage path is isolated (e.g. `--window-pos` skips
     /// restoring persisted window geometry) while this window still owns `app.ron`.
     pub settings_writer: Option<SettingsWriter>,
+    /// Optional promoter allowing a read-only secondary window to acquire `settings.lock` and
+    /// reload the latest `app.ron` once the primary window closes.
+    pub settings_promoter: Option<SettingsPromoter>,
+    /// Last time this read-only window checked whether `settings.lock` became free.
+    last_settings_probe: Option<std::time::Instant>,
+    /// Last document opened earlier in this startup's CLI file list, used as fallback target for
+    /// view options (`--page`, `--zoom`, …) when the final CLI file fails to open.
+    pub launch_fallback_doc: Option<DocId>,
     /// Explicit starting window position (`--window-pos`) to apply once on the first frame for
     /// backends whose persisted window geometry may otherwise override `ViewportBuilder::position`.
     pub initial_window_pos: Option<egui::Pos2>,

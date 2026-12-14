@@ -142,6 +142,9 @@ impl PdfCraftApp {
             new_window_launcher: None,
             read_only_settings: false,
             settings_writer: None,
+            settings_promoter: None,
+            last_settings_probe: None,
+            launch_fallback_doc: None,
             initial_window_pos: None,
             pending_window_moves: Vec::new(),
             startup_open_ack: None,
@@ -856,7 +859,7 @@ impl PdfCraftApp {
         if deferred_count > 0 {
             log::warn!("skipped {deferred_count} deferred file open(s) while the window was restarting");
         }
-        restart::answer(ctx, list);
+        restart::answer(ctx, list, self.session.javascript());
         self.close_request = None;
         self.allow_quit = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -889,6 +892,7 @@ impl PdfCraftApp {
         self.drain_deferred_os_events();
         self.show_reveal_errors();
         self.poll_pending_window_moves(ctx);
+        self.poll_settings_promotion();
         if let Some(pos) = self.initial_window_pos.take() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));

@@ -273,9 +273,9 @@ fn main() -> eframe::Result {
     };
     // Claim write ownership of `app.ron`: a sole `--new-window` instance still owns settings and
     // saves preferences/stamps normally; a second concurrent window sees `WouldBlock` and stays
-    // read-only so two windows never overwrite each other's settings or session list.
+    // read-only until the primary window exits and releases `settings.lock`.
     let mut read_only_settings = false;
-    let _settings_owner = settings_dir().and_then(|dir| match try_claim_settings_owner(&dir) {
+    let settings_owner = std::sync::Arc::new(std::sync::Mutex::new(settings_dir().and_then(|dir| match try_claim_settings_owner(&dir) {
         Ok(Some(owner)) => Some(owner),
         Ok(None) => {
             read_only_settings = true;
@@ -285,7 +285,7 @@ fn main() -> eframe::Result {
             log::warn!("couldn't claim settings lock in {}: {e}", dir.display());
             None
         }
-    });
+    })));
     // What the session and the adapters are, for the renderer and the diagnostics log.
     #[cfg(windows)]
     let machine = machine::probe();
@@ -346,14 +346,14 @@ fn main() -> eframe::Result {
         // window keeps its primary vs secondary role across the restart.
         let control = launch.control_file.clone();
         let secondary_window = launch.secondary_window();
-        let javascript = launch.javascript;
-        let restart = run_in_software(launch, started, instance.as_ref(), &machine)?;
+        let launch_javascript = launch.javascript;
+        let restart = run_in_software(launch, started, instance.as_ref(), &machine, std::sync::Arc::clone(&settings_owner))?;
         return match restart {
             None => Ok(()),
             // Let go of the single-instance socket and settings lock first: from now on a launch
             // is told this window is closing, and the relaunched primary can reclaim ownership.
-            Some((reason, list)) => {
-                drop(_settings_owner);
+            Some((reason, list, live_javascript)) => {
+                *settings_owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 for event in instance.map(single_instance::Server::close).unwrap_or_default() {
                     match event {
                         pdfcraft_ui_egui::OsEvent::Open(files) | pdfcraft_ui_egui::OsEvent::Combine(files) => {
@@ -370,7 +370,7 @@ fn main() -> eframe::Result {
                         pdfcraft_ui_egui::OsEvent::Print(_) | pdfcraft_ui_egui::OsEvent::SaveFixed(_) | pdfcraft_ui_egui::OsEvent::Quit => {}
                     }
                 }
-                relaunch(&reason, list.as_deref(), control.as_deref(), secondary_window, javascript)
+                relaunch(&reason, list.as_deref(), control.as_deref(), secondary_window, live_javascript.or(launch_javascript))
             }
         };
     }
@@ -383,6 +383,7 @@ fn main() -> eframe::Result {
             launch.clone(),
             Rc::clone(&started),
             instance.as_ref(),
+            std::sync::Arc::clone(&settings_owner),
             #[cfg(target_os = "macos")]
             &apple_events,
         ),
@@ -408,6 +409,7 @@ fn main() -> eframe::Result {
                     launch,
                     started,
                     instance.as_ref(),
+                    std::sync::Arc::clone(&settings_owner),
                     #[cfg(target_os = "macos")]
                     &apple_events,
                 ),
@@ -548,7 +550,8 @@ fn run_in_software(
     started: Rc<Cell<bool>>,
     instance: Option<&single_instance::Server>,
     machine: &machine::Machine,
-) -> eframe::Result<Option<(String, Option<String>)>> {
+    settings_owner: std::sync::Arc<std::sync::Mutex<Option<SettingsOwnerLock>>>,
+) -> eframe::Result<Option<(String, Option<String>, Option<bool>)>> {
     use winit::platform::run_on_demand::EventLoopExtRunOnDemand as _;
     let name = pdfcraft_ui_egui::i18n::product_name();
     let mut event_loop = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build()?;
@@ -573,7 +576,7 @@ fn run_in_software(
         // Explicit PDFCRAFT_MAX_FPS wins; otherwise remote sessions pace at ~30 fps and local at 60 fps.
         frame_interval: soft::pacing::frame_interval(machine.shown_remotely(), launch.max_fps),
         max_fps: launch.max_fps,
-        app_creator: app_creator(launch.clone(), Rc::clone(&started), instance),
+        app_creator: app_creator(launch.clone(), Rc::clone(&started), instance, settings_owner),
         window_created: set_taskbar_icon,
         fault: soft::fault::Fault::from_process(),
         remote: machine.shown_remotely(),
@@ -597,7 +600,7 @@ fn run_in_software(
         }
         // The documents are kept: unsaved ones in the recovery folder, which the next start
         // offers, and the instance's lock on it is let go. `main` starts the program again.
-        Ok(soft::runner::Ended::Restart { reason, list }) => Ok(Some((reason, list))),
+        Ok(soft::runner::Ended::Restart { reason, list, javascript }) => Ok(Some((reason, list, javascript))),
     }
 }
 
@@ -716,15 +719,19 @@ const MAX_SETTINGS_BYTES: u64 = 256 * 1024 * 1024;
 
 /// The app's saved JSON string in `app.ron`, read directly when a secondary window runs without
 /// writable eframe persistence so it still inherits theme, language, layout and stamps.
-fn saved_app_json() -> Option<String> {
+fn saved_app_json_from(path: &std::path::Path) -> Option<String> {
     use std::io::Read;
-    let file = std::fs::File::open(settings_dir()?.join("app.ron")).ok()?;
+    let file = std::fs::File::open(path).ok()?;
     let mut text = String::new();
     file.take(MAX_SETTINGS_BYTES.saturating_add(1)).read_to_string(&mut text).ok()?;
     if text.len() as u64 > MAX_SETTINGS_BYTES {
         return None;
     }
     app_json_in(&text)
+}
+
+fn saved_app_json() -> Option<String> {
+    saved_app_json_from(&settings_dir()?.join("app.ron"))
 }
 
 /// The app's saved settings, read before eframe opens them (which is after the renderer
@@ -943,6 +950,7 @@ fn app_creator<'a>(
     launch: Launch,
     started: Rc<Cell<bool>>,
     instance: Option<&'a single_instance::Server>,
+    settings_owner: std::sync::Arc<std::sync::Mutex<Option<SettingsOwnerLock>>>,
     #[cfg(target_os = "macos")] apple_events: &'a apple_events::AppleEvents,
 ) -> eframe::AppCreator<'a> {
     let secondary_window = launch.secondary_window();
@@ -1002,6 +1010,18 @@ fn app_creator<'a>(
             app.session.set_javascript(js);
         }
         app.read_only_settings = read_only_settings;
+        if read_only_settings && let Some(dir) = settings_dir() {
+            let owner_slot = std::sync::Arc::clone(&settings_owner);
+            app.settings_promoter = Some(std::sync::Arc::new(move || {
+                let Ok(Some(lock)) = try_claim_settings_owner(&dir) else { return None };
+                *owner_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lock);
+                let app_ron = dir.join("app.ron");
+                let saved_json = saved_app_json_from(&app_ron);
+                let writer: pdfcraft_ui_egui::SettingsWriter =
+                    std::sync::Arc::new(move |json| write_app_json(&app_ron, json).map_err(|e| format!("{}: {e}", app_ron.display())));
+                Some(pdfcraft_ui_egui::PromotedSettings { saved_json, writer })
+            }));
+        }
         if software.is_none() {
             if !read_only_settings
                 && window_pos.is_some()

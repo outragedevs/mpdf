@@ -378,11 +378,29 @@ pub(super) fn open_files_with_options(
             });
         }
     } else if let Some((last, init)) = files.split_last() {
-        open_files(app, init, two_paged);
-        let post_ui_fallback: Vec<(String, String)> = post_open.iter().filter(|(k, _)| !PdfCraftApp::is_document_option(k)).cloned().collect();
-        let outcome = app.open_path_with_launch_options(last, display_override, None, post_open);
-        if outcome == pdfcraft_ui_egui::OpenOutcome::Failed && !post_ui_fallback.is_empty() {
-            apply_options(app, &post_ui_fallback, false);
+        let mut fallback_doc = None;
+        for path in init {
+            let outcome = if two_paged {
+                app.open_path_with_display_then(path, pdfcraft_ui_egui::canvas::PageLayout::TwoUp, false, None)
+            } else {
+                app.open_path_then(path, None)
+            };
+            if matches!(outcome, pdfcraft_ui_egui::OpenOutcome::Opened | pdfcraft_ui_egui::OpenOutcome::Focused)
+                && let Some(id) = app.active.and_then(|i| app.views.get(i)).map(|v| v.id)
+            {
+                fallback_doc = Some(id);
+            }
+        }
+        app.launch_fallback_doc = fallback_doc;
+        let outcome = app.open_path_with_launch_options(last, display_override, None, post_open.clone());
+        match outcome {
+            pdfcraft_ui_egui::OpenOutcome::Opened | pdfcraft_ui_egui::OpenOutcome::Focused => {
+                app.launch_fallback_doc = None;
+            }
+            pdfcraft_ui_egui::OpenOutcome::Failed => {
+                app.apply_failed_launch_options(&post_open);
+            }
+            pdfcraft_ui_egui::OpenOutcome::Pending => {}
         }
     }
 }
@@ -738,13 +756,24 @@ mod tests {
         assert_eq!(app.views.len(), 1);
         assert!(app.all_tools_full, "--tools full stays expanded after opening the file");
 
-        // `--dialog preferences missing.pdf` still opens Preferences when the file fails to read.
+        // `--dialog preferences missing.pdf` still opens Preferences when the file fails to read,
+        // without altering a tab restored from a previous session.
         let mut app = PdfCraftApp::new();
+        app.open_bytes("restored.pdf", Some("/tmp/restored.pdf".into()), two_page.to_vec()).unwrap();
         let missing = path.with_extension("does-not-exist.pdf").to_string_lossy().into_owned();
         let opts = vec![("dialog".into(), "preferences".into()), ("page".into(), "2".into())];
-        open_files_with_options(&mut app, &egui::Context::default(), &[missing], false, None, &opts, false);
-        assert!(app.views.is_empty());
+        open_files_with_options(&mut app, &egui::Context::default(), std::slice::from_ref(&missing), false, None, &opts, false);
+        assert_eq!(app.views.len(), 1);
+        assert_eq!(app.views[0].current, 0, "restored session tab is not modified when CLI file fails");
         assert!(matches!(app.dialog, Some(pdfcraft_ui_egui::Dialog::Preferences)), "--dialog preferences applies even when file open fails");
+
+        // `good.pdf missing.pdf --page 2`: when the final CLI file fails, view options fall back
+        // to the last file opened by this CLI launch.
+        let mut app = PdfCraftApp::new();
+        let opts = vec![("page".into(), "2".into())];
+        open_files_with_options(&mut app, &egui::Context::default(), &[path_str, missing], false, None, &opts, false);
+        assert_eq!(app.views.len(), 1);
+        assert_eq!(app.views[0].current, 1, "view options apply to earlier CLI file when last file fails");
 
         std::fs::remove_file(path).unwrap();
     }

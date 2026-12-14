@@ -124,7 +124,7 @@ pub(crate) enum Ended<'a> {
     /// The window could no longer be presented, even with a new presenter. The app kept its
     /// unsaved work for the next start, and closed; `list` names its saved documents to open
     /// (`pdfcraft_ui_egui::restart::files_to_open`).
-    Restart { reason: String, list: Option<String> },
+    Restart { reason: String, list: Option<String>, javascript: Option<bool> },
 }
 
 /// Opens the window and runs until it is closed, on `event_loop`, which is left to be run again.
@@ -161,8 +161,8 @@ pub(crate) fn run<'a>(setup: Setup<'a>, event_loop: &mut EventLoop<UserEvent>) -
     if let Some((reason, app_creator)) = handler.fallback.take() {
         return Ok(Ended::Fallback { reason, app_creator });
     }
-    if let Some((reason, list)) = handler.restart.take() {
-        return Ok(Ended::Restart { reason, list });
+    if let Some((reason, list, javascript)) = handler.restart.take() {
+        return Ok(Ended::Restart { reason, list, javascript });
     }
     let failed = handler.error.take().or_else(|| ran.err().map(|e| format!("the event loop stopped: {e}")));
     if let Some(e) = failed {
@@ -214,8 +214,8 @@ struct Handler<'a> {
     error: Option<String>,
     /// Why the painter couldn't start, and the app creator it didn't use.
     fallback: Option<(String, eframe::AppCreator<'a>)>,
-    /// Why the app is to be started again, and the saved documents to open.
-    restart: Option<(String, Option<String>)>,
+    /// Why the app is to be started again, the saved documents to open, and the live JS flag.
+    restart: Option<(String, Option<String>, Option<bool>)>,
 }
 
 impl Handler<'_> {
@@ -320,7 +320,7 @@ impl Handler<'_> {
             let refused = restart::refused(&running.ctx);
             match restart_wait(restart::ready(&running.ctx), refused.is_some(), close, Instant::now() >= deadline) {
                 RestartWait::Restart => {
-                    self.restart = Some((reason, restart::files_to_open(&running.ctx)));
+                    self.restart = Some((reason, restart::files_to_open(&running.ctx), restart::javascript(&running.ctx)));
                     self.shut_down(event_loop);
                     return;
                 }
@@ -1189,6 +1189,11 @@ impl<'a> Running<'a> {
     fn save(&mut self) {
         self.last_save = Instant::now();
         if self.read_only_settings {
+            // If this secondary window promoted itself to settings owner after the primary closed,
+            // `app.save` persists through `app.settings_writer`; otherwise it is a no-op.
+            if let Some(store) = self.store.as_mut() {
+                self.app.save(store);
+            }
             return;
         }
         let Some(store) = self.store.as_mut() else { return };

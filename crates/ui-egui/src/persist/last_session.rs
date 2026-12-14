@@ -66,16 +66,17 @@ impl PdfCraftApp {
     }
 
     /// What to save as the last session: when the window started without restoring the previous
-    /// session (`--new-window`), keep the previously saved session intact; otherwise save the
-    /// files open when a quit began, or the files open now.
+    /// session (`--new-window`) and has no documents open, keep the previously saved session
+    /// intact; otherwise save the files open when a quit began, or the files open now.
     pub(crate) fn session_to_save(&self) -> LastSession {
-        if self.preserve_last_session {
-            return self.last_session.clone();
-        }
-        match &self.quit_session {
+        let current = match &self.quit_session {
             Some(s) if self.allow_quit => s.clone(),
             _ => self.open_session(),
+        };
+        if self.preserve_last_session && current.files.is_empty() {
+            return self.last_session.clone();
         }
+        current
     }
 
     /// A quit is about to close its first tab: remember everything that is still open.
@@ -171,5 +172,14 @@ mod tests {
         let saved = LastSession::from_json(&persisted["last_session"]);
         assert_eq!(saved.files, vec![SessionFile { path: "/docs/a.pdf".into(), page: 2 }]);
         assert_eq!(saved.active.as_deref(), Some("/docs/a.pdf"));
+
+        // Once the standalone `--new-window` actually opens a saved file, persisting records its
+        // non-empty session instead of stale tabs from an earlier run.
+        let pdf = pdfcraft_engine::Session::new().create_blank(595.0, 842.0, 1).unwrap();
+        app.open_bytes("new.pdf", Some("/docs/new.pdf".into()), pdf.to_vec()).unwrap();
+        let persisted: serde_json::Value = serde_json::from_str(&app.persist()).expect("valid json");
+        let saved = LastSession::from_json(&persisted["last_session"]);
+        assert_eq!(saved.files.len(), 1);
+        assert!(saved.files[0].path.ends_with("new.pdf"), "{:?}", saved.files);
     }
 }

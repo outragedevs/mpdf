@@ -145,6 +145,46 @@ impl crate::PdfCraftApp {
         }
     }
 
+    /// If this window started with read-only settings because another mPDF window held
+    /// `settings.lock`, check whether that lock is now free, reload the latest `app.ron`, and
+    /// promote this window to settings owner so preferences/stamps/pinned folders/recent files
+    /// can be saved. Returns `true` when this window owns settings.
+    pub fn try_promote_settings(&mut self) -> bool {
+        if !self.read_only_settings {
+            return true;
+        }
+        let Some(promoter) = self.settings_promoter.as_ref() else {
+            return false;
+        };
+        let Some(promoted) = promoter() else {
+            return false;
+        };
+        if let Some(json) = promoted.saved_json {
+            self.restore(&json);
+        }
+        self.read_only_settings = false;
+        self.settings_writer = Some(promoted.writer);
+        self.settings_promoter = None;
+        self.last_settings_probe = None;
+        true
+    }
+
+    /// Periodically probe `settings.lock` (every 2 s, or immediately while Preferences is open)
+    /// so the remaining secondary window automatically becomes writable once the primary closes.
+    pub(crate) fn poll_settings_promotion(&mut self) {
+        if !self.read_only_settings || self.settings_promoter.is_none() {
+            return;
+        }
+        const PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+        let now = std::time::Instant::now();
+        let due = matches!(self.dialog, Some(crate::Dialog::Preferences))
+            || self.last_settings_probe.is_none_or(|last| now.duration_since(last) >= PROBE_INTERVAL);
+        if due {
+            self.last_settings_probe = Some(now);
+            self.try_promote_settings();
+        }
+    }
+
     /// Poll child windows that are opening tabs moved from this window; close a source tab only
     /// after its child confirms the exact same document bytes opened, no Save As / modal dialog is
     /// in flight, and the tab still holds the exact same clean document (same path, generation and
@@ -824,5 +864,49 @@ mod ui_tests {
         drop(calls);
         drop(h);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secondary_window_blocks_clear_recent_until_promoted_to_settings_owner() {
+        let mut app = crate::PdfCraftApp::new();
+        app.recent.push(crate::RecentFile { name: "a.pdf".into(), path: "/tmp/a.pdf".into(), pages: 1, size: 1024 });
+        app.read_only_settings = true;
+
+        // While read-only, clearing recent files is blocked with a clear notice.
+        app.execute("file.clear_recent");
+        assert_eq!(app.recent.len(), 1);
+        assert!(app.toast.is_some());
+
+        // Once the primary window closes and the promoter grants ownership, latest settings are
+        // reloaded and persistent writes (including clearing recent files) work normally.
+        let lock_free = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&lock_free);
+        let saved = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let saved_sink = std::sync::Arc::clone(&saved);
+        app.settings_promoter = Some(std::sync::Arc::new(move || {
+            if !flag.load(std::sync::atomic::Ordering::Acquire) {
+                return None;
+            }
+            let sink = std::sync::Arc::clone(&saved_sink);
+            Some(crate::PromotedSettings {
+                saved_json: Some(serde_json::json!({ "javascript": false }).to_string()),
+                writer: std::sync::Arc::new(move |json| {
+                    sink.lock().unwrap().push(json.to_owned());
+                    Ok(())
+                }),
+            })
+        }));
+
+        assert!(!app.try_promote_settings());
+        assert!(app.read_only_settings);
+
+        lock_free.store(true, std::sync::atomic::Ordering::Release);
+        assert!(app.try_promote_settings());
+        assert!(!app.read_only_settings);
+        assert!(!app.session.javascript(), "promoted window reloads latest settings from app.ron");
+        assert!(app.settings_writer.is_some());
+
+        app.execute("file.clear_recent");
+        assert!(app.recent.is_empty());
     }
 }
