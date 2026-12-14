@@ -253,6 +253,7 @@ fn main() -> eframe::Result {
         new_window,
         relaunch_primary,
         window_pos,
+        window_pos_physical,
         open_ack,
         javascript,
         two_paged,
@@ -327,6 +328,7 @@ fn main() -> eframe::Result {
         read_only_settings,
         settings_lock_error,
         window_pos,
+        window_pos_physical,
         open_ack,
         javascript,
         integrated,
@@ -386,7 +388,15 @@ fn main() -> eframe::Result {
     let first = if choice == RendererChoice::Gl { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu };
     let result = eframe::run_native(
         pdfcraft_ui_egui::i18n::product_name(),
-        native_options(launch.integrated, first, launch.dithering, partial_repaint(launch.reduced_effects), launch.window_pos, read_only_settings),
+        native_options(
+            launch.integrated,
+            first,
+            launch.dithering,
+            partial_repaint(launch.reduced_effects),
+            launch.window_pos,
+            launch.window_pos_physical,
+            read_only_settings,
+        ),
         app_creator(
             launch.clone(),
             Rc::clone(&started),
@@ -411,6 +421,7 @@ fn main() -> eframe::Result {
                     launch.dithering,
                     partial_repaint(launch.reduced_effects),
                     launch.window_pos,
+                    launch.window_pos_physical,
                     read_only_settings,
                 ),
                 app_creator(
@@ -576,6 +587,7 @@ fn run_in_software(
             launch.dithering,
             partial_repaint(launch.reduced_effects),
             launch.window_pos,
+            launch.window_pos_physical,
             read_only_settings,
         )
     };
@@ -837,6 +849,7 @@ fn native_options(
     dithering: bool,
     partial_repaint: eframe::egui_wgpu::PartialRepaint,
     window_pos: Option<egui::Pos2>,
+    window_pos_physical: bool,
     secondary_window: bool,
 ) -> eframe::NativeOptions {
     let mut viewport = egui::ViewportBuilder::default()
@@ -845,11 +858,12 @@ fn native_options(
         .with_min_inner_size(pdfcraft_ui_egui::MIN_WINDOW_SIZE)
         .with_drag_and_drop(true);
     // macOS `--window-pos` is logical screen points; Windows software runner reads `viewport.position`
-    // as unified physical pixels and runs `place_on_monitors` before showing. On Linux (X11),
-    // `configure_platform_window` places the winit window directly in physical pixels so winit never
-    // multiplies physical coordinates by the cursor monitor's scale factor during creation.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    if let Some(pos) = window_pos {
+    // as unified physical pixels and runs `place_on_monitors` before showing; Linux `--window-pos`
+    // keeps its documented logical screen points, while Linux `--window-pos-px` skips `with_position`
+    // and applies exact physical pixels in `configure_platform_window`.
+    if let Some(pos) = window_pos
+        && (cfg!(any(target_os = "macos", target_os = "windows")) || !window_pos_physical)
+    {
         viewport = viewport.with_position(pos);
     }
     // eframe replaces ICON_BIG with a system-sized icon on its first active frame.
@@ -919,9 +933,10 @@ struct Launch {
     read_only_settings: bool,
     /// Error encountered while claiming `settings.lock`, surfaced to the user on startup.
     settings_lock_error: Option<String>,
-    /// `--window-pos X,Y`: explicit starting position (physical desktop pixels on Windows, logical
-    /// screen points on macOS and Linux).
+    /// `--window-pos X,Y` or `--window-pos-px X,Y`: explicit starting position.
     window_pos: Option<egui::Pos2>,
+    /// True when `--window-pos-px` was passed (unified physical desktop pixels on X11/Windows).
+    window_pos_physical: bool,
     /// `--open-ack <name>`: one-shot open confirmation marker in the recovery folder.
     open_ack: Option<String>,
     /// `--javascript=on|off`: explicit JavaScript switch forwarded from a parent window.
@@ -1079,12 +1094,16 @@ fn configure_platform_window(
     cc: &eframe::CreationContext<'_>,
     #[cfg(target_os = "windows")] soft_window: &std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<winit::window::Window>>>>,
     window_pos: Option<egui::Pos2>,
+    window_pos_physical: bool,
     software: bool,
 ) {
     if let Some(window) = cc.winit_window() {
         #[cfg(target_os = "windows")]
         set_taskbar_icon(window);
-        if !software && let Some(pos) = window_pos {
+        if !software
+            && (cfg!(target_os = "windows") || window_pos_physical)
+            && let Some(pos) = window_pos
+        {
             let monitors: Vec<startup::MonitorInfo> = window
                 .available_monitors()
                 .map(|m| {
@@ -1150,6 +1169,7 @@ fn app_creator<'a>(
         read_only_settings,
         settings_lock_error,
         window_pos,
+        window_pos_physical,
         open_ack,
         javascript,
         integrated,
@@ -1197,6 +1217,7 @@ fn app_creator<'a>(
             #[cfg(target_os = "windows")]
             &soft_window,
             window_pos,
+            window_pos_physical,
             software.is_some(),
         );
         app.printer_source = Some(pdfcraft_ui_egui::system_printers());

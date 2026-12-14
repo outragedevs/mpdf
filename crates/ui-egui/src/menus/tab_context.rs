@@ -342,6 +342,7 @@ impl crate::PdfCraftApp {
             page: Some(page),
             zoom_percent,
             position,
+            position_physical: position.is_some() && !cfg!(target_os = "macos"),
             open_ack: ack_name.clone(),
             javascript: Some(self.session.javascript()),
         };

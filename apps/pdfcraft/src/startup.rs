@@ -21,9 +21,11 @@ pub(super) struct Arguments {
     /// losing its software presenter, so it keeps the primary role even without `--restart-files`
     /// while a restarting secondary window stays secondary even with `--restart-files`.
     pub relaunch_primary: bool,
-    /// `--window-pos X,Y`: open the window at this desktop position (physical pixels on Windows,
-    /// logical screen points on macOS/Linux) instead of restoring the last saved position.
+    /// `--window-pos X,Y` (or `--window-pos-px X,Y` for physical desktop pixels on X11): open the
+    /// window at this desktop position instead of restoring the last saved position.
     pub window_pos: Option<egui::Pos2>,
+    /// True when `--window-pos-px` was given (unified physical desktop pixels on X11/Windows).
+    pub window_pos_physical: bool,
     window_pos_error: Option<String>,
     /// `--open-ack <name>`: one-shot confirmation marker in the recovery folder written once the
     /// startup document opens or fails (so the launching window only closes its source tab after
@@ -159,31 +161,42 @@ impl Arguments {
                         parsed.open_ack_error = Some("--open-ack requires a confirmation marker name".into());
                     }
                 },
-                "--window-pos" => match args.next() {
-                    Some(raw) => match parse_window_pos(&raw) {
-                        Ok(pos) => {
-                            parsed.window_pos = Some(pos);
-                            parsed.window_pos_error = None;
-                        }
-                        Err(e) => {
+                flag @ ("--window-pos" | "--window-pos-px") => {
+                    let physical = flag == "--window-pos-px";
+                    match args.next() {
+                        Some(raw) => match parse_window_pos(&raw) {
+                            Ok(pos) => {
+                                parsed.window_pos = Some(pos);
+                                parsed.window_pos_physical = physical;
+                                parsed.window_pos_error = None;
+                            }
+                            Err(e) => {
+                                parsed.window_pos = None;
+                                parsed.window_pos_physical = false;
+                                parsed.window_pos_error = Some(e);
+                            }
+                        },
+                        None => {
                             parsed.window_pos = None;
-                            parsed.window_pos_error = Some(e);
+                            parsed.window_pos_physical = false;
+                            parsed.window_pos_error = Some(format!("{flag} requires X,Y coordinates"));
                         }
-                    },
-                    None => {
-                        parsed.window_pos = None;
-                        parsed.window_pos_error = Some("--window-pos requires X,Y coordinates".into());
                     }
-                },
-                flag if flag.starts_with("--window-pos=") => {
-                    let raw = flag.trim_start_matches("--window-pos=");
+                }
+                flag if flag.starts_with("--window-pos=") || flag.starts_with("--window-pos-px=") => {
+                    let (physical, raw) = match flag.strip_prefix("--window-pos-px=") {
+                        Some(rest) => (true, rest),
+                        None => (false, flag.trim_start_matches("--window-pos=")),
+                    };
                     match parse_window_pos(raw) {
                         Ok(pos) => {
                             parsed.window_pos = Some(pos);
+                            parsed.window_pos_physical = physical;
                             parsed.window_pos_error = None;
                         }
                         Err(e) => {
                             parsed.window_pos = None;
+                            parsed.window_pos_physical = false;
                             parsed.window_pos_error = Some(e);
                         }
                     }
@@ -744,6 +757,8 @@ mod tests {
             &["--window-pos", "abc"],
             &["--window-pos=10,NaN"],
             &["--window-pos", "999999,0"],
+            &["--window-pos-px"],
+            &["--window-pos-px=bad"],
             &["--open-ack"],
             &["--open-ack", "../escape.txt"],
         ] {
@@ -751,6 +766,15 @@ mod tests {
             assert!(!parsed.may_hand_off());
             assert!(parsed.validation_error().is_some(), "expected error for {bad:?}");
         }
+        let logical = parse(&["--window-pos", "500,200", "a.pdf"]);
+        assert_eq!(logical.window_pos, Some(egui::pos2(500.0, 200.0)));
+        assert!(!logical.window_pos_physical);
+        assert!(logical.validation_error().is_none());
+        let physical = parse(&["--window-pos-px", "2200,150", "a.pdf"]);
+        assert_eq!(physical.window_pos, Some(egui::pos2(2200.0, 150.0)));
+        assert!(physical.window_pos_physical);
+        assert!(!physical.may_hand_off());
+        assert!(physical.validation_error().is_none());
     }
 
     #[test]

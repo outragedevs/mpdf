@@ -56,6 +56,35 @@ fn primary_press_mouse_id() -> egui::Id {
     egui::Id::unique("pdfcraft-primary-press-mouse")
 }
 
+fn recovered_cancel_id() -> egui::Id {
+    egui::Id::unique("pdfcraft-tab-drag-recovered-cancel")
+}
+
+/// Whether lost-release recovery cancelled a stuck drag this frame because the pointer had already
+/// re-entered the window after an outside mouse-up (so the true drop location is unknown).
+pub(crate) fn recovered_drag_cancelled(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(recovered_cancel_id())).unwrap_or(false)
+}
+
+/// Whether an active tab drag has received `CursorLeft` (`Event::PointerGone`) without returning
+/// inside the window yet.
+pub(crate) fn tab_drag_pointer_gone(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<TabDragRecovery>(tab_drag_recovery_id())).is_some_and(|s| s.active_places != 0 && s.pointer_gone)
+}
+
+/// Outcome of [`step_lost_tab_drag`] for one input frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LostDragOutcome {
+    /// No synthetic release was needed.
+    None,
+    /// Pointer remained outside after `PointerGone`; synthesized move + release to commit the drop.
+    SynthesizedDrop,
+    /// Pointer had already re-entered before the lost outside release was noticed; synthesized a
+    /// release only to clear egui's stuck held-button state, and `tab_drag` must cancel without
+    /// committing a drop at the new inside position.
+    SynthesizedCancel,
+}
+
 /// Update whether the most recent primary button press originated from a physical mouse (never
 /// from touch), so even a fast flick that leaves the window and releases before egui recognizes
 /// the drag still arms lost-release recovery for mouse drags while leaving touch drags alone.
@@ -179,8 +208,10 @@ fn primary_button_down() -> Option<bool> {
 
 /// Advance `state` with this frame's `raw.events` and, if a physical-mouse tab drag is active after
 /// `CursorLeft` (`Event::PointerGone`) and the OS primary mouse button is already up without a
-/// release event in `raw`, synthesize a move + release at the pointer's current window-relative
-/// position so the drag finishes cleanly instead of staying stuck.
+/// release event in `raw`, either synthesize a move + release at the outside cursor position
+/// ([`LostDragOutcome::SynthesizedDrop`]) or — if the pointer already re-entered the window and
+/// the outside release position is lost — release egui's stuck button and ask `tab_drag` to cancel
+/// ([`LostDragOutcome::SynthesizedCancel`]).
 pub(crate) fn step_lost_tab_drag(
     raw: &mut egui::RawInput,
     state: &mut TabDragRecovery,
@@ -189,33 +220,39 @@ pub(crate) fn step_lost_tab_drag(
     last_pos: Option<egui::Pos2>,
     button_down: impl FnOnce() -> Option<bool>,
     system_pos: impl FnOnce() -> Option<egui::Pos2>,
-) -> bool {
+) -> LostDragOutcome {
     if state.active_places == 0 {
-        return false;
+        return LostDragOutcome::None;
     }
     let saw_touch = any_touches || raw.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
     let has_release = raw.events.iter().any(|e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }));
     // Capture `pointer_gone` BEFORE updating it from this frame's events so if a release was lost
-    // outside the window and the cursor re-entered before the next tick, we still check the
-    // physical button state and synthesize the missed release instead of leaving the drag stuck.
+    // outside the window and the cursor re-entered before the next tick, we still detect the up
+    // button and cancel the stuck drag cleanly instead of leaving egui stuck or dropping inside.
     let was_pointer_gone = state.pointer_gone;
     advance_pointer_gone(&raw.events, window, &mut state.pointer_gone);
     if saw_touch {
         state.mouse_held = false;
-        return false;
+        return LostDragOutcome::None;
     }
     if has_release || !state.mouse_held || !(was_pointer_gone || state.pointer_gone) {
-        return false;
+        return LostDragOutcome::None;
     }
     if button_down() != Some(false) {
-        return false;
+        return LostDragOutcome::None;
     }
     let Some(pos) = system_pos().or(last_pos).filter(|p| p.x.is_finite() && p.y.is_finite()) else {
-        return false;
+        return LostDragOutcome::None;
     };
+    if !state.pointer_gone {
+        // Pointer already re-entered the window after a lost outside mouse-up: clear egui's stuck
+        // held-button state without committing a drop at the new inside coordinates.
+        raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+        return LostDragOutcome::SynthesizedCancel;
+    }
     raw.events.push(egui::Event::PointerMoved(pos));
     raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
-    true
+    LostDragOutcome::SynthesizedDrop
 }
 
 /// Called from `PdfCraftApp::raw_input_hook`: records whether a primary press came from a physical
@@ -224,6 +261,7 @@ pub(crate) fn step_lost_tab_drag(
 pub(crate) fn finish_lost_tab_drag(ctx: &egui::Context, raw: &mut egui::RawInput) {
     let any_touches = ctx.input(|i| i.any_touches());
     ctx.data_mut(|d| {
+        d.insert_temp(recovered_cancel_id(), false);
         let mut press_was_mouse = d.get_temp::<bool>(primary_press_mouse_id()).unwrap_or(false);
         record_primary_press_source(&raw.events, any_touches, &mut press_was_mouse);
         d.insert_temp(primary_press_mouse_id(), press_was_mouse);
@@ -236,13 +274,19 @@ pub(crate) fn finish_lost_tab_drag(ctx: &egui::Context, raw: &mut egui::RawInput
     }
     let window = ctx.content_rect();
     let last_pos = ctx.pointer_latest_pos();
-    let synthesized = step_lost_tab_drag(raw, &mut state, any_touches, window, last_pos, primary_button_down, || in_window(ctx));
-    ctx.data_mut(|d| {
-        if synthesized {
+    let outcome = step_lost_tab_drag(raw, &mut state, any_touches, window, last_pos, primary_button_down, || in_window(ctx));
+    ctx.data_mut(|d| match outcome {
+        LostDragOutcome::None => {
+            d.insert_temp(tab_drag_recovery_id(), state);
+        }
+        LostDragOutcome::SynthesizedDrop => {
             d.remove::<TabDragRecovery>(tab_drag_recovery_id());
             d.insert_temp(primary_press_mouse_id(), false);
-        } else {
-            d.insert_temp(tab_drag_recovery_id(), state);
+        }
+        LostDragOutcome::SynthesizedCancel => {
+            d.remove::<TabDragRecovery>(tab_drag_recovery_id());
+            d.insert_temp(primary_press_mouse_id(), false);
+            d.insert_temp(recovered_cancel_id(), true);
         }
     });
 }
@@ -523,14 +567,20 @@ mod tests {
         //    button_down reports false.
         let mut mouse = TabDragRecovery { active_places: 1, mouse_held: true, pointer_gone: false };
         let mut raw_inside = egui::RawInput::default();
-        assert!(!step_lost_tab_drag(&mut raw_inside, &mut mouse, false, window, Some(egui::pos2(100.0, 20.0)), || Some(false), || Some(outside)));
+        assert_eq!(
+            step_lost_tab_drag(&mut raw_inside, &mut mouse, false, window, Some(egui::pos2(100.0, 20.0)), || Some(false), || Some(outside)),
+            LostDragOutcome::None
+        );
         assert!(raw_inside.events.is_empty());
 
         // 2. After PointerGone — even if Windows delivers a trailing PointerMoved outside the
         //    window — button up still synthesizes PointerMoved + Primary release at cursor.
         let mut raw_gone =
             egui::RawInput { events: vec![egui::Event::PointerGone, egui::Event::PointerMoved(egui::pos2(1400.0, 200.0))], ..Default::default() };
-        assert!(step_lost_tab_drag(&mut raw_gone, &mut mouse, false, window, Some(egui::pos2(100.0, 20.0)), || Some(false), || Some(outside)));
+        assert_eq!(
+            step_lost_tab_drag(&mut raw_gone, &mut mouse, false, window, Some(egui::pos2(100.0, 20.0)), || Some(false), || Some(outside)),
+            LostDragOutcome::SynthesizedDrop
+        );
         assert_eq!(
             raw_gone.events,
             vec![
@@ -545,7 +595,10 @@ mod tests {
         //    even after PointerGone when the physical mouse button is up.
         let mut touch = TabDragRecovery { active_places: 1, mouse_held: false, pointer_gone: false };
         let mut raw_touch = egui::RawInput { events: vec![egui::Event::PointerGone], ..Default::default() };
-        assert!(!step_lost_tab_drag(&mut raw_touch, &mut touch, true, window, Some(outside), || Some(false), || Some(outside)));
+        assert_eq!(
+            step_lost_tab_drag(&mut raw_touch, &mut touch, true, window, Some(outside), || Some(false), || Some(outside)),
+            LostDragOutcome::None
+        );
         assert_eq!(raw_touch.events, vec![egui::Event::PointerGone]);
 
         let mut mouse_then_touch = TabDragRecovery { active_places: 1, mouse_held: true, pointer_gone: true };
@@ -559,26 +612,35 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert!(!step_lost_tab_drag(&mut raw_touch_event, &mut mouse_then_touch, false, window, Some(outside), || Some(false), || Some(outside)));
+        assert_eq!(
+            step_lost_tab_drag(&mut raw_touch_event, &mut mouse_then_touch, false, window, Some(outside), || Some(false), || Some(outside)),
+            LostDragOutcome::None
+        );
         assert!(!mouse_then_touch.mouse_held, "touch input disarms physical-mouse fallback");
 
         // 4. Re-entering the window (PointerMoved inside `window` after PointerGone) while the
         //    physical button is STILL held clears pointer_gone without synthesizing a release.
         let mut reentered = TabDragRecovery { active_places: 1, mouse_held: true, pointer_gone: true };
         let mut raw_back = egui::RawInput { events: vec![egui::Event::PointerMoved(egui::pos2(50.0, 50.0))], ..Default::default() };
-        assert!(!step_lost_tab_drag(&mut raw_back, &mut reentered, false, window, Some(outside), || Some(true), || Some(egui::pos2(50.0, 50.0))));
+        assert_eq!(
+            step_lost_tab_drag(&mut raw_back, &mut reentered, false, window, Some(outside), || Some(true), || Some(egui::pos2(50.0, 50.0))),
+            LostDragOutcome::None
+        );
         assert!(!reentered.pointer_gone);
 
-        // 4b. Re-entering the window AFTER a lost release outside (button is already up!) STILL
-        //     synthesizes the missed release instead of leaving the drag stuck until the next click.
+        // 4b. Re-entering the window AFTER a lost release outside (button is already up!) clears
+        //     egui's stuck button state AND returns SynthesizedCancel so `tab_drag` cancels
+        //     instead of committing a drop at the new inside position.
         let mut reentered_up = TabDragRecovery { active_places: 1, mouse_held: true, pointer_gone: true };
         let inside = egui::pos2(50.0, 50.0);
         let mut raw_back_up = egui::RawInput { events: vec![egui::Event::PointerMoved(inside)], ..Default::default() };
-        assert!(step_lost_tab_drag(&mut raw_back_up, &mut reentered_up, false, window, Some(outside), || Some(false), || Some(inside)));
+        assert_eq!(
+            step_lost_tab_drag(&mut raw_back_up, &mut reentered_up, false, window, Some(outside), || Some(false), || Some(inside)),
+            LostDragOutcome::SynthesizedCancel
+        );
         assert_eq!(
             raw_back_up.events,
             vec![
-                egui::Event::PointerMoved(inside),
                 egui::Event::PointerMoved(inside),
                 egui::Event::PointerButton { pos: inside, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
             ]

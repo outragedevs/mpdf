@@ -481,6 +481,22 @@ fn release_event(ctx: &egui::Context, expected: Option<egui::PointerButton>) -> 
     })
 }
 
+/// Outer window rectangle translated into content-local egui points so tear-off thresholds
+/// measure from the native title bar / window frame rather than triggering while dragging over
+/// the upper part of a tall native title bar. Falls back to `content` when viewport geometry is
+/// unavailable (e.g. headless tests).
+fn outer_window_bounds(inner: Option<Rect>, outer: Option<Rect>, content: Rect) -> Rect {
+    if let (Some(inner), Some(outer)) = (inner, outer)
+        && outer.is_positive()
+    {
+        let translated = outer.translate(-inner.min.to_vec2());
+        if translated.min.x.is_finite() && translated.min.y.is_finite() && translated.max.x.is_finite() && translated.max.y.is_finite() {
+            return translated.union(content);
+        }
+    }
+    content
+}
+
 /// Which pointer button is currently holding the drag (preferring Primary if multiple are held).
 fn held_drag_button(ctx: &egui::Context) -> Option<egui::PointerButton> {
     ctx.input(|i| {
@@ -530,7 +546,10 @@ fn tab_drag(
     }
     crate::drag_pointer::set_tab_drag_active(ui.ctx(), place_bit, !released && drag_button == Some(egui::PointerButton::Primary));
     let mut cancelled: bool = ui.ctx().data(|d| d.get_temp(cancel_id)).unwrap_or(false);
-    if crate::drag_pointer::escape_pressed_this_frame(ui.ctx()) || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::drag_pointer::escape_pressed_this_frame(ui.ctx())
+        || crate::drag_pointer::recovered_drag_cancelled(ui.ctx())
+        || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape))
+    {
         cancelled = true;
         ui.ctx().data_mut(|d| d.insert_temp(cancel_id, true));
     }
@@ -540,6 +559,7 @@ fn tab_drag(
     if cancelled {
         return None;
     }
+    let pointer_gone = crate::drag_pointer::tab_drag_pointer_gone(ui.ctx());
     // On drop, commit only when the button that started the drag was actually (or synthetically)
     // released and use that release event's coordinates so neither a cancelled `drag_stopped()`
     // (e.g. Escape consumed by an active tool) nor a post-release `PointerMoved` in the same frame
@@ -548,20 +568,30 @@ fn tab_drag(
         let (btn, pos) = release_event(ui.ctx(), drag_button)?;
         (pos, btn == egui::PointerButton::Primary)
     } else {
-        let pos = ui
-            .ctx()
-            .input(|i| i.pointer.interact_pos())
-            .or_else(|| crate::drag_pointer::in_window(ui.ctx()))
-            .or_else(|| ui.ctx().pointer_latest_pos())?;
+        // After `PointerGone`, egui may still report the last inside `interact_pos()`, so query
+        // the live OS cursor first while `pointer_gone` is set.
+        let pos = if pointer_gone {
+            crate::drag_pointer::in_window(ui.ctx())
+                .or_else(|| ui.ctx().input(|i| i.pointer.interact_pos()))
+                .or_else(|| ui.ctx().pointer_latest_pos())?
+        } else {
+            ui.ctx()
+                .input(|i| i.pointer.interact_pos())
+                .or_else(|| crate::drag_pointer::in_window(ui.ctx()))
+                .or_else(|| ui.ctx().pointer_latest_pos())?
+        };
         (pos, drag_button == Some(egui::PointerButton::Primary))
     };
-    let window = ui.ctx().content_rect();
-    // While dragging outside the window (including inside the edge deadzone), keep polling at
-    // ~30 fps so out-of-window cursor moves and lost releases after `CursorLeft` are seen promptly.
-    if !released && primary_drag && !window.contains(pos) {
+    let content = ui.ctx().content_rect();
+    let (inner_rect, outer_rect) = ui.ctx().input(|i| (i.viewport().inner_rect, i.viewport().outer_rect));
+    let outer_window = outer_window_bounds(inner_rect, outer_rect, content);
+    // While dragging outside the window (including after `CursorLeft` even if the last reported
+    // position was still inside), keep polling at ~30 fps so out-of-window moves and lost releases
+    // are seen promptly without waiting for unrelated input.
+    if !released && primary_drag && (pointer_gone || !content.contains(pos)) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
     }
-    let target = match app.drop_target(pos, place, window) {
+    let target = match app.drop_target(pos, place, outer_window) {
         TabDrop::NewWindow if !primary_drag => TabDrop::Strip,
         other => other,
     };
@@ -593,7 +623,7 @@ fn tab_drag(
         TabDrop::NewWindow => {
             if !released {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                paint_tear_off_hint(ui, window, pos, app.tab_can_open_in_new_window(from));
+                paint_tear_off_hint(ui, content, pos, app.tab_can_open_in_new_window(from));
             } else if !busy {
                 let drop_pos = crate::drag_pointer::drop_window_position(ui.ctx(), pos, app.ui_scale, app.system_text_scale, app.monitor_at.as_ref());
                 app.open_tab_in_new_window(from, drop_pos);
@@ -1408,5 +1438,19 @@ mod tab_widths {
         assert_eq!(MAC_CONTENT_LEFT - lights_end, margin);
         // `egui::Margin` is in `i8`.
         assert!(MAC_CONTENT_LEFT <= f32::from(i8::MAX));
+    }
+
+    #[test]
+    fn outer_window_bounds_includes_native_title_bar_in_content_space() {
+        let content = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 800.0));
+        let inner = egui::Rect::from_min_size(egui::pos2(100.0, 82.0), egui::vec2(1200.0, 800.0));
+        // Native 32 pt title bar + 2 pt frame borders.
+        let outer = egui::Rect::from_min_max(egui::pos2(98.0, 50.0), egui::pos2(1302.0, 884.0));
+        let bounds = super::outer_window_bounds(Some(inner), Some(outer), content);
+        assert_eq!(bounds, egui::Rect::from_min_max(egui::pos2(-2.0, -32.0), egui::pos2(1202.0, 802.0)));
+        // Dragging over the top of the 32 pt title bar (`y = -28`) stays inside `bounds` (never
+        // triggers tear-off); fallback without viewport geometry returns `content`.
+        assert!(bounds.contains(egui::pos2(200.0, -28.0)));
+        assert_eq!(super::outer_window_bounds(None, None, content), content);
     }
 }
