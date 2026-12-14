@@ -232,6 +232,24 @@ mod tests {
         assert_eq!(app.capture_epoch(), before);
     }
 
+    #[test]
+    fn ui_command_exposes_and_runs_file_new_window() {
+        let launched = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&launched);
+        let mut app = crate::PdfCraftApp::new();
+        app.new_window_launcher = Some(std::sync::Arc::new(move |req| {
+            sink.lock().unwrap().push(req.clone());
+            Ok(())
+        }));
+        let commands = app.commands();
+        let listed =
+            commands["commands"].as_array().unwrap().iter().find(|c| c["id"] == "file.new_window").expect("ui.commands lists file.new_window");
+        assert_eq!(listed["enabled"], true);
+        let reply = app.command("file.new_window").expect("ui.command runs file.new_window");
+        assert_eq!(reply["ran"], "file.new_window");
+        assert_eq!(launched.lock().unwrap().as_slice(), &[crate::new_window::NewWindowRequest::default()]);
+    }
+
     /// Every dialog or prompt that holds the window is named in `ui.state`, so a measuring agent
     /// whose wheel steps went to one can tell; the full-screen question too, which does not
     /// count as modal. A script's question needs a running script and is left to the shared list

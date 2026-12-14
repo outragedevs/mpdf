@@ -1,6 +1,22 @@
 //! PDF-tab actions. Closed history contains paths only, never bytes or passwords.
 use pdfcraft_engine::DocId;
 
+/// How long the parent waits for a newly spawned child window to confirm it opened the moved file
+/// before abandoning the close and keeping the source tab open.
+const PENDING_WINDOW_MOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Gentle poll cadence while waiting for a child window's open confirmation.
+const PENDING_WINDOW_MOVE_POLL: std::time::Duration = std::time::Duration::from_millis(120);
+
+/// A source tab waiting for a newly spawned child window to confirm that the file opened before
+/// closing it here (so a missing file, read error, or cancelled password prompt never loses work).
+pub(crate) struct PendingWindowMove {
+    tab_key: u64,
+    doc_id: DocId,
+    ack_name: String,
+    store: crate::RecoveryStore,
+    started: std::time::Instant,
+}
+
 pub(crate) enum Action {
     /// Close a tab, by its view key (`DocView::view_key`: split view can show one document in two
     /// tabs).
@@ -65,10 +81,72 @@ impl crate::PdfCraftApp {
         }
     }
 
+    /// Record the one-shot `--open-ack` confirmation marker that this child window must update
+    /// once its startup document opens or fails.
+    pub fn set_open_ack(&mut self, store: crate::RecoveryStore, name: String) {
+        if crate::RecoveryStore::is_open_ack_name(&name) {
+            self.open_ack = Some((store, name));
+        }
+    }
+
+    /// Complete the one-shot `--open-ack` confirmation marker once (subsequent calls are no-ops).
+    pub(crate) fn complete_open_ack(&mut self, opened: bool) {
+        if let Some((store, name)) = self.open_ack.take() {
+            store.write_open_ack(&name, opened);
+        }
+    }
+
+    /// Poll child windows that are opening tabs moved from this window; close a source tab only
+    /// after its child confirms the file opened and the tab still has no unsaved work.
+    pub(crate) fn poll_pending_window_moves(&mut self, ctx: &egui::Context) {
+        if self.pending_window_moves.is_empty() {
+            return;
+        }
+        let mut to_close = Vec::new();
+        let mut still_pending = false;
+        self.pending_window_moves.retain(|pending| match pending.store.poll_open_ack(&pending.ack_name) {
+            crate::OpenAckState::Opened => {
+                to_close.push((pending.tab_key, pending.doc_id));
+                false
+            }
+            crate::OpenAckState::Failed => false,
+            crate::OpenAckState::Pending => {
+                if pending.started.elapsed() >= PENDING_WINDOW_MOVE_TIMEOUT {
+                    pending.store.remove_open_ack(&pending.ack_name);
+                    false
+                } else {
+                    still_pending = true;
+                    true
+                }
+            }
+        });
+        for (tab_key, doc_id) in to_close {
+            if self.views.len() > 1
+                && let Some(index) = self.tab_with_key(tab_key)
+                && self.views.get(index).is_some_and(|v| v.id == doc_id)
+                && !self.document_has_unsaved_work(doc_id)
+                && self.texts_lost_with(index).is_empty()
+            {
+                self.close_tab(index);
+            }
+        }
+        if still_pending {
+            ctx.request_repaint_after(PENDING_WINDOW_MOVE_POLL);
+        }
+    }
+
+    /// Remove any unconsumed open-confirmation markers when this window exits.
+    pub(crate) fn cleanup_pending_window_moves(&mut self) {
+        for pending in self.pending_window_moves.drain(..) {
+            pending.store.remove_open_ack(&pending.ack_name);
+        }
+    }
+
     /// Open tab `index` in a new window at optional `position` (logical screen points).
-    /// When other tabs remain in this window and the launch succeeds, the tab is moved out
-    /// (closed here); when it is the only tab, this window keeps its view open as well.
-    /// Returns `true` when the new window was launched.
+    /// When other tabs remain in this window and a recovery store is available to confirm the
+    /// child opened the file, the source tab stays open until the child confirms success and is
+    /// then closed automatically. When it is the only tab (or no confirmation channel exists),
+    /// this window keeps its view open. Returns `true` when the new window was launched.
     pub fn open_tab_in_new_window(&mut self, index: usize, position: Option<egui::Pos2>) -> bool {
         let Some(view) = self.views.get(index) else { return false };
         let (tab_key, id, page, zoom_percent) = (
@@ -86,14 +164,26 @@ impl crate::PdfCraftApp {
             self.notify_tr("Save the document first to open it in a new window.");
             return false;
         }
-        let request = crate::new_window::NewWindowRequest { path: Some(path), page: Some(page), zoom_percent, position };
+        let ack_store = (self.views.len() > 1).then(|| self.recovery.clone().or_else(|| self.restart_store.clone())).flatten();
+        let ack_name = ack_store.as_ref().and_then(|store| match store.create_open_ack() {
+            Ok(name) => Some(name),
+            Err(e) => {
+                log::warn!("couldn't create open confirmation marker: {e}");
+                None
+            }
+        });
+        let request = crate::new_window::NewWindowRequest { path: Some(path), page: Some(page), zoom_percent, position, open_ack: ack_name.clone() };
         if !self.open_new_window(request) {
+            if let (Some(store), Some(name)) = (ack_store, ack_name) {
+                store.remove_open_ack(&name);
+            }
             return false;
         }
-        if let Some(current_index) = self.tab_with_key(tab_key)
-            && self.views.len() > 1
-        {
-            self.close_tab(current_index);
+        if let (Some(store), Some(name)) = (ack_store, ack_name) {
+            self.pending_window_moves.push(PendingWindowMove { tab_key, doc_id: id, ack_name: name, store, started: std::time::Instant::now() });
+            if let Some(ctx) = &self.ctx {
+                ctx.request_repaint_after(PENDING_WINDOW_MOVE_POLL);
+            }
         }
         true
     }
@@ -332,11 +422,15 @@ mod tests {
     }
 
     #[test]
-    fn open_in_new_window_moves_tab_when_others_remain_and_keeps_single_tab() {
+    fn open_in_new_window_waits_for_child_confirmation_before_closing_source_tab() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("pdfcraft-open-ack-{}-{nonce}", std::process::id()));
+        let store = crate::RecoveryStore::new(&dir);
         let launched = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = std::sync::Arc::clone(&launched);
         let mut app = crate::PdfCraftApp::new();
         app.set_option("language", "en").unwrap();
+        app.enable_recovery(store.clone());
         app.new_window_launcher = Some(std::sync::Arc::new(move |req| {
             sink.lock().unwrap().push(req.clone());
             Ok(())
@@ -347,31 +441,60 @@ mod tests {
         assert_eq!(launched.lock().unwrap().as_slice(), &[crate::new_window::NewWindowRequest::default()]);
         launched.lock().unwrap().clear();
 
-        // Two saved tabs: moving the first passes its page/zoom/position and closes it here.
+        // Two saved tabs: moving the first passes its page/zoom/position and keeps the tab until
+        // the child confirms the document opened.
         let two_page = pdfcraft_engine::Session::new().create_blank(595.0, 842.0, 3).unwrap();
         app.open_bytes("first.pdf", Some("/tmp/first.pdf".into()), two_page.to_vec()).unwrap();
         app.open_bytes("second.pdf", Some("/tmp/second.pdf".into()), two_page.to_vec()).unwrap();
         app.views[0].go_to_page(2);
         app.views[0].set_zoom(1.5);
         assert!(app.open_tab_in_new_window(0, Some(egui::pos2(300.0, 120.0))));
+        assert_eq!(app.views.len(), 2, "source tab stays open while child open is pending");
+        let req = launched.lock().unwrap().remove(0);
+        assert_eq!(req.path.as_deref(), Some("/tmp/first.pdf"));
+        assert_eq!(req.page, Some(3));
+        assert_eq!(req.zoom_percent, Some(150));
+        assert_eq!(req.position, Some(egui::pos2(300.0, 120.0)));
+        let ack = req.open_ack.expect("multi-tab move creates an open confirmation marker");
+
+        // Still pending: polling keeps the tab open.
+        let ctx = egui::Context::default();
+        app.poll_pending_window_moves(&ctx);
+        assert_eq!(app.views.len(), 2);
+
+        // Child confirms open: polling closes the source tab.
+        store.write_open_ack(&ack, true);
+        app.poll_pending_window_moves(&ctx);
         assert_eq!(app.views.len(), 1);
         assert_eq!(app.session.get(app.views[0].id).unwrap().name, "second.pdf");
-        assert_eq!(
-            launched.lock().unwrap().as_slice(),
-            &[crate::new_window::NewWindowRequest {
-                path: Some("/tmp/first.pdf".into()),
-                page: Some(3),
-                zoom_percent: Some(150),
-                position: Some(egui::pos2(300.0, 120.0)),
-            }]
-        );
-        launched.lock().unwrap().clear();
 
-        // Single remaining tab: launches the new window without leaving this window empty.
+        // If the child reports a failure (e.g., file moved or password cancelled), source tab stays.
+        app.open_bytes("third.pdf", Some("/tmp/third.pdf".into()), two_page.to_vec()).unwrap();
+        assert!(app.open_tab_in_new_window(1, None));
+        let fail_ack = launched.lock().unwrap().remove(0).open_ack.unwrap();
+        store.write_open_ack(&fail_ack, false);
+        app.poll_pending_window_moves(&ctx);
+        assert_eq!(app.views.len(), 2, "failed child open preserves the source tab");
+
+        // If the user edits the source tab before confirmation arrives, keep it even on ok.
+        let third_id = app.views[1].id;
+        assert!(app.open_tab_in_new_window(1, None));
+        let edited_ack = launched.lock().unwrap().remove(0).open_ack.unwrap();
+        app.session.apply(third_id, pdfcraft_engine::Edit::InsertBlankPage { at: 0, width: 300.0, height: 400.0 }).unwrap();
+        store.write_open_ack(&edited_ack, true);
+        app.poll_pending_window_moves(&ctx);
+        assert_eq!(app.views.len(), 2, "source tab edited while pending is never discarded");
+
+        // Single remaining tab: launches the new window without requesting a move close.
+        app.close_tab(1);
         assert!(app.open_tab_in_new_window(0, None));
         assert_eq!(app.views.len(), 1);
-        assert_eq!(launched.lock().unwrap().len(), 1);
-        assert_eq!(launched.lock().unwrap()[0].path.as_deref(), Some("/tmp/second.pdf"));
+        let single_req = launched.lock().unwrap().remove(0);
+        assert_eq!(single_req.path.as_deref(), Some("/tmp/second.pdf"));
+        assert!(single_req.open_ack.is_none());
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -437,13 +560,21 @@ mod ui_tests {
 
     #[test]
     fn tab_context_menu_opens_tab_in_new_window() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("pdfcraft-tab-ui-ack-{}-{nonce}", std::process::id()));
+        let store = crate::RecoveryStore::new(&dir);
+        let ack_store = store.clone();
         let launched = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = std::sync::Arc::clone(&launched);
         let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_| {
             let mut app = PdfCraftApp::new();
             app.set_option("language", "en").unwrap();
+            app.enable_recovery(store.clone());
             app.new_window_launcher = Some(std::sync::Arc::new(move |req| {
                 sink.lock().unwrap().push(req.clone());
+                if let Some(ack) = &req.open_ack {
+                    ack_store.write_open_ack(ack, true);
+                }
                 Ok(())
             }));
             app.open_bytes("first.pdf", Some("/tmp/first.pdf".into()), include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap();
@@ -461,5 +592,9 @@ mod ui_tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].path.as_deref(), Some("/tmp/first.pdf"));
         assert_eq!(calls[0].page, Some(1));
+        assert!(calls[0].open_ack.is_some());
+        drop(calls);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -95,6 +95,8 @@ pub(crate) struct Setup<'a> {
     pub viewport: ViewportBuilder,
     /// `app.ron`; without one nothing is saved.
     pub settings_file: Option<PathBuf>,
+    /// Secondary windows read `app.ron` once on startup and never write back to it.
+    pub read_only_settings: bool,
     /// As `NativeOptions::clipboard_shortcuts`, so copy and paste keys behave as on eframe's path.
     pub clipboard_shortcuts: bool,
     /// The least time from one frame to the next.
@@ -665,6 +667,7 @@ struct Running<'a> {
     /// The `Frame` the app's methods are handed; mPDF reads nothing from it.
     frame: eframe::Frame,
     store: Option<FileStore>,
+    read_only_settings: bool,
     info: ViewportInfo,
     /// The window as egui last described it, to tell what a new description changes.
     builder: ViewportBuilder,
@@ -725,8 +728,19 @@ fn open_window(ctx: &egui::Context, event_loop: &ActiveEventLoop, builder: &View
 
 impl<'a> Running<'a> {
     fn start(setup: Setup<'a>, event_loop: &ActiveEventLoop, proxy: &EventLoopProxy<UserEvent>) -> Result<Self, Failed<'a>> {
-        let Setup { viewport, settings_file, clipboard_shortcuts, frame_interval: _, max_fps: _, app_creator, window_created, fault, remote } = setup;
-        let store = settings_file.map(FileStore::open);
+        let Setup {
+            viewport,
+            settings_file,
+            read_only_settings,
+            clipboard_shortcuts,
+            frame_interval: _,
+            max_fps: _,
+            app_creator,
+            window_created,
+            fault,
+            remote,
+        } = setup;
+        let store = settings_file.map(|path| if read_only_settings { FileStore::open_read_only(path) } else { FileStore::open(path) });
         let stored = store.as_ref().map(|store| store as &dyn eframe::Storage);
 
         let ctx = egui::Context::default();
@@ -743,6 +757,7 @@ impl<'a> Running<'a> {
         let mut restored: Option<WindowSettings> = if explicit_pos.is_some() { None } else { stored.and_then(|s| eframe::get_value(s, WINDOW_KEY)) };
         let largest = largest_monitor(zoom, event_loop);
         let mut builder = viewport;
+        let mut explicit_phys_pos: Option<(i32, i32)> = None;
         if let Some(settings) = &mut restored {
             settings.clamp_size_to_sane_values(largest);
             settings.clamp_position_to_monitors(zoom, event_loop);
@@ -752,16 +767,21 @@ impl<'a> Running<'a> {
                 builder = builder.with_inner_size(size.min(largest));
             }
             if let Some(pos) = explicit_pos {
-                let monitors: Vec<egui::Rect> = event_loop
+                let monitors: Vec<crate::startup::MonitorInfo> = event_loop
                     .available_monitors()
                     .map(|m| {
-                        let scale = f64::from(zoom) * m.scale_factor();
-                        let origin = m.position().to_logical::<f32>(scale);
-                        let size = m.size().to_logical::<f32>(scale);
-                        egui::Rect::from_min_size(egui::pos2(origin.x, origin.y), egui::vec2(size.width, size.height))
+                        let origin = m.position();
+                        let size = m.size();
+                        crate::startup::MonitorInfo {
+                            origin_px: (origin.x, origin.y),
+                            size_px: (size.width, size.height),
+                            scale: f64::from(zoom) * m.scale_factor(),
+                        }
                     })
                     .collect();
-                builder = builder.with_position(crate::startup::clamp_position_to_monitors(pos, &monitors));
+                let (logical, phys) = crate::startup::place_on_monitors(pos, &monitors);
+                builder = builder.with_position(logical);
+                explicit_phys_pos = phys;
             }
         }
         // Hidden until the first frame is painted, so the window never shows up blank, and so a
@@ -771,7 +791,11 @@ impl<'a> Running<'a> {
             Ok(opened) => opened,
             Err(reason) => return Err(Failed::BeforeApp { reason, app_creator }),
         };
-        if let Some(settings) = &restored {
+        if let Some((px, py)) = explicit_phys_pos {
+            // Apply exact physical coordinates using the destination monitor's DPI scale while the
+            // window is still hidden so mixed-DPI monitors land where requested.
+            window.set_outer_position(winit::dpi::PhysicalPosition::new(px, py));
+        } else if let Some(settings) = &restored {
             settings.initialize_window(&window);
         }
 
@@ -838,6 +862,7 @@ impl<'a> Running<'a> {
             app,
             frame: eframe::Frame::_new_kittest(),
             store,
+            read_only_settings,
             info,
             builder,
             actions: Vec::new(),
@@ -1163,6 +1188,9 @@ impl<'a> Running<'a> {
 
     fn save(&mut self) {
         self.last_save = Instant::now();
+        if self.read_only_settings {
+            return;
+        }
         let Some(store) = self.store.as_mut() else { return };
         // A window never shown is at the size it was created with: the saved one stays.
         if saves_geometry(self.shown) {

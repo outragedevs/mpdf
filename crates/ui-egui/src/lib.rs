@@ -75,7 +75,7 @@ pub use editing::download_mime_type;
 pub const MIN_WINDOW_SIZE: [f32; 2] = [480.0, 520.0];
 pub use editing::{CloseRequest, SaveTarget};
 pub use files::{ExtractDraft, FilePurpose, FileRequest, RotateDraft, SplitDraft, SplitMode, SplitPlan};
-pub use recovery::{AUTOSAVE_SECS, RecoveryMeta, RecoveryStore};
+pub use recovery::{AUTOSAVE_SECS, OpenAckState, RecoveryMeta, RecoveryStore};
 use theme::{ThemeKind, ThemePreference};
 
 mod app;
@@ -575,6 +575,18 @@ pub struct PdfCraftApp {
     pub os_events: Option<OsEventsFn>,
     /// Spawns a new independent window (the desktop app sets it; tests inject a mock).
     pub new_window_launcher: Option<new_window::NewWindowLauncher>,
+    /// Secondary windows (`--new-window`) inherit settings on startup without writing back over
+    /// the primary window's `app.ron` or session list.
+    pub read_only_settings: bool,
+    /// Explicit starting window position (`--window-pos`) to apply once on the first frame for
+    /// backends whose persisted window geometry may otherwise override `ViewportBuilder::position`.
+    pub initial_window_pos: Option<egui::Pos2>,
+    /// Tabs moved to a newly spawned window, waiting for that child process to confirm the file
+    /// opened before closing the source tab here.
+    pub(crate) pending_window_moves: Vec<tab_context::PendingWindowMove>,
+    /// One-shot confirmation marker (`--open-ack`) this child window writes once its startup
+    /// document opens or fails.
+    pub(crate) open_ack: Option<(RecoveryStore, String)>,
     /// A pending "save changes?" question (closing a dirty tab or quitting).
     pub close_request: Option<CloseRequest>,
     /// The button of the "save changes?" question the keyboard has chosen; Save when it opens.

@@ -342,6 +342,21 @@ const RESTART_FILES_END: &str = ".list";
 /// longer is not one of ours.
 const MAX_RESTART_FILES_BYTES: u64 = 1 << 20;
 
+const OPEN_ACK_START: &str = "open-ack-";
+const OPEN_ACK_END: &str = ".txt";
+const MAX_OPEN_ACK_BYTES: u64 = 64;
+
+/// Status of a one-shot open confirmation between a parent window and a newly spawned child.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenAckState {
+    /// The child has not yet confirmed whether the file opened.
+    Pending,
+    /// The child opened the file successfully; the ack file has been removed.
+    Opened,
+    /// The child failed or cancelled opening; the ack file has been removed.
+    Failed,
+}
+
 /// Whether `name` is one [`RecoveryStore::write_restart_files`] could have given: a plain file name
 /// in the recovery folder, so a name from the command line never reads or removes another file.
 fn is_restart_list_name(name: &str) -> bool {
@@ -396,6 +411,88 @@ impl RecoveryStore {
             log::warn!("the files to open after a restart couldn't be read: {e}");
             Vec::new()
         })
+    }
+
+    /// Whether `name` is a valid plain filename created by [`Self::create_open_ack`].
+    pub fn is_open_ack_name(name: &str) -> bool {
+        name.strip_prefix(OPEN_ACK_START)
+            .and_then(|rest| rest.strip_suffix(OPEN_ACK_END))
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    }
+
+    /// Create a one-shot confirmation marker in the private recovery folder for a child window
+    /// that is about to open a tab moved from this window.
+    pub fn create_open_ack(&self) -> std::io::Result<String> {
+        self.create_dir()?;
+        let id = format!("{}-{}-{}", now_secs(), std::process::id(), CLAIMS.fetch_add(1, Ordering::Relaxed));
+        let name = format!("{OPEN_ACK_START}{id}{OPEN_ACK_END}");
+        let path = self.dir.join(&name);
+        crate::editing::write_atomically(&path.to_string_lossy(), b"pending")?;
+        Ok(name)
+    }
+
+    /// Record whether the child window opened its document (`ok`) in the one-shot marker `name`.
+    pub fn write_open_ack(&self, name: &str, ok: bool) {
+        if !Self::is_open_ack_name(name) {
+            return;
+        }
+        let path = self.dir.join(name);
+        // Only update an existing regular marker file created by the parent.
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { return };
+        if !meta.is_file() {
+            return;
+        }
+        let body: &[u8] = if ok { b"ok" } else { b"err" };
+        if let Err(e) = crate::editing::write_atomically(&path.to_string_lossy(), body) {
+            log::warn!("couldn't write open confirmation {name}: {e}");
+        }
+    }
+
+    /// Poll a one-shot confirmation marker written by [`Self::write_open_ack`]. Removes the marker
+    /// once it reaches [`OpenAckState::Opened`] or [`OpenAckState::Failed`].
+    pub fn poll_open_ack(&self, name: &str) -> OpenAckState {
+        use std::io::Read;
+        if !Self::is_open_ack_name(name) {
+            return OpenAckState::Failed;
+        }
+        let path = self.dir.join(name);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return OpenAckState::Failed;
+        };
+        if !meta.is_file() || meta.len() > MAX_OPEN_ACK_BYTES {
+            let _ = std::fs::remove_file(&path);
+            return OpenAckState::Failed;
+        }
+        let mut buf = String::new();
+        let Ok(_) = File::open(&path).and_then(|f| f.take(MAX_OPEN_ACK_BYTES).read_to_string(&mut buf)) else {
+            return OpenAckState::Pending;
+        };
+        match buf.trim() {
+            "ok" => {
+                let _ = std::fs::remove_file(&path);
+                OpenAckState::Opened
+            }
+            "err" => {
+                let _ = std::fs::remove_file(&path);
+                OpenAckState::Failed
+            }
+            "pending" => OpenAckState::Pending,
+            _ => {
+                let _ = std::fs::remove_file(&path);
+                OpenAckState::Failed
+            }
+        }
+    }
+
+    /// Remove an unconsumed confirmation marker (on spawn failure, timeout or exit).
+    pub fn remove_open_ack(&self, name: &str) {
+        if !Self::is_open_ack_name(name) {
+            return;
+        }
+        let path = self.dir.join(name);
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 

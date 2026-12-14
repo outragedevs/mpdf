@@ -234,6 +234,7 @@ fn main() -> eframe::Result {
         save_fixed,
         new_window,
         window_pos,
+        open_ack,
         two_paged,
         ..
     } = startup;
@@ -283,6 +284,7 @@ fn main() -> eframe::Result {
         save_fixed,
         new_window,
         window_pos,
+        open_ack,
         integrated,
         two_paged,
         reduced_effects,
@@ -332,10 +334,11 @@ fn main() -> eframe::Result {
             }
         };
     }
+    let secondary_window = launch.secondary_window();
     let first = if choice == RendererChoice::Gl { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu };
     let result = eframe::run_native(
         pdfcraft_ui_egui::i18n::product_name(),
-        native_options(launch.integrated, first, launch.dithering, partial_repaint(launch.reduced_effects), launch.window_pos),
+        native_options(launch.integrated, first, launch.dithering, partial_repaint(launch.reduced_effects), launch.window_pos, secondary_window),
         app_creator(
             launch.clone(),
             Rc::clone(&started),
@@ -359,6 +362,7 @@ fn main() -> eframe::Result {
                     launch.dithering,
                     partial_repaint(launch.reduced_effects),
                     launch.window_pos,
+                    secondary_window,
                 ),
                 app_creator(
                     launch,
@@ -496,12 +500,23 @@ fn run_in_software(
     use winit::platform::run_on_demand::EventLoopExtRunOnDemand as _;
     let name = pdfcraft_ui_egui::i18n::product_name();
     let mut event_loop = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build()?;
-    let options =
-        || native_options(launch.integrated, eframe::Renderer::Wgpu, launch.dithering, partial_repaint(launch.reduced_effects), launch.window_pos);
+    let secondary_window = launch.secondary_window();
+    let options = || {
+        native_options(
+            launch.integrated,
+            eframe::Renderer::Wgpu,
+            launch.dithering,
+            partial_repaint(launch.reduced_effects),
+            launch.window_pos,
+            secondary_window,
+        )
+    };
     let eframe::NativeOptions { viewport, persistence_path, clipboard_shortcuts, .. } = options();
+    let settings_file = persistence_path.or_else(|| secondary_window.then(|| settings_dir().map(|d| d.join("app.ron"))).flatten());
     let setup = soft::runner::Setup {
         viewport,
-        settings_file: persistence_path,
+        settings_file,
+        read_only_settings: secondary_window,
         clipboard_shortcuts,
         // Explicit PDFCRAFT_MAX_FPS wins; otherwise remote sessions pace at ~30 fps and local at 60 fps.
         frame_interval: soft::pacing::frame_interval(machine.shown_remotely(), launch.max_fps),
@@ -642,11 +657,10 @@ fn start_diagnostics(logger: &logging::AppLogger, logs: Option<&std::path::Path>
     }
 }
 
-/// The app's saved settings, read before eframe opens them (which is after the renderer
-/// started). `None` when there are none or they can't be read; eframe logs that itself.
-fn saved_settings() -> Option<serde_json::Value> {
+/// The app's saved JSON string in `app.ron`, read directly when a secondary window runs without
+/// writable eframe persistence so it still inherits theme, language, layout and stamps.
+fn saved_app_json() -> Option<String> {
     use std::io::Read;
-    // Far more than any settings file; a larger one isn't read here (eframe still opens it).
     const MAX_BYTES: u64 = 16 * 1024 * 1024;
     let file = std::fs::File::open(settings_dir()?.join("app.ron")).ok()?;
     let mut text = String::new();
@@ -654,14 +668,27 @@ fn saved_settings() -> Option<serde_json::Value> {
     if text.len() as u64 > MAX_BYTES {
         return None;
     }
-    settings_in(&text)
+    app_json_in(&text)
+}
+
+/// The app's saved settings, read before eframe opens them (which is after the renderer
+/// started). `None` when there are none or they can't be read; eframe logs that itself.
+fn saved_settings() -> Option<serde_json::Value> {
+    saved_app_json().and_then(|json| serde_json::from_str(&json).ok())
+}
+
+/// The app's JSON string in the text of `app.ron`: eframe's RON map from key to string, where they
+/// are the JSON under the app's storage key ([`PdfCraftApp::persist`]).
+fn app_json_in(app_ron: &str) -> Option<String> {
+    let entries: std::collections::HashMap<String, String> = ron::from_str(app_ron).ok()?;
+    entries.get("pdfcraft").or_else(|| entries.get(LEGACY_STORAGE_KEY)).cloned()
 }
 
 /// The app's settings in the text of `app.ron`: eframe's RON map from key to string, where they
 /// are the JSON under the app's storage key ([`PdfCraftApp::persist`]).
+#[cfg(test)]
 fn settings_in(app_ron: &str) -> Option<serde_json::Value> {
-    let entries: std::collections::HashMap<String, String> = ron::from_str(app_ron).ok()?;
-    serde_json::from_str(entries.get("pdfcraft").or_else(|| entries.get(LEGACY_STORAGE_KEY))?).ok()
+    serde_json::from_str(&app_json_in(app_ron)?).ok()
 }
 
 /// Whether a failed run should be retried with OpenGL: only when wgpu was tried first by choice of
@@ -677,6 +704,7 @@ fn native_options(
     dithering: bool,
     partial_repaint: eframe::egui_wgpu::PartialRepaint,
     window_pos: Option<egui::Pos2>,
+    secondary_window: bool,
 ) -> eframe::NativeOptions {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(pdfcraft_ui_egui::i18n::product_name())
@@ -702,9 +730,18 @@ fn native_options(
     if integrated {
         viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
     }
-    let persistence_path = settings_dir().map(|d| d.join("app.ron"));
+    // Secondary windows (`--new-window` without `--restart-files`) never write back to `app.ron`
+    // so two windows cannot clobber each other's preferences or saved session list, and eframe
+    // does not restore the primary window's geometry over `--window-pos`.
+    let persistence_path = (!secondary_window).then(|| settings_dir().map(|d| d.join("app.ron"))).flatten();
     // Set explicitly, so the renderer never depends on which one eframe defaults to.
-    let mut native = eframe::NativeOptions { viewport, persistence_path, persist_window: window_pos.is_none(), renderer, ..Default::default() };
+    let mut native = eframe::NativeOptions {
+        viewport,
+        persistence_path,
+        persist_window: window_pos.is_none() && !secondary_window,
+        renderer,
+        ..Default::default()
+    };
     // mPDF draws its interface with embedded faces only; eframe's provider would read every
     // installed face, including proprietary ones, into every UI pass.
     native.system_font_fallback = false;
@@ -737,6 +774,8 @@ struct Launch {
     new_window: bool,
     /// `--window-pos X,Y`: explicit starting position in logical points.
     window_pos: Option<egui::Pos2>,
+    /// `--open-ack <name>`: one-shot open confirmation marker in the recovery folder.
+    open_ack: Option<String>,
     integrated: bool,
     two_paged: bool,
     /// `PDFCRAFT_REDUCED_EFFECTS`.
@@ -757,6 +796,15 @@ struct Launch {
     /// The diagnostics line saying why the CPU painter draws ([`software_renderer_line`]), or
     /// `None` when it doesn't ([`draws_in_software`]).
     software: Option<String>,
+}
+
+impl Launch {
+    /// Whether this run is a deliberate secondary window (`--new-window` without a wgpu restart's
+    /// `--restart-files`): reads settings on startup without overwriting `app.ron` or duplicating
+    /// the last session's tabs.
+    fn secondary_window(&self) -> bool {
+        self.new_window && self.restart_files.is_none()
+    }
 }
 
 /// Decode `png` as a [`winit::window::Icon`] for the Windows taskbar and Alt+Tab (`ICON_BIG`).
@@ -807,6 +855,7 @@ fn app_creator<'a>(
     instance: Option<&'a single_instance::Server>,
     #[cfg(target_os = "macos")] apple_events: &'a apple_events::AppleEvents,
 ) -> eframe::AppCreator<'a> {
+    let secondary_window = launch.secondary_window();
     let Launch {
         files,
         options,
@@ -816,8 +865,9 @@ fn app_creator<'a>(
         combine,
         print,
         save_fixed,
-        new_window,
-        window_pos: _,
+        new_window: _,
+        window_pos,
+        open_ack,
         integrated,
         two_paged,
         reduced_effects,
@@ -846,8 +896,16 @@ fn app_creator<'a>(
         }
         // The system's reopen-windows choice (macOS) starts the preference; a saved choice replaces it.
         app.reopen_last_session = reopen::system_default();
-        if let Some(json) = cc.storage.and_then(|s| s.get_string("pdfcraft").or_else(|| s.get_string(LEGACY_STORAGE_KEY))) {
+        if let Some(json) = cc
+            .storage
+            .and_then(|s| s.get_string("pdfcraft").or_else(|| s.get_string(LEGACY_STORAGE_KEY)))
+            .or_else(|| secondary_window.then(saved_app_json).flatten())
+        {
             app.restore(&json);
+        }
+        app.read_only_settings = secondary_window;
+        if software.is_none() {
+            app.initial_window_pos = window_pos;
         }
         app.window_state = pdfcraft_ui_egui::window_state::WindowState::started_with(cc.storage);
         app.integrated_titlebar = integrated;
@@ -883,7 +941,11 @@ fn app_creator<'a>(
         }
         // Autosave unsaved changes; offer to recover documents a crashed session left behind.
         if let Some(dir) = pdfcraft_ui_egui::RecoveryStore::default_dir() {
-            app.enable_recovery(pdfcraft_ui_egui::RecoveryStore::new(dir));
+            let store = pdfcraft_ui_egui::RecoveryStore::new(dir);
+            if let Some(ack) = open_ack {
+                app.set_open_ack(store.clone(), ack);
+            }
+            app.enable_recovery(store);
         }
         if let Some(state) = &cc.wgpu_render_state {
             let adapter = state.adapter.get_info();
@@ -922,7 +984,7 @@ fn app_creator<'a>(
         let defer_layout = two_paged && !files.is_empty() && !create_images;
         // A deliberate `--new-window` starts clean rather than duplicating every tab from the
         // previous session (a wgpu restart still uses `--restart-files` and keeps its tabs).
-        let reopen_session = !new_window || restart_files.is_some();
+        let reopen_session = !secondary_window;
         // The saved documents a restart on wgpu left to open (`relaunch_command`): opened as
         // files named on the command line are, before them.
         let restarted = restart_files.map(|list| app.take_restart_files(&list)).unwrap_or_default();

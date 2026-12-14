@@ -33,6 +33,13 @@ impl FileStore {
         Self::open_keeping(path, |from, to| std::fs::copy(from, to).map(drop))
     }
 
+    /// Read `path` for a secondary window without ever writing back to it or copying unreadable
+    /// files aside, so two windows never overwrite each other's preferences or session list.
+    pub(crate) fn open_read_only(path: PathBuf) -> Self {
+        let values = read_settled(&path, READ_ATTEMPTS, READ_RETRY).unwrap_or_default();
+        Self { path, values, dirty: false, writing: None, read_only: true }
+    }
+
     /// As [`Self::open`], with `keep` copying an unreadable file aside.
     fn open_keeping(path: PathBuf, keep: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> Self {
         let mut read_only = false;
@@ -284,6 +291,27 @@ mod tests {
         save(&mut store);
         assert_eq!(FileStore::open(path).get_string("pdfcraft").as_deref(), Some("x"));
         assert_eq!(std::fs::read_to_string(&planted).ok().as_deref(), Some("planted"), "the planted file is left alone");
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn read_only_store_reads_existing_settings_and_never_writes_back() {
+        let folder = std::env::temp_dir().join(format!("mpdf-soft-store-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let path = folder.join("app.ron");
+        {
+            let mut writer = FileStore::open(path.clone());
+            writer.set_string("pdfcraft", r#"{"theme":"dark"}"#.to_owned());
+            save(&mut writer);
+        }
+        let original = std::fs::read_to_string(&path).expect("saved settings");
+        {
+            let mut ro = FileStore::open_read_only(path.clone());
+            assert_eq!(ro.get_string("pdfcraft").as_deref(), Some(r#"{"theme":"dark"}"#));
+            ro.set_string("pdfcraft", r#"{"theme":"light"}"#.to_owned());
+            save(&mut ro);
+        }
+        assert_eq!(std::fs::read_to_string(&path).expect("after ro drop"), original);
         let _ = std::fs::remove_dir_all(folder);
     }
 }

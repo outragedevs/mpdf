@@ -295,15 +295,19 @@ impl PdfCraftApp {
         match kind {
             open_worker::ResultKind::ReadFailed(reason) => {
                 self.notify_fmt("Couldn't read {name}: {e}", &[("name", &pending.name), ("e", &reason)]);
+                self.complete_open_ack(false);
             }
             open_worker::ResultKind::RemoteFailed(reason) => {
                 self.notify_fmt("Couldn't follow linked PDF: {reason}", &[("reason", &reason)]);
+                self.complete_open_ack(false);
             }
             open_worker::ResultKind::RecoveryFailed(reason) => {
                 self.notify_fmt("Couldn't recover {name}: {e}", &[("name", &pending.name), ("e", &reason)]);
+                self.complete_open_ack(false);
             }
             open_worker::ResultKind::Failed(reason) => {
                 self.notify_fmt("Couldn't open {name}: {reason}", &[("name", &pending.name), ("reason", &reason)]);
+                self.complete_open_ack(false);
             }
             open_worker::ResultKind::Conversion(bytes, kind) => match self.open_converted_as(&pending.name, &bytes, kind) {
                 Ok(()) => {
@@ -316,17 +320,22 @@ impl PdfCraftApp {
                     if !pending.launch_options.is_empty() {
                         self.apply_doc_options(&pending.launch_options);
                     }
+                    self.complete_open_ack(true);
                     if let Some(command) = pending.then {
                         self.execute(command);
                     }
                 }
-                Err(error) => self.notify_fmt("Couldn't open {name}: {e}", &[("name", &pending.name), ("e", &error)]),
+                Err(error) => {
+                    self.notify_fmt("Couldn't open {name}: {e}", &[("name", &pending.name), ("e", &error)]);
+                    self.complete_open_ack(false);
+                }
             },
             // Refused as `open_converted` refuses it, from the worker's answer alone.
             open_worker::ResultKind::Removed(format) => {
                 // The format alone: a file name is the user's, and stays out of the log.
                 log::info!("an opened file was refused as a removed format ({format:?})");
                 self.notify_fmt("Couldn't open {name}: {e}", &[("name", &pending.name), ("e", crate::app::unconvertible_reason())]);
+                self.complete_open_ack(false);
             }
             open_worker::ResultKind::Prepared { bytes, result } => match *result {
                 Ok(prepared) => {
@@ -348,9 +357,13 @@ impl PdfCraftApp {
                             if let Some(meta) = &pending.recovered {
                                 self.finish_recovery(meta);
                             }
+                            self.complete_open_ack(true);
                             self.run_or_defer_doc_then(id, pending.launch_options, pending.then);
                         }
-                        Err(error) => self.notify_fmt("Couldn't open {name}: {e}", &[("name", &pending.name), ("e", &error)]),
+                        Err(error) => {
+                            self.notify_fmt("Couldn't open {name}: {e}", &[("name", &pending.name), ("e", &error)]);
+                            self.complete_open_ack(false);
+                        }
                     }
                 }
                 Err(error @ (pdfcraft_render::OpenError::NeedsPassword | pdfcraft_render::OpenError::WrongPassword)) => {
@@ -728,6 +741,7 @@ impl PdfCraftApp {
             if let Some(meta) = p.recovered.take() {
                 self.recoverable.push(meta);
             }
+            self.complete_open_ack(false);
             self.settle_launch_layout();
             return;
         };
@@ -764,7 +778,10 @@ impl PdfCraftApp {
         let opened = self.try_open(&p.name, p.path.take(), p.bytes.clone(), Some(&pw), p.activate);
         drop(pw);
         match opened {
-            Err(e) => self.notify_fmt("Couldn't open {name}: {e}", &[("name", &p.name), ("e", &e.to_string())]),
+            Err(e) => {
+                self.notify_fmt("Couldn't open {name}: {e}", &[("name", &p.name), ("e", &e.to_string())]);
+                self.complete_open_ack(false);
+            }
             // A recovered encrypted document is open once its prompt is gone.
             Ok(()) if self.password_prompt.is_none() => {
                 if let Some(path) = path_for_watch.as_deref()
@@ -788,6 +805,7 @@ impl PdfCraftApp {
                 if let Some(meta) = &p.recovered {
                     self.finish_recovery(meta);
                 }
+                self.complete_open_ack(true);
                 if let Some(doc) = self.views.last().map(|view| view.id) {
                     self.run_or_defer_doc_then(doc, std::mem::take(&mut p.launch_options), p.then);
                 }
@@ -995,6 +1013,7 @@ impl PdfCraftApp {
             if let Some(doc) = self.views.get(i).map(|view| view.id) {
                 self.run_or_defer_doc_then(doc, launch_options, then);
             }
+            self.complete_open_ack(true);
             return OpenOutcome::Focused;
         }
         let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
@@ -1013,6 +1032,7 @@ impl PdfCraftApp {
                     let previous_prompt = self.password_prompt.as_ref().map(|p| p.bytes.clone());
                     if let Err(error) = self.open_bytes(&name, Some(path.to_string()), bytes) {
                         self.notify_fmt("Couldn't open {name}: {e}", &[("name", &name), ("e", &error)]);
+                        self.complete_open_ack(false);
                         return OpenOutcome::Failed;
                     }
                     if let Some(prompt) = self.password_prompt.as_mut().filter(|p| {
@@ -1036,18 +1056,21 @@ impl PdfCraftApp {
                         if let Some(destination) = after_open {
                             self.apply_remote_destination(destination);
                         }
+                        self.complete_open_ack(true);
                         if let Some(doc) = self.views.last().map(|view| view.id) {
                             self.run_or_defer_doc_then(doc, launch_options, then);
                         }
                     } else {
                         // Open reported success but added no tab and raised no prompt; the
                         // control channel answers this as a failure to open.
+                        self.complete_open_ack(false);
                         return OpenOutcome::Failed;
                     }
                     OpenOutcome::Opened
                 }
                 Err(error) => {
                     self.notify_fmt("Couldn't read {name}: {e}", &[("name", &name), ("e", &error.to_string())]);
+                    self.complete_open_ack(false);
                     OpenOutcome::Failed
                 }
             }
@@ -1079,6 +1102,7 @@ impl PdfCraftApp {
                 }
                 Err(error) => {
                     self.notify_fmt("Couldn't open {name}: {e}", &[("name", &name), ("e", &error)]);
+                    self.complete_open_ack(false);
                     OpenOutcome::Failed
                 }
             }

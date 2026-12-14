@@ -21,6 +21,11 @@ pub(super) struct Arguments {
     /// the last saved position.
     pub window_pos: Option<egui::Pos2>,
     window_pos_error: Option<String>,
+    /// `--open-ack <name>`: one-shot confirmation marker in the recovery folder written once the
+    /// startup document opens or fails (so the launching window only closes its source tab after
+    /// this window confirms the open).
+    pub open_ack: Option<String>,
+    open_ack_error: Option<String>,
     pub two_paged: bool,
     pub version: bool,
     pub help: bool,
@@ -53,6 +58,9 @@ impl Arguments {
         if let Some(err) = &self.window_pos_error {
             return Some(err.clone());
         }
+        if let Some(err) = &self.open_ack_error {
+            return Some(err.clone());
+        }
         None
     }
 
@@ -76,6 +84,8 @@ impl Arguments {
         !self.new_window
             && self.window_pos.is_none()
             && self.window_pos_error.is_none()
+            && self.open_ack.is_none()
+            && self.open_ack_error.is_none()
             && !self.files.is_empty()
             && self.options.is_empty()
             && self.control_file.is_none()
@@ -120,6 +130,20 @@ impl Arguments {
                     log::warn!("{flag}: use --save-fixed without a value");
                 }
                 "--new-window" => parsed.new_window = true,
+                "--open-ack" => match args.next() {
+                    Some(name) if pdfcraft_ui_egui::RecoveryStore::is_open_ack_name(&name) => {
+                        parsed.open_ack = Some(name);
+                        parsed.open_ack_error = None;
+                    }
+                    Some(name) => {
+                        parsed.open_ack = None;
+                        parsed.open_ack_error = Some(format!("--open-ack {name:?}: invalid confirmation marker name"));
+                    }
+                    None => {
+                        parsed.open_ack = None;
+                        parsed.open_ack_error = Some("--open-ack requires a confirmation marker name".into());
+                    }
+                },
                 "--window-pos" => match args.next() {
                     Some(raw) => match parse_window_pos(&raw) {
                         Ok(pos) => {
@@ -180,21 +204,57 @@ pub(super) fn parse_window_pos(raw: &str) -> Result<egui::Pos2, String> {
     Ok(egui::pos2(x, y))
 }
 
-/// Clamp an explicit `--window-pos` onto the nearest available monitor (in logical points),
-/// keeping at least `margin` points visible along the right and bottom edges so the title bar
-/// never opens off-screen.
+/// One display's physical geometry and effective scale (`zoom * monitor.scale_factor()`).
 #[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "used by the Windows software runner and tests"))]
-pub(super) fn clamp_position_to_monitors(pos: egui::Pos2, monitors: &[egui::Rect]) -> egui::Pos2 {
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MonitorInfo {
+    pub origin_px: (i32, i32),
+    pub size_px: (u32, u32),
+    pub scale: f64,
+}
+
+/// Clamp an explicit `--window-pos` onto the nearest available monitor, returning both the clamped
+/// logical position and exact physical pixels computed with **that destination monitor's scale**
+/// (so mixed-DPI Windows setups place the window on the right monitor).
+#[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "used by the Windows software runner and tests"))]
+pub(super) fn place_on_monitors(pos: egui::Pos2, monitors: &[MonitorInfo]) -> (egui::Pos2, Option<(i32, i32)>) {
     const EDGE_MARGIN: f32 = 64.0;
-    let clamped_in = |r: egui::Rect| {
+    let logical_rect = |m: MonitorInfo| {
+        let scale = if m.scale.is_finite() && m.scale > 0.0 { m.scale } else { 1.0 };
+        let min = egui::pos2((f64::from(m.origin_px.0) / scale) as f32, (f64::from(m.origin_px.1) / scale) as f32);
+        let size = egui::vec2((f64::from(m.size_px.0) / scale) as f32, (f64::from(m.size_px.1) / scale) as f32);
+        (egui::Rect::from_min_size(min, size), scale)
+    };
+    let clamp_in = |m: MonitorInfo| {
+        let (r, scale) = logical_rect(m);
         let max_x = (r.max.x - EDGE_MARGIN).max(r.min.x);
         let max_y = (r.max.y - EDGE_MARGIN).max(r.min.y);
-        egui::pos2(pos.x.clamp(r.min.x, max_x), pos.y.clamp(r.min.y, max_y))
+        let logical = egui::pos2(pos.x.clamp(r.min.x, max_x), pos.y.clamp(r.min.y, max_y));
+        let margin_px = (f64::from(EDGE_MARGIN) * scale).round() as i64;
+        let min_px_x = i64::from(m.origin_px.0);
+        let min_px_y = i64::from(m.origin_px.1);
+        let max_px_x = (min_px_x + i64::from(m.size_px.0) - margin_px).max(min_px_x);
+        let max_px_y = (min_px_y + i64::from(m.size_px.1) - margin_px).max(min_px_y);
+        let px_x = ((f64::from(logical.x) * scale).round() as i64).clamp(min_px_x, max_px_x) as i32;
+        let px_y = ((f64::from(logical.y) * scale).round() as i64).clamp(min_px_y, max_px_y) as i32;
+        (logical, (px_x, px_y))
     };
-    if let Some(monitor) = monitors.iter().copied().find(|r| r.contains(pos)) {
-        return clamped_in(monitor);
+    if let Some(monitor) = monitors.iter().copied().find(|&m| logical_rect(m).0.contains(pos)) {
+        let (logical, phys) = clamp_in(monitor);
+        return (logical, Some(phys));
     }
-    monitors.iter().copied().map(clamped_in).min_by(|a, b| a.distance_sq(pos).total_cmp(&b.distance_sq(pos))).unwrap_or(pos)
+    monitors
+        .iter()
+        .copied()
+        .map(clamp_in)
+        .min_by(|(a, _), (b, _)| a.distance_sq(pos).total_cmp(&b.distance_sq(pos)))
+        .map_or((pos, None), |(logical, phys)| (logical, Some(phys)))
+}
+
+/// UI-state options that must run *after* command-line files open (e.g. `--home on report.pdf`
+/// opens `report.pdf` and then switches back to Home).
+fn is_post_open_ui_option(key: &str) -> bool {
+    matches!(key, "home" | "mode" | "left" | "dialog" | "palette")
 }
 
 pub(super) fn open_files(app: &mut PdfCraftApp, files: &[String], two_paged: bool) {
@@ -221,9 +281,9 @@ pub(super) fn apply_options(app: &mut PdfCraftApp, options: &[(String, String)],
     }
 }
 
-/// Open command-line files, carry document-dependent options (`--page`, `--zoom`, `--layout`, …)
-/// into the target file so they survive async background opens and password prompts, and queue
-/// any remaining files in order.
+/// Open command-line files, carry document-dependent and post-open UI options (`--page`, `--zoom`,
+/// `--layout`, `--continuous`, `--home`, …) in their original order into the target file so they
+/// apply after the display override (`--two-paged`) and survive async opens and password prompts.
 pub(super) fn open_files_with_options(
     app: &mut PdfCraftApp,
     ctx: &egui::Context,
@@ -237,33 +297,27 @@ pub(super) fn open_files_with_options(
         apply_options(app, options, defer_layout);
         return;
     }
-    let mut doc_options = Vec::new();
-    let mut app_options = Vec::new();
-    let mut deferred_layout_options = Vec::new();
+    let mut post_open = Vec::new();
+    let mut pre_open = Vec::new();
     for (k, v) in options {
-        if defer_layout && k == "layout" {
-            deferred_layout_options.push((k.clone(), v.clone()));
-        } else if PdfCraftApp::is_document_option(k) {
-            doc_options.push((k.clone(), v.clone()));
+        if PdfCraftApp::is_document_option(k) || (then.is_none() && is_post_open_ui_option(k)) {
+            post_open.push((k.clone(), v.clone()));
         } else {
-            app_options.push((k.clone(), v.clone()));
+            pre_open.push((k.clone(), v.clone()));
         }
     }
-    apply_options(app, &app_options, false);
+    apply_options(app, &pre_open, false);
     let display_override = two_paged.then_some((pdfcraft_ui_egui::canvas::PageLayout::TwoUp, false));
     if let Some(command) = then {
         if let Some((first, rest)) = files.split_first() {
             app.with_inline_context(ctx, |app| {
-                app.open_path_with_launch_options(first, display_override, Some(command), doc_options);
+                app.open_path_with_launch_options(first, display_override, Some(command), post_open);
                 open_files_then(app, rest, two_paged, Some(command));
             });
         }
     } else if let Some((last, init)) = files.split_last() {
         open_files(app, init, two_paged);
-        app.open_path_with_launch_options(last, display_override, None, doc_options);
-    }
-    if !deferred_layout_options.is_empty() {
-        apply_options(app, &deferred_layout_options, true);
+        app.open_path_with_launch_options(last, display_override, None, post_open);
     }
 }
 
@@ -536,10 +590,11 @@ mod tests {
     }
 
     #[test]
-    fn window_pos_and_double_dash_parse_and_validate() {
-        let parsed = parse(&["--new-window", "--window-pos", "-1920,120", "--page", "3", "--", "--report.pdf"]);
+    fn window_pos_open_ack_and_double_dash_parse_and_validate() {
+        let parsed = parse(&["--new-window", "--window-pos", "-1920,120", "--open-ack", "open-ack-1-2-3.txt", "--page", "3", "--", "--report.pdf"]);
         assert!(parsed.new_window);
         assert_eq!(parsed.window_pos, Some(egui::pos2(-1920.0, 120.0)));
+        assert_eq!(parsed.open_ack.as_deref(), Some("open-ack-1-2-3.txt"));
         assert_eq!(parsed.options, [("page".into(), "3".into())]);
         assert_eq!(parsed.files, ["--report.pdf"]);
         assert!(!parsed.may_hand_off());
@@ -550,26 +605,65 @@ mod tests {
         assert!(!eq.may_hand_off());
         assert!(eq.validation_error().is_none());
 
-        for bad in [&["--window-pos"][..], &["--window-pos", "abc"], &["--window-pos=10,NaN"], &["--window-pos", "999999,0"]] {
+        for bad in [
+            &["--window-pos"][..],
+            &["--window-pos", "abc"],
+            &["--window-pos=10,NaN"],
+            &["--window-pos", "999999,0"],
+            &["--open-ack"],
+            &["--open-ack", "../escape.txt"],
+        ] {
             let parsed = parse(bad);
-            assert!(parsed.window_pos.is_none());
             assert!(!parsed.may_hand_off());
             assert!(parsed.validation_error().is_some(), "expected error for {bad:?}");
         }
     }
 
     #[test]
-    fn clamp_position_keeps_window_on_available_monitors() {
-        let primary = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0));
-        let left = egui::Rect::from_min_size(egui::pos2(-1920.0, 0.0), egui::vec2(1920.0, 1080.0));
-        let monitors = [primary, left];
+    fn place_on_monitors_uses_destination_monitor_dpi_and_clamps() {
+        let primary = MonitorInfo { origin_px: (0, 0), size_px: (1920, 1080), scale: 1.0 };
+        let hidpi_right = MonitorInfo { origin_px: (1920, 0), size_px: (2880, 1620), scale: 1.5 };
+        let left = MonitorInfo { origin_px: (-1920, 0), size_px: (1920, 1080), scale: 1.0 };
+        let monitors = [primary, hidpi_right, left];
 
-        assert_eq!(clamp_position_to_monitors(egui::pos2(200.0, 150.0), &monitors), egui::pos2(200.0, 150.0));
-        assert_eq!(clamp_position_to_monitors(egui::pos2(-1500.0, 100.0), &monitors), egui::pos2(-1500.0, 100.0));
-        assert_eq!(clamp_position_to_monitors(egui::pos2(1910.0, 1070.0), &monitors), egui::pos2(1856.0, 1016.0));
-        assert_eq!(clamp_position_to_monitors(egui::pos2(5000.0, 200.0), &monitors), egui::pos2(1856.0, 200.0));
-        assert_eq!(clamp_position_to_monitors(egui::pos2(-5000.0, -400.0), &monitors), egui::pos2(-1920.0, 0.0));
-        assert_eq!(clamp_position_to_monitors(egui::pos2(40.0, 50.0), &[]), egui::pos2(40.0, 50.0));
+        // Primary monitor (1.0x): stays at (200, 150) logical & physical.
+        assert_eq!(place_on_monitors(egui::pos2(200.0, 150.0), &monitors), (egui::pos2(200.0, 150.0), Some((200, 150))));
+        // Secondary 1.5x monitor starts at logical x = 1920/1.5 = 1280..3200; a point at logical
+        // (1600, 100) lands at physical (2400, 150) using the destination monitor's 1.5x scale.
+        assert_eq!(place_on_monitors(egui::pos2(2000.0, 100.0), &monitors), (egui::pos2(2000.0, 100.0), Some((3000, 150))));
+        // Left negative-coordinate monitor.
+        assert_eq!(place_on_monitors(egui::pos2(-1500.0, 100.0), &monitors), (egui::pos2(-1500.0, 100.0), Some((-1500, 100))));
+        // Far off-screen right snaps to hidpi_right's right edge minus 64 logical px (96 physical px).
+        assert_eq!(place_on_monitors(egui::pos2(9000.0, 200.0), &monitors), (egui::pos2(3136.0, 200.0), Some((4704, 300))));
+        // Empty monitor list returns position unchanged with no physical override.
+        assert_eq!(place_on_monitors(egui::pos2(40.0, 50.0), &[]), (egui::pos2(40.0, 50.0), None));
+    }
+
+    #[test]
+    fn post_open_options_and_layout_scrolling_order_are_preserved() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("pdfcraft-post-open-{}-{nonce}.pdf", std::process::id()));
+        let two_page = pdfcraft_engine::Session::new().create_blank(595.0, 842.0, 2).unwrap();
+        std::fs::write(&path, &*two_page).unwrap();
+        let path_str = path.to_str().unwrap().to_string();
+
+        // `--home on report.pdf` opens report.pdf and then switches to Home.
+        let mut app = PdfCraftApp::new();
+        let opts = vec![("home".into(), "on".into())];
+        open_files_with_options(&mut app, &egui::Context::default(), std::slice::from_ref(&path_str), false, None, &opts, false);
+        assert_eq!(app.views.len(), 1);
+        assert!(app.active.is_none(), "--home on applies after opening the file");
+
+        // `--two-paged --layout single --continuous on report.pdf` applies TwoUp, then single,
+        // then enables continuous scrolling in exact command-line order.
+        let mut app = PdfCraftApp::new();
+        let opts = vec![("layout".into(), "single".into()), ("continuous".into(), "on".into())];
+        open_files_with_options(&mut app, &egui::Context::default(), std::slice::from_ref(&path_str), true, None, &opts, true);
+        assert_eq!(app.views.len(), 1);
+        assert_eq!(app.views[0].layout, pdfcraft_ui_egui::canvas::PageLayout::Single);
+        assert!(app.views[0].continuous(), "--continuous on after --layout single keeps continuous scrolling on");
+
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -140,6 +140,10 @@ impl PdfCraftApp {
             dialog: None,
             printer_source: None,
             new_window_launcher: None,
+            read_only_settings: false,
+            initial_window_pos: None,
+            pending_window_moves: Vec::new(),
+            open_ack: None,
             options_source: None,
             default_paper_source: None,
             printer_papers_source: None,
@@ -653,10 +657,18 @@ impl eframe::App for PdfCraftApp {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        if self.read_only_settings {
+            return;
+        }
         // eframe has just stored the window as it is now: not while it is minimized.
         let minimized = self.ctx.as_ref().is_some_and(|c| c.input(|i| i.viewport().minimized == Some(true)));
         self.window_state.keep(storage, minimized);
         storage.set_string("pdfcraft", self.persist());
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.complete_open_ack(false);
+        self.cleanup_pending_window_moves();
     }
 
     /// Each frame's work before drawing: opens, operating-system and control-channel requests,
@@ -863,6 +875,11 @@ impl PdfCraftApp {
         self.poll_pending_opens();
         self.drain_deferred_os_events();
         self.show_reveal_errors();
+        self.poll_pending_window_moves(ctx);
+        if let Some(pos) = self.initial_window_pos.take() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+        }
         self.check_restored_recent();
         // Chinese wants its own faces before the Japanese ones (one baseline per line).
         let cjk = theme::CjkPreference::for_language(lang.code());
