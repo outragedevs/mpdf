@@ -344,15 +344,16 @@ const MAX_RESTART_FILES_BYTES: u64 = 1 << 20;
 
 const OPEN_ACK_START: &str = "open-ack-";
 const OPEN_ACK_END: &str = ".txt";
-const MAX_OPEN_ACK_BYTES: u64 = 64;
+const MAX_OPEN_ACK_BYTES: u64 = 128;
 
 /// Status of a one-shot open confirmation between a parent window and a newly spawned child.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpenAckState {
     /// The child has not yet confirmed whether the file opened.
     Pending,
-    /// The child opened the file successfully; the ack file has been removed.
-    Opened,
+    /// The child opened the file successfully (with the content fingerprint of the bytes it read);
+    /// the ack file has been removed.
+    Opened(Option<String>),
     /// The child failed or cancelled opening; the ack file has been removed.
     Failed,
 }
@@ -431,8 +432,28 @@ impl RecoveryStore {
         Ok(name)
     }
 
-    /// Record whether the child window opened its document (`ok`) in the one-shot marker `name`.
+    /// Deterministic 192-bit content fingerprint (`len` + two independent 64-bit hashes) so a
+    /// parent window can confirm a newly spawned child opened the exact same PDF bytes before
+    /// closing the source tab.
+    pub fn content_fingerprint(bytes: &[u8]) -> String {
+        let mut h1: u64 = 0xcbf29ce484222325;
+        let mut h2: u64 = 0x84222325cbf29ce4;
+        for &b in bytes {
+            h1 ^= u64::from(b);
+            h1 = h1.wrapping_mul(0x100000001b3);
+            h2 = h2.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(u64::from(b) ^ 0xa5);
+        }
+        format!("{:x}-{h1:016x}-{h2:016x}", bytes.len())
+    }
+
+    /// Record whether the child window opened its document (`ok`) in the one-shot marker `name`,
+    /// optionally including the [`Self::content_fingerprint`] of the opened bytes.
     pub fn write_open_ack(&self, name: &str, ok: bool) {
+        self.write_open_ack_with_fingerprint(name, ok, None);
+    }
+
+    /// Variant of [`Self::write_open_ack`] carrying the content fingerprint of the opened bytes.
+    pub fn write_open_ack_with_fingerprint(&self, name: &str, ok: bool, fingerprint: Option<&str>) {
         if !Self::is_open_ack_name(name) {
             return;
         }
@@ -442,8 +463,15 @@ impl RecoveryStore {
         if !meta.is_file() {
             return;
         }
-        let body: &[u8] = if ok { b"ok" } else { b"err" };
-        if let Err(e) = crate::editing::write_atomically(&path.to_string_lossy(), body) {
+        let payload = if ok {
+            match fingerprint.filter(|fp| !fp.is_empty() && fp.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')) {
+                Some(fp) => format!("ok:{fp}"),
+                None => "ok".to_owned(),
+            }
+        } else {
+            "err".to_owned()
+        };
+        if let Err(e) = crate::editing::write_atomically(&path.to_string_lossy(), payload.as_bytes()) {
             log::warn!("couldn't write open confirmation {name}: {e}");
         }
     }
@@ -467,20 +495,18 @@ impl RecoveryStore {
         let Ok(_) = File::open(&path).and_then(|f| f.take(MAX_OPEN_ACK_BYTES).read_to_string(&mut buf)) else {
             return OpenAckState::Pending;
         };
-        match buf.trim() {
-            "ok" => {
-                let _ = std::fs::remove_file(&path);
-                OpenAckState::Opened
-            }
-            "err" => {
-                let _ = std::fs::remove_file(&path);
-                OpenAckState::Failed
-            }
-            "pending" => OpenAckState::Pending,
-            _ => {
-                let _ = std::fs::remove_file(&path);
-                OpenAckState::Failed
-            }
+        let trimmed = buf.trim();
+        if trimmed == "ok" {
+            let _ = std::fs::remove_file(&path);
+            OpenAckState::Opened(None)
+        } else if let Some(fp) = trimmed.strip_prefix("ok:") {
+            let _ = std::fs::remove_file(&path);
+            OpenAckState::Opened(Some(fp.to_owned()))
+        } else if trimmed == "pending" {
+            OpenAckState::Pending
+        } else {
+            let _ = std::fs::remove_file(&path);
+            OpenAckState::Failed
         }
     }
 

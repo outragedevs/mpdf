@@ -193,6 +193,11 @@ impl Host for crate::PdfCraftApp {
             self.launch_new_window(&crate::new_window::NewWindowRequest::default())?;
             return Ok(json!({ "ran": id }));
         }
+        if id == "file.open_in_new_window" {
+            let index = self.active.ok_or_else(|| "Open a document first".to_string())?;
+            self.open_tab_in_new_window_result(index, None)?;
+            return Ok(json!({ "ran": id }));
+        }
         self.execute(id);
         Ok(json!({ "ran": id }))
     }
@@ -261,6 +266,40 @@ mod tests {
         app.new_window_launcher = None;
         let unavailable = app.command("file.new_window").expect_err("missing launcher must return an error");
         assert!(unavailable.contains("not available"), "{unavailable}");
+
+        // `file.open_in_new_window` moves the active tab through the control channel with
+        // child-open confirmation and surfaces errors for unsaved documents.
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("pdfcraft-ui-cmd-move-{}-{nonce}", std::process::id()));
+        let store = crate::RecoveryStore::new(&dir);
+        let pdf = pdfcraft_engine::Session::new().create_blank(595.0, 842.0, 2).unwrap();
+        let fp = crate::RecoveryStore::content_fingerprint(&pdf);
+        app.enable_recovery(store.clone());
+        let launched2 = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink2 = std::sync::Arc::clone(&launched2);
+        app.new_window_launcher = Some(std::sync::Arc::new(move |req| {
+            sink2.lock().unwrap().push(req.clone());
+            Ok(())
+        }));
+        app.open_bytes("a.pdf", Some("/tmp/a.pdf".into()), pdf.to_vec()).unwrap();
+        app.open_bytes("b.pdf", Some("/tmp/b.pdf".into()), pdf.to_vec()).unwrap();
+        assert_eq!(app.active, Some(1));
+        let moved = app.command("file.open_in_new_window").expect("moves active saved tab");
+        assert_eq!(moved["ran"], "file.open_in_new_window");
+        let req = launched2.lock().unwrap().remove(0);
+        assert_eq!(req.path.as_deref(), Some("/tmp/b.pdf"));
+        let ack = req.open_ack.expect("creates open-ack");
+        store.write_open_ack_with_fingerprint(&ack, true, Some(&fp));
+        app.poll_pending_window_moves(&egui::Context::default());
+        assert_eq!(app.views.len(), 1);
+        assert_eq!(app.session.get(app.views[0].id).unwrap().name, "a.pdf");
+
+        // Pathless / unsaved tab returns an actionable error through ui.command.
+        app.open_bytes("unsaved.pdf", None, pdf.to_vec()).unwrap();
+        let err = app.command("file.open_in_new_window").expect_err("pathless tab must return an error");
+        assert!(err.contains("Save the document first"), "{err}");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Every dialog or prompt that holds the window is named in `ui.state`, so a measuring agent

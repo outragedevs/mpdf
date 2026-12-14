@@ -1433,6 +1433,12 @@ fn dialog_preferences(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pendin
     ui.set_width(610.0);
     let t = Tokens::get(ui.ctx());
     preferences::preferences_header(ui, &t);
+    if app.read_only_settings {
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(tl!("Another PdfCraft window is open. Changes made here apply to this window only.")).small().color(t.text_muted),
+        );
+    }
     ui.add_space(10.0);
     // The settings outgrow a short window: scroll them rather than run off the screen.
     // The OK row stays below the scroll, in reach however far the settings are scrolled.

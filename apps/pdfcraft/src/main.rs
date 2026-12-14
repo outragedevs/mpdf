@@ -95,6 +95,24 @@ fn print_and_exit(text: &str) -> eframe::Result {
 /// The app was called PrintCraft before; settings saved then are under this key.
 const LEGACY_STORAGE_KEY: &str = "printcraft";
 
+/// Advisory lock on `settings.lock` inside `settings_dir()` so only the first running window
+/// writes back to `app.ron`. Released automatically by the OS when the process exits, or
+/// explicitly before a wgpu relaunch.
+struct SettingsOwnerLock(#[allow(dead_code)] std::fs::File);
+
+/// Try to claim write ownership of `app.ron` in `dir`. Returns `Ok(Some(lock))` when this window
+/// is the sole settings owner, `Ok(None)` when another running mPDF window already holds it, and
+/// `Err` if the directory/lock cannot be created (in which case callers fall back to writable).
+fn try_claim_settings_owner(dir: &std::path::Path) -> std::io::Result<Option<SettingsOwnerLock>> {
+    std::fs::create_dir_all(dir)?;
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("settings.lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(SettingsOwnerLock(file))),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
 /// The preferences folder (`app.ron`, docs/development.md). In portable mode
 /// it is `mPDFData` beside the executable (#157); otherwise eframe's mPDF folder. Logs and
 /// recovery stay in the data folder.
@@ -252,6 +270,21 @@ fn main() -> eframe::Result {
         single_instance::Claim::Primary(server) => Some(server),
         single_instance::Claim::Alone => None,
     };
+    // Claim write ownership of `app.ron`: a sole `--new-window` instance still owns settings and
+    // saves preferences/stamps normally; a second concurrent window sees `WouldBlock` and stays
+    // read-only so two windows never overwrite each other's settings or session list.
+    let mut read_only_settings = false;
+    let _settings_owner = settings_dir().and_then(|dir| match try_claim_settings_owner(&dir) {
+        Ok(Some(owner)) => Some(owner),
+        Ok(None) => {
+            read_only_settings = true;
+            None
+        }
+        Err(e) => {
+            log::warn!("couldn't claim settings lock in {}: {e}", dir.display());
+            None
+        }
+    });
     // What the session and the adapters are, for the renderer and the diagnostics log.
     #[cfg(windows)]
     let machine = machine::probe();
@@ -285,6 +318,7 @@ fn main() -> eframe::Result {
         save_fixed,
         new_window,
         relaunch_primary,
+        read_only_settings,
         window_pos,
         open_ack,
         integrated,
@@ -313,11 +347,10 @@ fn main() -> eframe::Result {
         let restart = run_in_software(launch, started, instance.as_ref(), &machine)?;
         return match restart {
             None => Ok(()),
-            // Let go of the single-instance socket first: from now on a launch is told this
-            // window is closing, and opens its own or waits to take the socket over, as the new
-            // process does. Files a launch handed over just before, which the app didn't take
-            // any more, are not passed on: each is logged, and opens again with a double-click.
+            // Let go of the single-instance socket and settings lock first: from now on a launch
+            // is told this window is closing, and the relaunched primary can reclaim ownership.
             Some((reason, list)) => {
+                drop(_settings_owner);
                 for event in instance.map(single_instance::Server::close).unwrap_or_default() {
                     match event {
                         pdfcraft_ui_egui::OsEvent::Open(files) | pdfcraft_ui_egui::OsEvent::Combine(files) => {
@@ -338,11 +371,11 @@ fn main() -> eframe::Result {
             }
         };
     }
-    let secondary_window = launch.secondary_window();
+    let read_only_settings = launch.read_only_settings;
     let first = if choice == RendererChoice::Gl { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu };
     let result = eframe::run_native(
         pdfcraft_ui_egui::i18n::product_name(),
-        native_options(launch.integrated, first, launch.dithering, partial_repaint(launch.reduced_effects), launch.window_pos, secondary_window),
+        native_options(launch.integrated, first, launch.dithering, partial_repaint(launch.reduced_effects), launch.window_pos, read_only_settings),
         app_creator(
             launch.clone(),
             Rc::clone(&started),
@@ -366,7 +399,7 @@ fn main() -> eframe::Result {
                     launch.dithering,
                     partial_repaint(launch.reduced_effects),
                     launch.window_pos,
-                    secondary_window,
+                    read_only_settings,
                 ),
                 app_creator(
                     launch,
@@ -507,7 +540,7 @@ fn run_in_software(
     use winit::platform::run_on_demand::EventLoopExtRunOnDemand as _;
     let name = pdfcraft_ui_egui::i18n::product_name();
     let mut event_loop = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build()?;
-    let secondary_window = launch.secondary_window();
+    let read_only_settings = launch.read_only_settings;
     let options = || {
         native_options(
             launch.integrated,
@@ -515,15 +548,15 @@ fn run_in_software(
             launch.dithering,
             partial_repaint(launch.reduced_effects),
             launch.window_pos,
-            secondary_window,
+            read_only_settings,
         )
     };
     let eframe::NativeOptions { viewport, persistence_path, clipboard_shortcuts, .. } = options();
-    let settings_file = if secondary_window { settings_dir().map(|d| d.join("app.ron")) } else { persistence_path };
+    let settings_file = if read_only_settings { settings_dir().map(|d| d.join("app.ron")) } else { persistence_path };
     let setup = soft::runner::Setup {
         viewport,
         settings_file,
-        read_only_settings: secondary_window,
+        read_only_settings,
         clipboard_shortcuts,
         // Explicit PDFCRAFT_MAX_FPS wins; otherwise remote sessions pace at ~30 fps and local at 60 fps.
         frame_interval: soft::pacing::frame_interval(machine.shown_remotely(), launch.max_fps),
@@ -788,7 +821,10 @@ struct Launch {
     new_window: bool,
     /// `--relaunch-primary`: internal flag preserving the primary role across a wgpu restart.
     relaunch_primary: bool,
-    /// `--window-pos X,Y`: explicit starting position in logical points.
+    /// Another mPDF instance currently owns `settings.lock`, so this window inherits `app.ron`
+    /// read-only and never overwrites it.
+    read_only_settings: bool,
+    /// `--window-pos X,Y`: explicit starting position in physical desktop pixels.
     window_pos: Option<egui::Pos2>,
     /// `--open-ack <name>`: one-shot open confirmation marker in the recovery folder.
     open_ack: Option<String>,
@@ -883,6 +919,7 @@ fn app_creator<'a>(
         save_fixed,
         new_window: _,
         relaunch_primary: _,
+        read_only_settings,
         window_pos,
         open_ack,
         integrated,
@@ -916,11 +953,11 @@ fn app_creator<'a>(
         if let Some(json) = cc
             .storage
             .and_then(|s| s.get_string("pdfcraft").or_else(|| s.get_string(LEGACY_STORAGE_KEY)))
-            .or_else(|| secondary_window.then(saved_app_json).flatten())
+            .or_else(|| read_only_settings.then(saved_app_json).flatten())
         {
             app.restore(&json);
         }
-        app.read_only_settings = secondary_window;
+        app.read_only_settings = read_only_settings;
         if software.is_none() {
             app.initial_window_pos = window_pos;
         }
@@ -932,6 +969,28 @@ fn app_creator<'a>(
         {
             if let Some(window) = cc.winit_window() {
                 set_taskbar_icon(window);
+                if software.is_none()
+                    && let Some(pos) = window_pos
+                {
+                    let monitors: Vec<startup::MonitorInfo> = window
+                        .available_monitors()
+                        .map(|m| {
+                            let origin = m.position();
+                            let size = m.size();
+                            startup::MonitorInfo {
+                                origin_px: (origin.x, origin.y),
+                                size_px: (size.width, size.height),
+                                scale: f64::from(cc.egui_ctx.zoom_factor()) * m.scale_factor(),
+                            }
+                        })
+                        .collect();
+                    let (_, phys) = startup::place_on_monitors(pos, &monitors);
+                    window.set_maximized(false);
+                    if let Some((px, py)) = phys {
+                        window.set_outer_position(winit::dpi::PhysicalPosition::new(px, py));
+                        app.initial_window_pos = None;
+                    }
+                }
             }
             app.motion.source = Some(motion::source());
         }

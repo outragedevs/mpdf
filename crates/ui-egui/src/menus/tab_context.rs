@@ -8,21 +8,33 @@ const PENDING_WINDOW_MOVE_TIMEOUT: std::time::Duration = std::time::Duration::fr
 const PENDING_WINDOW_MOVE_POLL: std::time::Duration = std::time::Duration::from_millis(120);
 
 /// A source tab waiting for a newly spawned child window to confirm that the file opened before
-/// closing it here (so a missing file, read error, or cancelled password prompt never loses work).
+/// closing it here (so a missing file, read error, replaced file on disk, active Save As dialog,
+/// or cancelled password prompt never loses work).
 pub(crate) struct PendingWindowMove {
     tab_key: u64,
     doc_id: DocId,
     expected_path: String,
     expected_generation: u64,
+    expected_fingerprint: String,
     ack_name: String,
     store: crate::RecoveryStore,
     started: std::time::Instant,
+    /// Once the child confirms opening, holds the reported fingerprint while waiting for any
+    /// active picker/modal (such as Save As) to finish before re-checking and closing.
+    confirmed: Option<Option<String>>,
 }
 
 /// Complete a per-request one-shot open confirmation marker once.
 pub(crate) fn complete_ack(ack: Option<(crate::RecoveryStore, String)>, opened: bool) {
+    complete_ack_bytes(ack, opened, None);
+}
+
+/// Complete a per-request one-shot open confirmation marker once, attaching the content
+/// fingerprint of `bytes` when `opened` is `true`.
+pub(crate) fn complete_ack_bytes(ack: Option<(crate::RecoveryStore, String)>, opened: bool, bytes: Option<&[u8]>) {
     if let Some((store, name)) = ack {
-        store.write_open_ack(&name, opened);
+        let fp = (opened).then(|| bytes.map(crate::RecoveryStore::content_fingerprint)).flatten();
+        store.write_open_ack_with_fingerprint(&name, opened, fp.as_deref());
     }
 }
 
@@ -128,38 +140,61 @@ impl crate::PdfCraftApp {
     }
 
     /// Poll child windows that are opening tabs moved from this window; close a source tab only
-    /// after its child confirms the file opened and the tab still holds the exact same clean
-    /// document (same path and edit generation, no unsaved work).
+    /// after its child confirms the exact same document bytes opened, no Save As / modal dialog is
+    /// in flight, and the tab still holds the exact same clean document (same path, generation and
+    /// bytes, no unsaved work).
     pub(crate) fn poll_pending_window_moves(&mut self, ctx: &egui::Context) {
         if self.pending_window_moves.is_empty() {
             return;
         }
+        let defer_close = self.pickers.pending() || self.modal_open() || self.fixed_pdf_job.is_some();
         let mut to_close = Vec::new();
         let mut still_pending = false;
-        self.pending_window_moves.retain(|pending| match pending.store.poll_open_ack(&pending.ack_name) {
-            crate::OpenAckState::Opened => {
-                to_close.push((pending.tab_key, pending.doc_id, pending.expected_path.clone(), pending.expected_generation));
-                false
-            }
-            crate::OpenAckState::Failed => false,
-            crate::OpenAckState::Pending => {
-                if pending.started.elapsed() >= PENDING_WINDOW_MOVE_TIMEOUT {
-                    pending.store.remove_open_ack(&pending.ack_name);
-                    false
-                } else {
-                    still_pending = true;
-                    true
+        self.pending_window_moves.retain_mut(|pending| {
+            if pending.confirmed.is_none() {
+                match pending.store.poll_open_ack(&pending.ack_name) {
+                    crate::OpenAckState::Opened(fp) => {
+                        pending.confirmed = Some(fp);
+                    }
+                    crate::OpenAckState::Failed => return false,
+                    crate::OpenAckState::Pending => {
+                        if pending.started.elapsed() >= PENDING_WINDOW_MOVE_TIMEOUT {
+                            pending.store.remove_open_ack(&pending.ack_name);
+                            return false;
+                        }
+                        still_pending = true;
+                        return true;
+                    }
                 }
             }
+            if defer_close {
+                // Keep waiting until Save As / modal finishes so we never close a tab out from
+                // under an active save dialog, then re-verify path and generation afterwards.
+                still_pending = true;
+                return true;
+            }
+            if let Some(confirmed_fp) = pending.confirmed.take() {
+                to_close.push((
+                    pending.tab_key,
+                    pending.doc_id,
+                    pending.expected_path.clone(),
+                    pending.expected_generation,
+                    pending.expected_fingerprint.clone(),
+                    confirmed_fp,
+                ));
+            }
+            false
         });
-        for (tab_key, doc_id, expected_path, expected_generation) in to_close {
+        for (tab_key, doc_id, expected_path, expected_generation, expected_fingerprint, confirmed_fp) in to_close {
             if self.views.len() > 1
+                && confirmed_fp.as_deref() == Some(expected_fingerprint.as_str())
                 && let Some(index) = self.tab_with_key(tab_key)
                 && self.views.get(index).is_some_and(|v| v.id == doc_id)
-                && self
-                    .session
-                    .get(doc_id)
-                    .is_some_and(|d| d.path.as_deref() == Some(expected_path.as_str()) && d.edit_generation() == expected_generation)
+                && self.session.get(doc_id).is_some_and(|d| {
+                    d.path.as_deref() == Some(expected_path.as_str())
+                        && d.edit_generation() == expected_generation
+                        && crate::RecoveryStore::content_fingerprint(&d.bytes) == expected_fingerprint
+                })
                 && !self.document_has_unsaved_work(doc_id)
                 && self.texts_lost_with(index).is_empty()
             {
@@ -174,17 +209,18 @@ impl crate::PdfCraftApp {
     /// Remove any unconsumed open-confirmation markers when this window exits.
     pub(crate) fn cleanup_pending_window_moves(&mut self) {
         for pending in self.pending_window_moves.drain(..) {
-            pending.store.remove_open_ack(&pending.ack_name);
+            if pending.confirmed.is_none() {
+                pending.store.remove_open_ack(&pending.ack_name);
+            }
         }
     }
 
-    /// Open tab `index` in a new window at optional `position` (logical screen points).
-    /// When other tabs remain in this window and a recovery store is available to confirm the
-    /// child opened the file, the source tab stays open until the child confirms success and is
-    /// then closed automatically. When it is the only tab (or no confirmation channel exists),
-    /// this window keeps its view open. Returns `true` when the new window was launched.
-    pub fn open_tab_in_new_window(&mut self, index: usize, position: Option<egui::Pos2>) -> bool {
-        let Some(view) = self.views.get(index) else { return false };
+    /// Open tab `index` in a new window, returning an actionable error string on refusal or
+    /// launch failure (used by both the UI action and the UI control channel).
+    pub(crate) fn open_tab_in_new_window_result(&mut self, index: usize, position: Option<egui::Pos2>) -> Result<(), String> {
+        let Some(view) = self.views.get(index) else {
+            return Err("tab no longer exists".into());
+        };
         let (tab_key, id, page, zoom_percent) = (
             view.view_key(),
             view.id,
@@ -192,15 +228,13 @@ impl crate::PdfCraftApp {
             (view.fit == crate::canvas::Fit::None && view.zoom.is_finite() && view.zoom > 0.0)
                 .then(|| (view.zoom * 100.0).round().clamp(8.0, 6400.0) as u32),
         );
-        let Some((path, expected_generation)) =
-            self.session.get(id).and_then(|d| d.path.clone().filter(|p| !p.is_empty()).map(|p| (p, d.edit_generation())))
-        else {
-            self.notify_tr("Save the document first to open it in a new window.");
-            return false;
+        let Some((path, expected_generation, expected_fingerprint)) = self.session.get(id).and_then(|d| {
+            d.path.clone().filter(|p| !p.is_empty()).map(|p| (p, d.edit_generation(), crate::RecoveryStore::content_fingerprint(&d.bytes)))
+        }) else {
+            return Err("Save the document first to open it in a new window.".into());
         };
         if self.document_has_unsaved_work(id) || !self.texts_lost_with(index).is_empty() {
-            self.notify_tr("Save the document first to open it in a new window.");
-            return false;
+            return Err("Save the document first to open it in a new window.".into());
         }
         let ack_store = (self.views.len() > 1).then(|| self.recovery.clone().or_else(|| self.restart_store.clone())).flatten();
         let ack_name = ack_store.as_ref().and_then(|store| match store.create_open_ack() {
@@ -212,11 +246,11 @@ impl crate::PdfCraftApp {
         });
         let request =
             crate::new_window::NewWindowRequest { path: Some(path.clone()), page: Some(page), zoom_percent, position, open_ack: ack_name.clone() };
-        if !self.open_new_window(request) {
+        if let Err(e) = self.launch_new_window(&request) {
             if let (Some(store), Some(name)) = (ack_store, ack_name) {
                 store.remove_open_ack(&name);
             }
-            return false;
+            return Err(e);
         }
         if let (Some(store), Some(name)) = (ack_store, ack_name) {
             self.pending_window_moves.push(PendingWindowMove {
@@ -224,15 +258,41 @@ impl crate::PdfCraftApp {
                 doc_id: id,
                 expected_path: path,
                 expected_generation,
+                expected_fingerprint,
                 ack_name: name,
                 store,
                 started: std::time::Instant::now(),
+                confirmed: None,
             });
             if let Some(ctx) = &self.ctx {
                 ctx.request_repaint_after(PENDING_WINDOW_MOVE_POLL);
             }
         }
-        true
+        Ok(())
+    }
+
+    /// Open tab `index` in a new window at optional `position` (logical screen points).
+    /// When other tabs remain in this window and a recovery store is available to confirm the
+    /// child opened the exact same file bytes, the source tab stays open until the child confirms
+    /// success (and any active Save As / modal finishes) and is then closed automatically. When it
+    /// is the only tab (or no confirmation channel exists), this window keeps its view open.
+    /// Returns `true` when the new window was launched.
+    pub fn open_tab_in_new_window(&mut self, index: usize, position: Option<egui::Pos2>) -> bool {
+        match self.open_tab_in_new_window_result(index, position) {
+            Ok(()) => true,
+            Err(e) if e == "Save the document first to open it in a new window." => {
+                self.notify_tr("Save the document first to open it in a new window.");
+                false
+            }
+            Err(e) if e == "New windows are not available here" => {
+                self.notify_tr("New windows are not available here");
+                false
+            }
+            Err(e) => {
+                self.notify_fmt("Couldn't open a new window: {e}", &[("e", &e)]);
+                false
+            }
+        }
     }
 
     pub(crate) fn tab_action(&mut self, action: Action) {
@@ -509,11 +569,36 @@ mod tests {
         app.poll_pending_window_moves(&ctx);
         assert_eq!(app.views.len(), 2);
 
-        // Child confirms open: polling closes the source tab.
-        store.write_open_ack(&ack, true);
+        // Child confirms open with matching bytes fingerprint: polling closes the source tab.
+        let fp = crate::RecoveryStore::content_fingerprint(&two_page);
+        store.write_open_ack_with_fingerprint(&ack, true, Some(&fp));
         app.poll_pending_window_moves(&ctx);
         assert_eq!(app.views.len(), 1);
         assert_eq!(app.session.get(app.views[0].id).unwrap().name, "second.pdf");
+
+        // If the child opened a different on-disk version (different fingerprint), source stays open.
+        app.open_bytes("replaced.pdf", Some("/tmp/replaced.pdf".into()), two_page.to_vec()).unwrap();
+        assert!(app.open_tab_in_new_window(1, None));
+        let replaced_ack = launched.lock().unwrap().remove(0).open_ack.unwrap();
+        let other_pdf = pdfcraft_engine::Session::new().create_blank(400.0, 500.0, 1).unwrap();
+        let other_fp = crate::RecoveryStore::content_fingerprint(&other_pdf);
+        store.write_open_ack_with_fingerprint(&replaced_ack, true, Some(&other_fp));
+        app.poll_pending_window_moves(&ctx);
+        assert_eq!(app.views.len(), 2, "source tab stays open when child opened a different file version");
+        app.close_tab(1);
+
+        // If a modal dialog / Save As is active when confirmation arrives, auto-close defers
+        // until it closes and then re-checks path & generation.
+        app.open_bytes("modal-wait.pdf", Some("/tmp/modal-wait.pdf".into()), two_page.to_vec()).unwrap();
+        assert!(app.open_tab_in_new_window(1, None));
+        let modal_ack = launched.lock().unwrap().remove(0).open_ack.unwrap();
+        app.dialog = Some(crate::Dialog::Properties(crate::PropsTab::Description));
+        store.write_open_ack_with_fingerprint(&modal_ack, true, Some(&fp));
+        app.poll_pending_window_moves(&ctx);
+        assert_eq!(app.views.len(), 2, "auto-close defers while modal/picker is active");
+        app.dialog = None;
+        app.poll_pending_window_moves(&ctx);
+        assert_eq!(app.views.len(), 1, "deferred close completes once modal ends with unchanged doc");
 
         // If the child reports a failure (e.g., file moved or password cancelled), source tab stays.
         app.open_bytes("third.pdf", Some("/tmp/third.pdf".into()), two_page.to_vec()).unwrap();
@@ -528,7 +613,7 @@ mod tests {
         assert!(app.open_tab_in_new_window(1, None));
         let edited_ack = launched.lock().unwrap().remove(0).open_ack.unwrap();
         app.session.apply(third_id, pdfcraft_engine::Edit::InsertBlankPage { at: 0, width: 300.0, height: 400.0 }).unwrap();
-        store.write_open_ack(&edited_ack, true);
+        store.write_open_ack_with_fingerprint(&edited_ack, true, Some(&fp));
         app.poll_pending_window_moves(&ctx);
         assert_eq!(app.views.len(), 2, "source tab edited while pending is never discarded");
 
@@ -543,7 +628,7 @@ mod tests {
         let save_as_ack = launched.lock().unwrap().remove(0).open_ack.unwrap();
         app.session.mark_saved(fourth_id, two_page.clone(), Some(saved_as_str)).unwrap();
         assert!(!app.session.get(fourth_id).unwrap().dirty);
-        store.write_open_ack(&save_as_ack, true);
+        store.write_open_ack_with_fingerprint(&save_as_ack, true, Some(&fp));
         app.poll_pending_window_moves(&ctx);
         assert_eq!(app.views.len(), 2, "source tab saved under a new path while pending must not close");
 
@@ -610,7 +695,7 @@ mod tests {
             .unwrap();
         // `finish_open` runs on `other.pdf`; keep verifying the target ack was NOT confirmed as Opened.
         child.poll_pending_opens();
-        assert_ne!(store.poll_open_ack(&ack), crate::OpenAckState::Opened, "unrelated open must never confirm target ack");
+        assert!(!matches!(store.poll_open_ack(&ack), crate::OpenAckState::Opened(_)), "unrelated open must never confirm target ack");
 
         // Fresh check with explicit cancel: cancelling the password prompt marks target ack Failed.
         let ack2 = store.create_open_ack().unwrap();
@@ -694,6 +779,7 @@ mod ui_tests {
         let ack_store = store.clone();
         let launched = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = std::sync::Arc::clone(&launched);
+        let form_fp = crate::RecoveryStore::content_fingerprint(include_bytes!("../../tests/data/form.pdf"));
         let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_| {
             let mut app = PdfCraftApp::new();
             app.set_option("language", "en").unwrap();
@@ -701,7 +787,7 @@ mod ui_tests {
             app.new_window_launcher = Some(std::sync::Arc::new(move |req| {
                 sink.lock().unwrap().push(req.clone());
                 if let Some(ack) = &req.open_ack {
-                    ack_store.write_open_ack(ack, true);
+                    ack_store.write_open_ack_with_fingerprint(ack, true, Some(&form_fp));
                 }
                 Ok(())
             }));

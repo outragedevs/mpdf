@@ -191,6 +191,11 @@ impl PdfCraftApp {
             "file.new_window" => {
                 self.open_new_window(crate::new_window::NewWindowRequest::default());
             }
+            "file.open_in_new_window" => {
+                if let Some(i) = active {
+                    self.open_tab_in_new_window(i, None);
+                }
+            }
             "file.open" => self.open_dialog(),
             "file.open_recent" => match self.recent.first().map(|r| r.path.clone()) {
                 // The palette runs commands without a submenu: open the most recent file.

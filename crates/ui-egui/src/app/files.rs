@@ -321,7 +321,8 @@ impl PdfCraftApp {
                     if !pending.launch_options.is_empty() {
                         self.apply_doc_options(&pending.launch_options);
                     }
-                    crate::tab_context::complete_ack(pending.open_ack, true);
+                    let opened_bytes = self.views.last().and_then(|v| self.session.get(v.id)).map(|d| d.bytes.clone());
+                    crate::tab_context::complete_ack_bytes(pending.open_ack, true, opened_bytes.as_deref().map(Vec::as_slice));
                     if let Some(command) = pending.then {
                         self.execute(command);
                     }
@@ -358,7 +359,8 @@ impl PdfCraftApp {
                             if let Some(meta) = &pending.recovered {
                                 self.finish_recovery(meta);
                             }
-                            crate::tab_context::complete_ack(pending.open_ack, true);
+                            let opened_bytes = self.session.get(id).map(|d| d.bytes.clone());
+                            crate::tab_context::complete_ack_bytes(pending.open_ack, true, opened_bytes.as_deref().map(Vec::as_slice));
                             self.run_or_defer_doc_then(id, pending.launch_options, pending.then);
                         }
                         Err(error) => {
@@ -812,7 +814,8 @@ impl PdfCraftApp {
                 if let Some(meta) = &p.recovered {
                     self.finish_recovery(meta);
                 }
-                crate::tab_context::complete_ack(p.open_ack.take(), true);
+                let opened_bytes = self.views.last().and_then(|v| self.session.get(v.id)).map(|d| d.bytes.clone());
+                crate::tab_context::complete_ack_bytes(p.open_ack.take(), true, opened_bytes.as_deref().map(Vec::as_slice));
                 if let Some(doc) = self.views.last().map(|view| view.id) {
                     self.run_or_defer_doc_then(doc, std::mem::take(&mut p.launch_options), p.then);
                 }
@@ -1031,7 +1034,8 @@ impl PdfCraftApp {
             if let Some(doc) = self.views.get(i).map(|view| view.id) {
                 self.run_or_defer_doc_then(doc, launch_options, then);
             }
-            crate::tab_context::complete_ack(open_ack, true);
+            let opened_bytes = self.views.get(i).and_then(|v| self.session.get(v.id)).map(|d| d.bytes.clone());
+            crate::tab_context::complete_ack_bytes(open_ack, true, opened_bytes.as_deref().map(Vec::as_slice));
             return OpenOutcome::Focused;
         }
         let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
@@ -1075,7 +1079,8 @@ impl PdfCraftApp {
                         if let Some(destination) = after_open {
                             self.apply_remote_destination(destination);
                         }
-                        crate::tab_context::complete_ack(open_ack, true);
+                        let opened_bytes = self.views.last().and_then(|v| self.session.get(v.id)).map(|d| d.bytes.clone());
+                        crate::tab_context::complete_ack_bytes(open_ack, true, opened_bytes.as_deref().map(Vec::as_slice));
                         if let Some(doc) = self.views.last().map(|view| view.id) {
                             self.run_or_defer_doc_then(doc, launch_options, then);
                         }

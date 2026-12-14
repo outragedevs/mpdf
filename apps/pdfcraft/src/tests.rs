@@ -328,6 +328,18 @@ fn opengl_is_the_fallback_unless_a_renderer_was_chosen() {
     );
     assert!(!secondary.persist_window);
     assert_eq!(secondary.viewport.position, Some(egui::pos2(120.0, 80.0)));
+
+    let lock_dir = std::env::temp_dir().join(format!("pdfcraft-settings-owner-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&lock_dir);
+    let first = super::try_claim_settings_owner(&lock_dir).unwrap();
+    assert!(first.is_some(), "sole window (including --new-window) claims settings ownership");
+    let second = super::try_claim_settings_owner(&lock_dir).unwrap();
+    assert!(second.is_none(), "second concurrent window stays read-only");
+    drop(first);
+    let third = super::try_claim_settings_owner(&lock_dir).unwrap();
+    assert!(third.is_some(), "ownership becomes available again once the first window exits");
+    drop(third);
+    let _ = std::fs::remove_dir_all(&lock_dir);
 }
 
 #[test]

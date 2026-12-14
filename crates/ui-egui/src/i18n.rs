@@ -1141,6 +1141,10 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("New windows are not available here", "Neue Fenster sind hier nicht verfügbar"),
     ("Couldn't open a new window: {e}", "Ein neues Fenster konnte nicht geöffnet werden: {e}"),
     ("Save the document first to open it in a new window.", "Speichere das Dokument zuerst, um es in einem neuen Fenster zu öffnen."),
+    (
+        "Another PdfCraft window is open. Changes made here apply to this window only.",
+        "Ein weiteres PdfCraft-Fenster ist geöffnet. Änderungen hier gelten nur für dieses Fenster.",
+    ),
 ];
 
 /// This fork's German for plural wordings ([`trn`]) no catalog has as a plural: the English

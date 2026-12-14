@@ -181,6 +181,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     c("file.clear_recent", "Clear Recent Files", None, None, Nothing, "trash-2"),
     c("file.pin_folder", "Pin folder to Home…", FILE, None, Nothing, "folder-plus"),
     c("file.new_window", "New window", FILE, Some(Shortcut::cmd("N")), Nothing, "app-window"),
+    c("file.open_in_new_window", "Open in new window", None, None, Document, "app-window"),
     c("create.blank", "New blank PDF", FILE, None, Nothing, "file-plus-2"),
     c("page.copy", "Copy pages", None, None, Document, "copy"),
     c("page.cut", "Cut pages", None, None, Assembly, "scissors"),

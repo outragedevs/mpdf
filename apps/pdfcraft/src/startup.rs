@@ -219,33 +219,37 @@ pub(super) struct MonitorInfo {
     pub scale: f64,
 }
 
-/// Clamp an explicit `--window-pos` onto the nearest available monitor, returning both the clamped
-/// logical position and exact physical pixels computed with **that destination monitor's scale**
-/// (so mixed-DPI Windows setups place the window on the right monitor).
+/// Clamp an explicit `--window-pos` (in unified physical desktop pixels) onto the nearest
+/// available monitor, returning both the clamped logical position (in that monitor's scale) and
+/// exact physical pixels. Because physical virtual-screen rectangles never overlap across
+/// mixed-DPI monitors, monitor selection is completely independent of enumeration order.
 #[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "used by the Windows software runner and tests"))]
-pub(super) fn place_on_monitors(pos: egui::Pos2, monitors: &[MonitorInfo]) -> (egui::Pos2, Option<(i32, i32)>) {
-    const EDGE_MARGIN: f32 = 64.0;
-    let logical_rect = |m: MonitorInfo| {
-        let scale = if m.scale.is_finite() && m.scale > 0.0 { m.scale } else { 1.0 };
-        let min = egui::pos2((f64::from(m.origin_px.0) / scale) as f32, (f64::from(m.origin_px.1) / scale) as f32);
-        let size = egui::vec2((f64::from(m.size_px.0) / scale) as f32, (f64::from(m.size_px.1) / scale) as f32);
-        (egui::Rect::from_min_size(min, size), scale)
+pub(super) fn place_on_monitors(pos_px: egui::Pos2, monitors: &[MonitorInfo]) -> (egui::Pos2, Option<(i32, i32)>) {
+    const EDGE_MARGIN_POINTS: f64 = 64.0;
+    let phys_rect = |m: MonitorInfo| {
+        let min_x = f64::from(m.origin_px.0);
+        let min_y = f64::from(m.origin_px.1);
+        let max_x = min_x + f64::from(m.size_px.0);
+        let max_y = min_y + f64::from(m.size_px.1);
+        (min_x, min_y, max_x, max_y)
     };
     let clamp_in = |m: MonitorInfo| {
-        let (r, scale) = logical_rect(m);
-        let max_x = (r.max.x - EDGE_MARGIN).max(r.min.x);
-        let max_y = (r.max.y - EDGE_MARGIN).max(r.min.y);
-        let logical = egui::pos2(pos.x.clamp(r.min.x, max_x), pos.y.clamp(r.min.y, max_y));
-        let margin_px = (f64::from(EDGE_MARGIN) * scale).round() as i64;
-        let min_px_x = i64::from(m.origin_px.0);
-        let min_px_y = i64::from(m.origin_px.1);
-        let max_px_x = (min_px_x + i64::from(m.size_px.0) - margin_px).max(min_px_x);
-        let max_px_y = (min_px_y + i64::from(m.size_px.1) - margin_px).max(min_px_y);
-        let px_x = ((f64::from(logical.x) * scale).round() as i64).clamp(min_px_x, max_px_x) as i32;
-        let px_y = ((f64::from(logical.y) * scale).round() as i64).clamp(min_px_y, max_px_y) as i32;
+        let scale = if m.scale.is_finite() && m.scale > 0.0 { m.scale } else { 1.0 };
+        let margin_px = (EDGE_MARGIN_POINTS * scale).round();
+        let (min_x, min_y, max_x, max_y) = phys_rect(m);
+        let clamp_max_x = (max_x - margin_px).max(min_x);
+        let clamp_max_y = (max_y - margin_px).max(min_y);
+        let px_x = f64::from(pos_px.x).clamp(min_x, clamp_max_x).round() as i32;
+        let px_y = f64::from(pos_px.y).clamp(min_y, clamp_max_y).round() as i32;
+        let logical = egui::pos2((f64::from(px_x) / scale) as f32, (f64::from(px_y) / scale) as f32);
         (logical, (px_x, px_y))
     };
-    if let Some(monitor) = monitors.iter().copied().find(|&m| logical_rect(m).0.contains(pos)) {
+    let contains = |m: MonitorInfo| {
+        let (min_x, min_y, max_x, max_y) = phys_rect(m);
+        let (x, y) = (f64::from(pos_px.x), f64::from(pos_px.y));
+        x >= min_x && x < max_x && y >= min_y && y < max_y
+    };
+    if let Some(monitor) = monitors.iter().copied().find(|&m| contains(m)) {
         let (logical, phys) = clamp_in(monitor);
         return (logical, Some(phys));
     }
@@ -253,8 +257,12 @@ pub(super) fn place_on_monitors(pos: egui::Pos2, monitors: &[MonitorInfo]) -> (e
         .iter()
         .copied()
         .map(clamp_in)
-        .min_by(|(a, _), (b, _)| a.distance_sq(pos).total_cmp(&b.distance_sq(pos)))
-        .map_or((pos, None), |(logical, phys)| (logical, Some(phys)))
+        .min_by(|(_, (ax, ay)), (_, (bx, by))| {
+            let da = (f64::from(*ax) - f64::from(pos_px.x)).powi(2) + (f64::from(*ay) - f64::from(pos_px.y)).powi(2);
+            let db = (f64::from(*bx) - f64::from(pos_px.x)).powi(2) + (f64::from(*by) - f64::from(pos_px.y)).powi(2);
+            da.total_cmp(&db)
+        })
+        .map_or((pos_px, None), |(logical, phys)| (logical, Some(phys)))
 }
 
 /// UI-state options that must run *after* command-line files open (e.g. `--home on report.pdf`
@@ -324,7 +332,11 @@ pub(super) fn open_files_with_options(
         }
     } else if let Some((last, init)) = files.split_last() {
         open_files(app, init, two_paged);
-        app.open_path_with_launch_options(last, display_override, None, post_open);
+        let post_ui_fallback: Vec<(String, String)> = post_open.iter().filter(|(k, _)| !PdfCraftApp::is_document_option(k)).cloned().collect();
+        let outcome = app.open_path_with_launch_options(last, display_override, None, post_open);
+        if outcome == pdfcraft_ui_egui::OpenOutcome::Failed && !post_ui_fallback.is_empty() {
+            apply_options(app, &post_ui_fallback, false);
+        }
     }
 }
 
@@ -627,21 +639,23 @@ mod tests {
     }
 
     #[test]
-    fn place_on_monitors_uses_destination_monitor_dpi_and_clamps() {
+    fn place_on_monitors_uses_unified_physical_space_independent_of_order() {
         let primary = MonitorInfo { origin_px: (0, 0), size_px: (1920, 1080), scale: 1.0 };
         let hidpi_right = MonitorInfo { origin_px: (1920, 0), size_px: (2880, 1620), scale: 1.5 };
         let left = MonitorInfo { origin_px: (-1920, 0), size_px: (1920, 1080), scale: 1.0 };
-        let monitors = [primary, hidpi_right, left];
+        let forward = [primary, hidpi_right, left];
+        let reversed = [hidpi_right, primary, left];
 
-        // Primary monitor (1.0x): stays at (200, 150) logical & physical.
-        assert_eq!(place_on_monitors(egui::pos2(200.0, 150.0), &monitors), (egui::pos2(200.0, 150.0), Some((200, 150))));
-        // Secondary 1.5x monitor starts at logical x = 1920/1.5 = 1280..3200; a point at logical
-        // (1600, 100) lands at physical (2400, 150) using the destination monitor's 1.5x scale.
-        assert_eq!(place_on_monitors(egui::pos2(2000.0, 100.0), &monitors), (egui::pos2(2000.0, 100.0), Some((3000, 150))));
+        // A point at x = 1600 belongs unambiguously to `primary` (0..1920) regardless of monitor order.
+        assert_eq!(place_on_monitors(egui::pos2(1600.0, 150.0), &forward), (egui::pos2(1600.0, 150.0), Some((1600, 150))));
+        assert_eq!(place_on_monitors(egui::pos2(1600.0, 150.0), &reversed), (egui::pos2(1600.0, 150.0), Some((1600, 150))));
+        // A point at x = 2400 belongs unambiguously to `hidpi_right` (1920..4800, scale 1.5x).
+        assert_eq!(place_on_monitors(egui::pos2(2400.0, 150.0), &forward), (egui::pos2(1600.0, 100.0), Some((2400, 150))));
+        assert_eq!(place_on_monitors(egui::pos2(2400.0, 150.0), &reversed), (egui::pos2(1600.0, 100.0), Some((2400, 150))));
         // Left negative-coordinate monitor.
-        assert_eq!(place_on_monitors(egui::pos2(-1500.0, 100.0), &monitors), (egui::pos2(-1500.0, 100.0), Some((-1500, 100))));
-        // Far off-screen right snaps to hidpi_right's right edge minus 64 logical px (96 physical px).
-        assert_eq!(place_on_monitors(egui::pos2(9000.0, 200.0), &monitors), (egui::pos2(3136.0, 200.0), Some((4704, 300))));
+        assert_eq!(place_on_monitors(egui::pos2(-1500.0, 100.0), &forward), (egui::pos2(-1500.0, 100.0), Some((-1500, 100))));
+        // Far off-screen right snaps to hidpi_right's right edge minus 64*1.5 = 96 physical px (4704).
+        assert_eq!(place_on_monitors(egui::pos2(9000.0, 200.0), &forward), (egui::pos2(3136.0, 200.0 / 1.5), Some((4704, 200))));
         // Empty monitor list returns position unchanged with no physical override.
         assert_eq!(place_on_monitors(egui::pos2(40.0, 50.0), &[]), (egui::pos2(40.0, 50.0), None));
     }
@@ -676,6 +690,14 @@ mod tests {
         open_files_with_options(&mut app, &egui::Context::default(), std::slice::from_ref(&path_str), false, None, &opts, false);
         assert_eq!(app.views.len(), 1);
         assert!(app.all_tools_full, "--tools full stays expanded after opening the file");
+
+        // `--dialog preferences missing.pdf` still opens Preferences when the file fails to read.
+        let mut app = PdfCraftApp::new();
+        let missing = path.with_extension("does-not-exist.pdf").to_string_lossy().into_owned();
+        let opts = vec![("dialog".into(), "preferences".into()), ("page".into(), "2".into())];
+        open_files_with_options(&mut app, &egui::Context::default(), &[missing], false, None, &opts, false);
+        assert!(app.views.is_empty());
+        assert!(matches!(app.dialog, Some(pdfcraft_ui_egui::Dialog::Preferences)), "--dialog preferences applies even when file open fails");
 
         std::fs::remove_file(path).unwrap();
     }
