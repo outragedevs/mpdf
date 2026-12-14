@@ -138,7 +138,7 @@ pub struct SignDraft {
 impl SignDraft {
     /// Starts at Choose when there are IDs to show (even only unusable ones, so their reasons
     /// are seen), with the first usable one selected.
-    fn new(page: usize, rect: Option<[f64; 4]>, field: Option<String>, certify: Option<u8>, ids: &[DigitalIdEntry]) -> Self {
+    pub(crate) fn new(page: usize, rect: Option<[f64; 4]>, field: Option<String>, certify: Option<u8>, ids: &[DigitalIdEntry]) -> Self {
         Self {
             page,
             rect,
@@ -364,7 +364,7 @@ impl PdfCraftApp {
     }
 
     /// List OS key store signing identities (after the file-based IDs).
-    fn refresh_os_key_store_ids(&mut self) {
+    pub(crate) fn refresh_os_key_store_ids(&mut self) {
         self.digital_ids.retain(|e| !e.path.starts_with("keychain:") && !e.path.starts_with("windows:"));
         #[cfg(target_os = "macos")]
         if self.os_key_store_ids {

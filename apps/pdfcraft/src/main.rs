@@ -273,8 +273,11 @@ fn main() -> eframe::Result {
     };
     // Claim write ownership of `app.ron`: a sole `--new-window` instance still owns settings and
     // saves preferences/stamps normally; a second concurrent window sees `WouldBlock` and stays
-    // read-only until the primary window exits and releases `settings.lock`.
+    // read-only until the primary window exits and releases `settings.lock`. If the lock file
+    // cannot be created or locked, fail safe into read-only mode so two windows never race on
+    // `app.ron`, and inform the user.
     let mut read_only_settings = false;
+    let mut settings_lock_error = None;
     let settings_owner = std::sync::Arc::new(std::sync::Mutex::new(settings_dir().and_then(|dir| match try_claim_settings_owner(&dir) {
         Ok(Some(owner)) => Some(owner),
         Ok(None) => {
@@ -283,6 +286,8 @@ fn main() -> eframe::Result {
         }
         Err(e) => {
             log::warn!("couldn't claim settings lock in {}: {e}", dir.display());
+            read_only_settings = true;
+            settings_lock_error = Some(e.to_string());
             None
         }
     })));
@@ -320,6 +325,7 @@ fn main() -> eframe::Result {
         new_window,
         relaunch_primary,
         read_only_settings,
+        settings_lock_error,
         window_pos,
         open_ack,
         javascript,
@@ -890,10 +896,13 @@ struct Launch {
     new_window: bool,
     /// `--relaunch-primary`: internal flag preserving the primary role across a wgpu restart.
     relaunch_primary: bool,
-    /// Another mPDF instance currently owns `settings.lock`, so this window inherits `app.ron`
-    /// read-only and never overwrites it.
+    /// Another mPDF instance currently owns `settings.lock` (or locking failed), so this window
+    /// inherits `app.ron` read-only and never overwrites it.
     read_only_settings: bool,
-    /// `--window-pos X,Y`: explicit starting position in physical desktop pixels.
+    /// Error encountered while claiming `settings.lock`, surfaced to the user on startup.
+    settings_lock_error: Option<String>,
+    /// `--window-pos X,Y`: explicit starting position (physical desktop pixels on Windows, logical
+    /// screen points on macOS and Linux).
     window_pos: Option<egui::Pos2>,
     /// `--open-ack <name>`: one-shot open confirmation marker in the recovery folder.
     open_ack: Option<String>,
@@ -1060,6 +1069,7 @@ fn app_creator<'a>(
         new_window: _,
         relaunch_primary: _,
         read_only_settings,
+        settings_lock_error,
         window_pos,
         open_ack,
         javascript,
@@ -1092,6 +1102,9 @@ fn app_creator<'a>(
         // The system's reopen-windows choice (macOS) starts the preference; a saved choice replaces it.
         app.reopen_last_session = reopen::system_default();
         configure_startup_settings(&mut app, cc.storage, read_only_settings, window_pos, javascript, software.is_some(), settings_owner);
+        if let Some(err) = settings_lock_error {
+            app.notify_fmt("Settings couldn't be locked ({e}); preferences are read-only in this window.", &[("e", &err)]);
+        }
         app.window_state = pdfcraft_ui_egui::window_state::WindowState::started_with(cc.storage);
         app.integrated_titlebar = integrated;
         // Windows' Animation effects setting, which Preferences ▸ Animation effects follows unless

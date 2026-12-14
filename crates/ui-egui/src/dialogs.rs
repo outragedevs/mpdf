@@ -1405,6 +1405,14 @@ fn dialog_print(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> 
 /// `Dialog::Signature` content. Returns `false` when it has its own buttons and no footer is wanted.
 fn dialog_signature(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> bool {
     let t = Tokens::get(ui.ctx());
+    if app.read_only_settings {
+        ui.label(
+            egui::RichText::new(tl!("This secondary window uses read-only settings. A signature created here is for this window only."))
+                .small()
+                .color(t.text_muted),
+        );
+        ui.add_space(6.0);
+    }
     let (go, cancel, browse) =
         crate::fill_sign::signature_pad(ui, &t, &mut app.signature_draft, &mut app.signature_preview, &mut app.signature_photo);
     req.apply = go;
@@ -1441,6 +1449,12 @@ fn dialog_preferences(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pendin
                 .small()
                 .color(t.text_muted),
         );
+        ui.add_space(4.0);
+        let mut js = app.session.javascript();
+        if ui.add(widgets::checkbox(&mut js, tl!("Enable Acrobat JavaScript (this window only)"))).changed() {
+            app.session.set_javascript(js);
+            app.javascript_override = if js { None } else { Some(false) };
+        }
     }
     ui.add_space(10.0);
     // The settings outgrow a short window: scroll them rather than run off the screen.

@@ -198,6 +198,16 @@ impl Host for crate::PdfCraftApp {
             self.open_tab_in_new_window_result(index, None)?;
             return Ok(json!({ "ran": id }));
         }
+        if self.read_only_settings {
+            match id {
+                "file.clear_recent" => return Err("Recent files can only be cleared in the primary window.".into()),
+                "file.pin_folder" => return Err("Pinned folders can only be changed in the primary window.".into()),
+                "sign.fill.signature.remove" | "sign.fill.initials.remove" => {
+                    return Err("Saved signatures can only be changed in the primary window.".into());
+                }
+                _ => {}
+            }
+        }
         self.execute(id);
         Ok(json!({ "ran": id }))
     }
@@ -269,6 +279,13 @@ mod tests {
         app.new_window_launcher = None;
         let unavailable = app.command("file.new_window").expect_err("missing launcher must return an error");
         assert!(unavailable.contains("not available"), "{unavailable}");
+
+        // Commands blocked in read-only secondary windows return an actionable error over `ui.command`.
+        app.read_only_settings = true;
+        app.recent.push(crate::RecentFile { name: "r.pdf".into(), path: "/tmp/r.pdf".into(), pages: 1, size: 10 });
+        assert!(app.command("file.clear_recent").is_err(), "blocked clear_recent returns an error");
+        assert!(app.command("file.pin_folder").is_err(), "blocked pin_folder returns an error");
+        app.read_only_settings = false;
 
         // `file.open_in_new_window` moves the active tab through the control channel with
         // child-open confirmation and surfaces errors for unsaved documents.

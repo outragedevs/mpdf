@@ -153,6 +153,16 @@ impl crate::PdfCraftApp {
         if !self.read_only_settings {
             return true;
         }
+        // Defer promotion while signing, picking a file, showing a non-Preferences modal, or
+        // actively placing a locally created signature/initials so `restore` never invalidates a
+        // live `SignDraft` index or replaces a pending signature before use.
+        if self.sign_draft.is_some()
+            || self.pickers.pending()
+            || (self.dialog.is_some() && !matches!(self.dialog, Some(crate::Dialog::Preferences)))
+            || matches!(self.quick_tool, crate::QuickTool::Fill(crate::fill_sign::FillTool::Signature | crate::fill_sign::FillTool::Initials))
+        {
+            return false;
+        }
         let Some(promoter) = self.settings_promoter.as_ref() else {
             return false;
         };
@@ -162,6 +172,9 @@ impl crate::PdfCraftApp {
         let local_recent = std::mem::take(&mut self.local_recent_opens);
         if let Some(json) = promoted.saved_json {
             self.restore(&json);
+            if self.os_key_store_ids {
+                self.refresh_os_key_store_ids();
+            }
         }
         // Keep an explicit `--javascript=off` launch override active even if the closing primary
         // window saved `true`, but never let an inherited `on` override a newer saved `false`.
@@ -968,5 +981,18 @@ mod ui_tests {
         assert!(!child.session.javascript(), "inherited --javascript=on must not override saved false");
         assert!(child.signature.is_none(), "deleted signature is cleared on promotion");
         assert!(child.initials.is_none(), "deleted initials are cleared on promotion");
+
+        // Promotion is deferred while a signing dialog / SignDraft is active so `digital_ids`
+        // indices are never invalidated underneath an open signing session.
+        let mut signing = crate::PdfCraftApp::new();
+        signing.read_only_settings = true;
+        signing.sign_draft = Some(crate::sign_ui::SignDraft::new(0, None, None, None, &[]));
+        signing.settings_promoter =
+            Some(std::sync::Arc::new(|| Some(crate::PromotedSettings { saved_json: None, writer: std::sync::Arc::new(|_| Ok(())) })));
+        assert!(!signing.try_promote_settings(), "promotion waits while signing is active");
+        assert!(signing.read_only_settings);
+        signing.sign_draft = None;
+        assert!(signing.try_promote_settings(), "promotion completes once signing ends");
+        assert!(!signing.read_only_settings);
     }
 }

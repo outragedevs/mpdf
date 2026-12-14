@@ -724,6 +724,9 @@ impl PdfCraftApp {
                     &[("tool", &crate::i18n::in_sentence(tl!(tool.label())))],
                 );
             }
+            "sign.fill.signature.remove" | "sign.fill.initials.remove" if self.read_only_settings => {
+                self.notify_tr("Saved signatures can only be changed in the primary PdfCraft window.");
+            }
             "sign.fill.signature.remove" => self.signature = None,
             "sign.fill.initials.remove" => self.initials = None,
             "sign.fill.signature.change" | "sign.fill.initials.change" => {

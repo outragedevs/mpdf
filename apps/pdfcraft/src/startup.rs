@@ -21,8 +21,8 @@ pub(super) struct Arguments {
     /// losing its software presenter, so it keeps the primary role even without `--restart-files`
     /// while a restarting secondary window stays secondary even with `--restart-files`.
     pub relaunch_primary: bool,
-    /// `--window-pos X,Y`: open the window at this logical screen position instead of restoring
-    /// the last saved position.
+    /// `--window-pos X,Y`: open the window at this desktop position (physical pixels on Windows,
+    /// logical screen points on macOS/Linux) instead of restoring the last saved position.
     pub window_pos: Option<egui::Pos2>,
     window_pos_error: Option<String>,
     /// `--open-ack <name>`: one-shot confirmation marker in the recovery folder written once the
@@ -242,8 +242,8 @@ fn parse_bool_flag(flag: &str, raw: &str) -> Result<bool, String> {
     }
 }
 
-/// Parse `--window-pos X,Y` (logical points, allowing negative coordinates for monitors left of
-/// or above the primary monitor).
+/// Parse `--window-pos X,Y` (physical desktop pixels on Windows, logical screen points on
+/// macOS/Linux; allows negative coordinates for monitors left of or above the primary monitor).
 pub(super) fn parse_window_pos(raw: &str) -> Result<egui::Pos2, String> {
     const LIMIT: f32 = 100_000.0;
     let Some((x, y)) = raw.split_once(',') else {
