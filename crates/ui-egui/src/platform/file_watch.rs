@@ -530,7 +530,7 @@ impl PdfCraftApp {
         let mut unchanged = self.watch.sent_active == active;
         if self.reload_changed_files {
             for v in &self.views {
-                if !self.watch.seen_docs.insert(v.id) {
+                if !self.watch.seen_docs.insert(v.id) || self.recovered_paths.contains(&v.id) {
                     continue;
                 }
                 let Some(path) = self.session.get(v.id).and_then(|d| d.path.as_deref()) else { continue };
@@ -550,7 +550,7 @@ impl PdfCraftApp {
             let mut list: Vec<Watched> = Vec::new();
             if self.reload_changed_files {
                 for v in &self.views {
-                    if !self.watch.seen_docs.insert(v.id) {
+                    if !self.watch.seen_docs.insert(v.id) || self.recovered_paths.contains(&v.id) {
                         continue;
                     }
                     let Some(path) = self.session.get(v.id).and_then(|d| d.path.as_deref()) else { continue };
@@ -627,6 +627,9 @@ impl PdfCraftApp {
     /// A watched file has a new version: reload its document, or ask first when it has unsaved
     /// changes.
     fn file_changed(&mut self, c: Changed) {
+        if self.recovered_paths.contains(&c.doc) {
+            return;
+        }
         let Some(i) = self.views.iter().position(|v| v.id == c.doc) else { return };
         // A dialog acts on the active document when its OK is pressed: replacing the document
         // under it would apply the dialog to another version (#3917). Keep the newest version
@@ -668,6 +671,9 @@ impl PdfCraftApp {
     /// The notice bar's Reload: read the file now and replace the document, unsaved changes and
     /// all.
     fn reload_from_disk(&mut self, doc: DocId) {
+        if self.recovered_paths.contains(&doc) {
+            return;
+        }
         let Some(i) = self.views.iter().position(|v| v.id == doc) else { return };
         let Some(path) = self.session.get(doc).and_then(|d| d.path.clone()) else { return };
         let stamp = Stamp::at(&path);

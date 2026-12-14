@@ -68,6 +68,22 @@ impl Session {
         Ok(out)
     }
 
+    /// Filtered PDF bytes for handing off an unsaved/pathless tab to another window: enforces
+    /// `max_bytes` BEFORE allocating a save buffer, then applies the normal save filter
+    /// (`drop_unlinked: true` so deleted comments or cleared redaction marks do not leak into the
+    /// handed-off baseline, while keeping signed PDFs incremental without rewriting them).
+    pub fn handoff_bytes(&self, id: DocId, max_bytes: usize) -> Result<Arc<Vec<u8>>, EditError> {
+        let doc = self.get(id).ok_or(EditError::NoDocument)?;
+        if doc.bytes.len() > max_bytes || doc.editor.as_ref().is_some_and(|e| e.saved.len() > max_bytes) {
+            return Err(EditError::Write("handoff document is too large".into()));
+        }
+        let out = self.save_bytes(id)?;
+        if out.len() > max_bytes {
+            return Err(EditError::Write("handoff document is too large".into()));
+        }
+        Ok(out)
+    }
+
     /// A compact, garbage-collected rewrite (Save As ▸ "Optimized" / Reduce File Size groundwork).
     pub fn save_full_bytes(&self, id: DocId) -> Result<Arc<Vec<u8>>, EditError> {
         let doc = self.get(id).ok_or(EditError::NoDocument)?;

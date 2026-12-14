@@ -648,6 +648,46 @@ impl RecoveryStore {
         }
     }
 
+    /// Mark an in-flight handoff confirmation marker as cancelled by the source window (e.g. the
+    /// user closed the source tab and chose "Don't save" after the child started), so a child that
+    /// already read the bundle aborts before opening or persisting a recovery snapshot.
+    pub fn cancel_open_ack(&self, name: &str) {
+        if !Self::is_open_ack_name(name) {
+            return;
+        }
+        let path = self.dir.join(name);
+        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            return;
+        }
+        if let Err(e) = crate::editing::write_atomically(&path.to_string_lossy(), b"cancel\n") {
+            log::warn!("couldn't write handoff cancellation {name}: {e}");
+        }
+    }
+
+    /// Whether the source window explicitly cancelled this handoff (`"cancel"`). Removes the
+    /// marker when cancelled.
+    pub fn is_open_ack_cancelled(&self, name: &str) -> bool {
+        use std::io::Read;
+        if !Self::is_open_ack_name(name) {
+            return false;
+        }
+        let path = self.dir.join(name);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { return false };
+        if !meta.is_file() || meta.len() > MAX_OPEN_ACK_BYTES {
+            return false;
+        }
+        let mut buf = String::new();
+        if File::open(&path).and_then(|f| f.take(MAX_OPEN_ACK_BYTES).read_to_string(&mut buf)).is_err() {
+            return false;
+        }
+        if buf.trim() == "cancel" {
+            let _ = std::fs::remove_file(&path);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Whether `name` is a valid plain handoff bundle identifier created by [`Self::write_handoff`].
     /// Disallows path separators, dots and traversal sequences so `--handoff` never touches files
     /// outside the private recovery folder.

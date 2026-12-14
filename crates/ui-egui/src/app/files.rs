@@ -1316,6 +1316,12 @@ impl PdfCraftApp {
         launch_options: Vec<(String, String)>,
     ) -> Result<(), String> {
         let open_ack = self.startup_open_ack.take();
+        if let Some((store, ack)) = &open_ack
+            && store.is_open_ack_cancelled(ack)
+        {
+            self.remove_handoff(name);
+            return Err("handoff cancelled by source window".into());
+        }
         let (meta, bytes) = match self.read_handoff(name) {
             Ok(bundle) => bundle,
             Err(e) => {
@@ -1403,6 +1409,15 @@ impl PdfCraftApp {
         }
         if meta.redactions.applied > 0 || meta.redactions.restores_saved() {
             self.redactions.insert(id, meta.redactions);
+        }
+        // Check once more right before persisting a recovery snapshot in case the user closed the
+        // source tab ("Don't save") while this child was parsing the handed-off PDF.
+        if let Some((store, ack)) = &open_ack
+            && store.is_open_ack_cancelled(ack)
+        {
+            self.close_tab(view_idx);
+            self.remove_handoff(name);
+            return Err("handoff cancelled by source window".into());
         }
         // Persist a durable recovery snapshot BEFORE removing the handoff bundle or confirming
         // `--open-ack` so there is never a crash-recovery gap after the parent closes its tab.

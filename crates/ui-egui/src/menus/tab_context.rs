@@ -464,7 +464,7 @@ impl crate::PdfCraftApp {
                 return true;
             }
             if let Some(ack) = &pending.ack_name {
-                pending.store.remove_open_ack(ack);
+                pending.store.cancel_open_ack(ack);
             }
             if let Some(handoff) = &pending.handoff_name {
                 pending.store.remove_handoff(handoff);
@@ -652,12 +652,6 @@ impl crate::PdfCraftApp {
         if self.pending_handoff_stages.iter().any(|s| s.tab_key == tab_key) {
             return Ok(());
         }
-        // Check the size cap and take an O(1) Arc handle to the current working PDF bytes before
-        // any allocation or serialization on the UI thread (already verified non-encrypted and free
-        // of in-memory password field values above).
-        if doc.bytes.len() as u64 > crate::recovery::MAX_HANDOFF_BYTES {
-            return Err("couldn't prepare document handoff: handoff document is too large".into());
-        }
         let meta = crate::HandoffMeta {
             name: doc.name.clone(),
             path: clean_path.clone(),
@@ -668,7 +662,11 @@ impl crate::PdfCraftApp {
             xfa_scripts_off: doc.xfa_scripts_off(),
         };
         let expected_generation = doc.edit_generation();
-        let bytes = doc.bytes.clone();
+        // Enforce `MAX_HANDOFF_BYTES` before allocating, then apply the normal save filter
+        // (`drop_unlinked: true`) so deleted comments or cleared redaction marks cannot leak into
+        // the handed-off baseline while keeping signed PDFs incremental.
+        let max_bytes = usize::try_from(crate::recovery::MAX_HANDOFF_BYTES).unwrap_or(usize::MAX);
+        let bytes = self.session.handoff_bytes(id, max_bytes).map_err(|e| format!("couldn't prepare document handoff: {e}"))?;
         let close_source_tab = self.views.len() > 1;
         let position_physical = position.is_some() && !cfg!(target_os = "macos");
         let javascript = Some(self.session.javascript());
@@ -1924,6 +1922,110 @@ mod tests {
         live_app.open_bytes("rpc.pdf", None, base_pdf.to_vec()).unwrap();
         let err = live_app.open_tab_in_new_window_sync(0, None).expect_err("sync RPC reports launch failure");
         assert!(err.contains("spawn boom"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handoff_filters_unlinked_objects_honors_cancel_and_skips_file_watch() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("pdfcraft-handoff-round8-{}-{nonce}", std::process::id()));
+        let base_pdf = include_bytes!("../../tests/data/form.pdf");
+        let store = crate::RecoveryStore::new(dir.join("rec"));
+        store.claim();
+
+        // 1. Deleted unsaved comments are filtered out via `drop_unlinked` before handoff so they
+        //    never leak into the handed-off baseline.
+        let mut filter_app = crate::PdfCraftApp::new();
+        filter_app.enable_recovery(store.clone());
+        let filter_launched = std::sync::Arc::new(std::sync::Mutex::new(Vec::<crate::new_window::NewWindowRequest>::new()));
+        let filter_sink = std::sync::Arc::clone(&filter_launched);
+        filter_app.new_window_launcher = Some(std::sync::Arc::new(move |req| {
+            filter_sink.lock().unwrap().push(req.clone());
+            Ok(())
+        }));
+        filter_app.open_bytes("notes.pdf", None, base_pdf.to_vec()).unwrap();
+        let note_id = filter_app.views[0].id;
+        filter_app
+            .session
+            .apply(
+                note_id,
+                pdfcraft_engine::Edit::AddAnnotation(pdfcraft_engine::NewAnnotation {
+                    page: 0,
+                    shape: pdfcraft_engine::Shape::Note { at: [100.0, 700.0], icon: pdfcraft_engine::NoteIcon::Comment },
+                    style: pdfcraft_engine::Style::default(),
+                    contents: "TOP_SECRET_DELETED_NOTE".into(),
+                    author: String::new(),
+                }),
+            )
+            .unwrap();
+        let last_annot = filter_app.session.get(note_id).unwrap().info.annotations.last().unwrap().index;
+        filter_app.session.apply(note_id, pdfcraft_engine::Edit::DeleteAnnotation { page: 0, index: last_annot }).unwrap();
+        assert!(filter_app.open_tab_in_new_window(0, None));
+        let filter_req = filter_launched.lock().unwrap().remove(0);
+        let (_, handoff_bytes) = store.take_handoff(&filter_req.handoff.unwrap()).unwrap();
+        assert!(
+            !handoff_bytes.windows(b"TOP_SECRET_DELETED_NOTE".len()).any(|w| w == b"TOP_SECRET_DELETED_NOTE"),
+            "deleted unsaved comment must be stripped before handoff"
+        );
+
+        // 2. Parent cancellation via `cancel_open_ack` aborts a child that opens the bundle
+        //    before it persists any recovery snapshot or keeps the discarded draft open.
+        let cancel_proto_store = crate::RecoveryStore::new(dir.join("cancel-proto"));
+        cancel_proto_store.claim();
+        let proto_handoff = cancel_proto_store
+            .write_handoff(
+                &crate::HandoffMeta {
+                    name: "cancelled.pdf".into(),
+                    path: None,
+                    dirty: true,
+                    placed_signature: false,
+                    redactions: crate::Redactions::default(),
+                    instance: cancel_proto_store.instance(),
+                    xfa_scripts_off: false,
+                },
+                base_pdf,
+            )
+            .unwrap();
+        let proto_ack = cancel_proto_store.create_open_ack().unwrap();
+        cancel_proto_store.cancel_open_ack(&proto_ack);
+        let mut cancelled_child = crate::PdfCraftApp::new();
+        cancelled_child.enable_recovery(cancel_proto_store.clone());
+        cancelled_child.set_open_ack(cancel_proto_store.clone(), proto_ack);
+        assert!(cancelled_child.open_handoff_with_launch_options(&proto_handoff, None, Vec::new()).is_err());
+        assert!(cancelled_child.views.is_empty(), "cancelled child opens no tab");
+        assert!(!cancel_proto_store.has_handoff(&proto_handoff), "cancelled child removes handoff bundle");
+
+        // 3. `watch_files` ignores documents in `recovered_paths` so disk edits to the original
+        //    file never trigger a reload prompt or overwrite a handed-off draft.
+        let orig_path = dir.join("watched-orig.pdf");
+        std::fs::write(&orig_path, base_pdf).unwrap();
+        let draft_handoff = store
+            .write_handoff(
+                &crate::HandoffMeta {
+                    name: "watched-orig.pdf".into(),
+                    path: Some(orig_path.to_string_lossy().into_owned()),
+                    dirty: true,
+                    placed_signature: false,
+                    redactions: crate::Redactions::default(),
+                    instance: store.instance(),
+                    xfa_scripts_off: false,
+                },
+                base_pdf,
+            )
+            .unwrap();
+        let mut watch_app = crate::PdfCraftApp::new();
+        watch_app.enable_recovery(store.clone());
+        watch_app.open_handoff_with_launch_options(&draft_handoff, None, Vec::new()).unwrap();
+        let watch_ctx = egui::Context::default();
+        watch_app.reload_changed_files = true;
+        watch_app.run_inline = true;
+        watch_app.watch_files(&watch_ctx);
+        let mut modified = base_pdf.to_vec();
+        modified.extend_from_slice(b"\n%disk-edit\n");
+        std::fs::write(&orig_path, &modified).unwrap();
+        watch_app.watch_files(&watch_ctx);
+        assert!(!watch_app.views[0].disk_changed, "handed-off draft is not watched for disk reloads");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
