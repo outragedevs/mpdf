@@ -32,6 +32,10 @@ pub(super) struct Arguments {
     /// this window confirms the open).
     pub open_ack: Option<String>,
     open_ack_error: Option<String>,
+    /// `--handoff <name>`: one-shot handoff bundle in the private recovery folder for opening an
+    /// unsaved or pathless non-encrypted tab in a newly spawned window.
+    pub handoff: Option<String>,
+    handoff_error: Option<String>,
     /// `--javascript=on|off`: explicit JavaScript preference forwarded from a launching window so
     /// newly spawned windows immediately honor the parent's current setting before opening files.
     pub javascript: Option<bool>,
@@ -71,6 +75,12 @@ impl Arguments {
         if let Some(err) = &self.open_ack_error {
             return Some(err.clone());
         }
+        if let Some(err) = &self.handoff_error {
+            return Some(err.clone());
+        }
+        if self.handoff.is_some() && (!flags.is_empty() || !self.files.is_empty()) {
+            return Some("--handoff cannot be combined with files or other document actions".into());
+        }
         if let Some(err) = &self.javascript_error {
             return Some(err.clone());
         }
@@ -100,6 +110,8 @@ impl Arguments {
             && self.window_pos_error.is_none()
             && self.open_ack.is_none()
             && self.open_ack_error.is_none()
+            && self.handoff.is_none()
+            && self.handoff_error.is_none()
             && self.javascript.is_none()
             && self.javascript_error.is_none()
             && !self.files.is_empty()
@@ -147,6 +159,30 @@ impl Arguments {
                 }
                 "--new-window" => parsed.new_window = true,
                 "--relaunch-primary" => parsed.relaunch_primary = true,
+                "--handoff" => match args.next() {
+                    Some(name) if pdfcraft_ui_egui::RecoveryStore::is_handoff_name(&name) => {
+                        parsed.handoff = Some(name);
+                        parsed.handoff_error = None;
+                    }
+                    Some(name) => {
+                        parsed.handoff = None;
+                        parsed.handoff_error = Some(format!("--handoff {name:?}: invalid handoff bundle name"));
+                    }
+                    None => {
+                        parsed.handoff = None;
+                        parsed.handoff_error = Some("--handoff requires a handoff bundle name".into());
+                    }
+                },
+                flag if flag.starts_with("--handoff=") => {
+                    let name = flag.trim_start_matches("--handoff=");
+                    if pdfcraft_ui_egui::RecoveryStore::is_handoff_name(name) {
+                        parsed.handoff = Some(name.to_owned());
+                        parsed.handoff_error = None;
+                    } else {
+                        parsed.handoff = None;
+                        parsed.handoff_error = Some(format!("--handoff {name:?}: invalid handoff bundle name"));
+                    }
+                }
                 "--open-ack" => match args.next() {
                     Some(name) if pdfcraft_ui_egui::RecoveryStore::is_open_ack_name(&name) => {
                         parsed.open_ack = Some(name);
@@ -424,6 +460,36 @@ pub(super) fn apply_options(app: &mut PdfCraftApp, options: &[(String, String)],
         if let Err(e) = result {
             log::warn!("--{k} {v}: {e}");
         }
+    }
+}
+
+/// Open a one-shot `--handoff <name>` bundle with launch-time document and UI options (`--page`,
+/// `--zoom`, `--two-paged`, …) applied in their original order.
+pub(super) fn open_handoff_with_options(
+    app: &mut PdfCraftApp,
+    ctx: &egui::Context,
+    handoff: &str,
+    two_paged: bool,
+    options: &[(String, String)],
+    defer_layout: bool,
+) {
+    let mut post_open = Vec::new();
+    let mut pre_open = Vec::new();
+    for (k, v) in options {
+        if PdfCraftApp::is_document_option(k) || is_post_open_ui_option(k) {
+            post_open.push((k.clone(), v.clone()));
+        } else {
+            pre_open.push((k.clone(), v.clone()));
+        }
+    }
+    apply_options(app, &pre_open, false);
+    let display_override = two_paged.then_some((pdfcraft_ui_egui::canvas::PageLayout::TwoUp, false));
+    let mut opened = false;
+    app.with_inline_context(ctx, |app| {
+        opened = app.open_handoff_with_launch_options(handoff, display_override, post_open).is_ok();
+    });
+    if !opened && defer_layout {
+        apply_options(app, options, true);
     }
 }
 
@@ -806,6 +872,73 @@ mod tests {
         assert!(physical.window_pos_physical);
         assert!(!physical.may_hand_off());
         assert!(physical.validation_error().is_none());
+
+        let handoff = parse(&["--new-window", "--handoff", "handoff-1-2-3", "--page", "2"]);
+        assert_eq!(handoff.handoff.as_deref(), Some("handoff-1-2-3"));
+        assert!(!handoff.may_hand_off());
+        assert!(handoff.validation_error().is_none());
+        let handoff_eq = parse(&["--handoff=handoff-9-8-7"]);
+        assert_eq!(handoff_eq.handoff.as_deref(), Some("handoff-9-8-7"));
+        assert!(!handoff_eq.may_hand_off());
+        assert!(handoff_eq.validation_error().is_none());
+        for bad in [
+            &["--handoff"][..],
+            &["--handoff", "../escape"],
+            &["--handoff=handoff-1.bin"],
+            &["--handoff", "handoff-1-2-3", "a.pdf"],
+            &["--handoff", "handoff-1-2-3", "--combine"],
+        ] {
+            let parsed = parse(bad);
+            assert!(!parsed.may_hand_off());
+            assert!(parsed.validation_error().is_some(), "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn open_handoff_with_options_restores_dirty_view_and_confirms_ack() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("pdfcraft-handoff-startup-{}-{nonce}", std::process::id()));
+        let store = pdfcraft_ui_egui::RecoveryStore::new(&dir);
+        let bytes = pdfcraft_engine::Session::new().create_blank(595.0, 842.0, 3).unwrap();
+        let fp = pdfcraft_ui_egui::RecoveryStore::content_fingerprint(&bytes);
+        let meta = pdfcraft_ui_egui::HandoffMeta {
+            name: "Draft.pdf".into(),
+            path: Some("/tmp/Draft.pdf".into()),
+            dirty: true,
+            placed_signature: true,
+            redactions: pdfcraft_ui_egui::Redactions { applied: 1, ..Default::default() },
+            instance: None,
+            xfa_scripts_off: false,
+        };
+        let handoff_name = store.write_handoff(&meta, &bytes).unwrap();
+        let ack_name = store.create_open_ack().unwrap();
+
+        let mut app = PdfCraftApp::new();
+        app.enable_recovery(store.clone());
+        app.set_open_ack(store.clone(), ack_name.clone());
+        let opts = vec![("page".into(), "3".into()), ("zoom".into(), "150".into())];
+        open_handoff_with_options(&mut app, &egui::Context::default(), &handoff_name, false, &opts, false);
+
+        assert_eq!(app.views.len(), 1);
+        let id = app.views[0].id;
+        let doc = app.session.get(id).unwrap();
+        assert_eq!(doc.name, "Draft.pdf");
+        assert_eq!(doc.path.as_deref(), Some("/tmp/Draft.pdf"));
+        assert!(doc.dirty, "dirty flag preserved across handoff");
+        assert!(!doc.has_revert_base(), "handed-off dirty document disables Revert until saved");
+        assert!(app.session.autosave_snapshots().is_empty(), "dirty handoff persisted its recovery snapshot before confirming");
+        assert_eq!(app.redactions.get(&id).copied().unwrap_or_default().applied, 1, "redaction state preserved across handoff");
+        assert_eq!(app.views[0].current, 2, "--page 3 applied");
+        assert!((app.views[0].zoom - 1.5).abs() < 0.01, "--zoom 150 applied");
+        assert_eq!(store.poll_open_ack(&ack_name), pdfcraft_ui_egui::OpenAckState::Opened(Some(fp)));
+        assert!(store.take_handoff(&handoff_name).is_err(), "handoff bundle deleted after open");
+
+        // Verify the child wrote a real recovery snapshot on disk before confirming open_ack.
+        let snapshot_count =
+            std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().ends_with(".pdf")).count();
+        assert_eq!(snapshot_count, 1, "child wrote its own recovery snapshot immediately");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

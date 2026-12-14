@@ -91,6 +91,9 @@ impl PdfCraftApp {
         // with no document step.
         (commands::is_enabled(spec, &self.session, self.active_ids().map(|(_, id)| id))
             || spec.needs == commands::Needs::Undo && self.page_typing_unapplied()
+            || spec.needs == commands::Needs::Revert
+                && self.page_typing_unapplied()
+                && self.active_ids().and_then(|(_, id)| self.session.get(id)).is_some_and(|d| d.has_revert_base())
             || spec.needs == commands::Needs::Redo && self.open_box_can_redo())
             && (spec.id != "edit.copy"
                 || self.active.and_then(|i| self.views.get(i)).is_some_and(|v| {
@@ -133,6 +136,10 @@ impl PdfCraftApp {
         match spec.needs {
             commands::Needs::Undo => tl!("Nothing to undo").to_string(),
             commands::Needs::Redo => tl!("Nothing to redo").to_string(),
+            commands::Needs::Revert => match self.active_ids().and_then(|(_, id)| self.session.get(id)) {
+                Some(d) if !d.has_revert_base() => tl!("Save the document first to revert to a saved version").to_string(),
+                _ => tl!("Nothing to undo").to_string(),
+            },
             commands::Needs::FillForms if self.active.is_some() => tl!("This document has no form fields you can fill in").to_string(),
             commands::Needs::HasComments if self.active.is_some() => tl!("This document has no comments to flatten").to_string(),
             commands::Needs::HasFields if self.active.is_some() => tl!("This document has no form fields to flatten").to_string(),

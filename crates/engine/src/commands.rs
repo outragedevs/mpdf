@@ -52,6 +52,8 @@ pub enum Needs {
     Undo,
     /// There is something to redo.
     Redo,
+    /// There is something to undo and a saved baseline exists to revert to.
+    Revert,
     /// A document is open in two-page view. The engine has no views, so it checks the
     /// document and the frontend checks the view.
     TwoPageView,
@@ -197,7 +199,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     c("file.save_fixed", "Save as non-editable PDF…", FILE, None, Copying, "file-lock-2"),
     c("file.close", "Close file", FILE, Some(Shortcut::cmd("W")), Document, "x"),
     c("file.close_all", "Close all", FILE, Some(Shortcut::cmd_shift("W")), Document, "x"),
-    c("file.revert", "Revert", FILE, None, Undo, "rotate-ccw"),
+    c("file.revert", "Revert", FILE, None, Revert, "rotate-ccw"),
     c("print.dialog", "Print…", FILE, Some(Shortcut::cmd("P")), Printing, "printer"),
     c("file.properties", "Document properties…", FILE, Some(Shortcut::cmd("D")), Document, "info"),
     c("file.word_count", "Word count…", FILE, None, Copying, "hash"),
@@ -466,6 +468,7 @@ pub fn is_enabled(spec: &CommandSpec, session: &Session, active: Option<DocId>) 
         Unlock => doc.is_some_and(|d| d.can_unlock()),
         Undo => doc.is_some_and(|d| d.can_undo().is_some()),
         Redo => doc.is_some_and(|d| d.can_redo().is_some()),
+        Revert => doc.is_some_and(|d| d.can_revert()),
     }
 }
 

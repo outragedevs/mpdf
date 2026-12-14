@@ -68,6 +68,22 @@ impl Session {
         Ok(out)
     }
 
+    /// Filtered PDF bytes for handing off an unsaved/pathless tab to another window: enforces
+    /// `max_bytes` BEFORE allocating a save buffer, then applies the normal save filter
+    /// (`drop_unlinked: true` so deleted comments or cleared redaction marks do not leak into the
+    /// handed-off baseline, while keeping signed PDFs incremental without rewriting them).
+    pub fn handoff_bytes(&self, id: DocId, max_bytes: usize) -> Result<Arc<Vec<u8>>, EditError> {
+        let doc = self.get(id).ok_or(EditError::NoDocument)?;
+        if doc.bytes.len() > max_bytes || doc.editor.as_ref().is_some_and(|e| e.saved.len() > max_bytes) {
+            return Err(EditError::Write("handoff document is too large".into()));
+        }
+        let out = self.save_bytes(id)?;
+        if out.len() > max_bytes {
+            return Err(EditError::Write("handoff document is too large".into()));
+        }
+        Ok(out)
+    }
+
     /// A compact, garbage-collected rewrite (Save As ▸ "Optimized" / Reduce File Size groundwork).
     pub fn save_full_bytes(&self, id: DocId) -> Result<Arc<Vec<u8>>, EditError> {
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
@@ -156,6 +172,7 @@ impl Session {
                 editor.saved = editor.cos.bytes().clone();
                 editor.saved_keys = keys;
                 editor.unsaved_file = false;
+                editor.no_revert_base = false;
                 fast_unchanged = true;
             } else {
                 let reopened = match checked_cos {
@@ -189,6 +206,7 @@ impl Session {
                 editor.saved = bytes;
                 editor.saved_keys = keys;
                 editor.unsaved_file = false;
+                editor.no_revert_base = false;
                 fast_incremental = clean_incremental;
             }
         }
@@ -261,6 +279,9 @@ impl Session {
     /// File ▸ Revert: back to the last saved version (or the file as opened). Undo history is
     /// cleared, as in Acrobat, and its scripts start afresh.
     pub fn revert(&mut self, id: DocId) -> Result<(), EditError> {
+        if self.docs.iter().find(|d| d.id == id).and_then(|d| d.editor.as_ref()).is_some_and(|e| e.no_revert_base) {
+            return Err(EditError::Reopen("the last saved version is not available to revert to".into()));
+        }
         self.invalidate_javascript(id);
         let doc = self.doc_mut(id)?;
         doc.clear_save_caches();
@@ -362,6 +383,9 @@ impl Session {
                     path: d.path.clone(),
                     bytes,
                     encrypted: d.info.encrypted || d.editor.as_ref().is_some_and(|e| e.cos.security().is_some()),
+                    xfa_initialized: d.info.xfa.is_some(),
+                    no_revert_base: d.editor.as_ref().is_some_and(|e| e.no_revert_base),
+                    xfa_scripts_off: d.xfa_scripts_off,
                 });
             }
         }
@@ -388,6 +412,43 @@ impl Session {
             }
             d.generation += 1;
             d.snapshot_generation = d.generation; // its bytes are already in the recovery store
+        }
+    }
+
+    /// Mark a recovered document as having no saved baseline for `File ▸ Revert` until saved.
+    pub fn mark_no_revert_base(&mut self, id: DocId) {
+        if let Some(d) = self.docs.iter_mut().find(|d| d.id == id)
+            && let Some(e) = d.editor.as_mut()
+        {
+            e.no_revert_base = true;
+        }
+    }
+
+    /// Restore the `xfa_scripts_off` lockout on a handed-off or recovered XFA form whose scripts
+    /// previously ran past their budget, so editing a field in the new window cannot re-trigger them.
+    pub fn disable_xfa_scripts(&mut self, id: DocId) {
+        if let Some(d) = self.docs.iter_mut().find(|d| d.id == id) {
+            d.xfa_scripts_off = true;
+            d.xfa_template = None;
+        }
+    }
+
+    /// Mark a document opened from a one-shot `--handoff` bundle: restores its path suggestion and,
+    /// when `dirty` is true, marks it dirty, disables `File ▸ Revert` until saved (since `editor.saved`
+    /// is the handed-off snapshot rather than the last saved file on disk), and marks it immediately
+    /// due for autosave in the new window.
+    pub fn mark_handed_off(&mut self, id: DocId, path: Option<String>, dirty: bool) {
+        if let Some(d) = self.docs.iter_mut().find(|d| d.id == id) {
+            d.path = path;
+            if dirty {
+                d.dirty = true;
+                if let Some(e) = d.editor.as_mut() {
+                    e.unsaved_file = true;
+                    e.no_revert_base = true;
+                }
+                d.generation += 1;
+                d.snapshot_generation = d.generation.wrapping_sub(1);
+            }
         }
     }
 

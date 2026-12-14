@@ -75,7 +75,7 @@ pub use editing::download_mime_type;
 pub const MIN_WINDOW_SIZE: [f32; 2] = [480.0, 520.0];
 pub use editing::{CloseRequest, SaveTarget};
 pub use files::{ExtractDraft, FilePurpose, FileRequest, RotateDraft, SplitDraft, SplitMode, SplitPlan};
-pub use recovery::{AUTOSAVE_SECS, OpenAckState, RecoveryMeta, RecoveryStore};
+pub use recovery::{AUTOSAVE_SECS, HandoffMeta, OpenAckState, RecoveryMeta, RecoveryStore};
 use theme::{ThemeKind, ThemePreference};
 
 mod app;
@@ -284,7 +284,7 @@ struct PendingDestination {
 
 /// What Apply redactions did to a document since its last save, which decides the name Save
 /// proposes and whether it asks where.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Redactions {
     /// How many Apply redactions steps are in effect. While it is above 0, Save proposes the
     /// name with `_Redacted` ([`pdfcraft_engine::redacted_file_name`]), and while it is above
@@ -453,7 +453,7 @@ pub struct PdfCraftApp {
     /// them into the page (#2149). Off once the user says not to ask again.
     pub ask_to_lock_signatures: bool,
     /// Documents with a Fill & Sign signature placed since their last save, asked about on
-    /// saving (#2149). Not part of the recovery data: a recovered document isn't asked.
+    /// saving (#2149). Carried across handoffs and recovery snapshots so the prompt is not skipped.
     pub(crate) placed_signatures: std::collections::HashSet<pdfcraft_engine::DocId>,
     /// What Apply redactions did to each document since its last save ([`Redactions`]). Kept by
     /// document, not by tab: a split view shows one document in several tabs, and Save, Rename
@@ -644,6 +644,11 @@ pub struct PdfCraftApp {
     /// Tabs moved to a newly spawned window, waiting for that child process to confirm the file
     /// opened before closing the source tab here.
     pub(crate) pending_window_moves: Vec<tab_context::PendingWindowMove>,
+    /// In-flight background jobs preparing `--handoff` bundles off the UI thread.
+    pub(crate) pending_handoff_stages: Vec<tab_context::PendingHandoffStage>,
+    /// Cached tear-off block reason for the active tab drag `(view_key, doc_id, edit_gen, dirty, reason)`
+    /// so hovering a dragged tab outside the window does not re-scan form/XFA fields every frame.
+    pub(crate) tab_drag_detach_cache: Option<(u64, DocId, u64, bool, Option<&'static str>)>,
     /// One-shot confirmation marker (`--open-ack`) waiting to be attached to this child window's
     /// startup target document open request.
     pub(crate) startup_open_ack: Option<(RecoveryStore, String)>,
@@ -822,6 +827,10 @@ pub struct PdfCraftApp {
     /// Entries left by a previous session, offered in the Recovery dialog.
     pub recoverable: Vec<RecoveryMeta>,
     recovery_keys: std::collections::HashMap<DocId, String>,
+    /// Orphaned `handoff-*` bundles recovered into a tab whose immediate snapshot promotion failed;
+    /// kept separate from `recovery_keys` so the next autosave writes under a normal snapshot key
+    /// and cleans up the old `.bin`/`.meta` bundle only after succeeding.
+    orphaned_handoff_keys: std::collections::HashMap<DocId, String>,
     /// Recovered documents whose path came from a recovery sidecar and no save has confirmed
     /// yet: their first Save asks where, starting at that path, instead of writing it (#3923).
     recovered_paths: std::collections::HashSet<DocId>,

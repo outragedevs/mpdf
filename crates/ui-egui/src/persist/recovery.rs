@@ -52,6 +52,23 @@ pub struct RecoveryMeta {
     /// snapshots from before it.
     #[serde(default)]
     pub instance: Option<String>,
+    /// The snapshot holds an already-initialized XFA form, so recovery must skip open-time XFA
+    /// dataset import and opening scripts to preserve user edits.
+    #[serde(default)]
+    pub xfa_initialized: bool,
+    /// A Fill & Sign signature/initials was placed since the last save, so the first save after
+    /// recovery still asks whether to lock it (#2149).
+    #[serde(default)]
+    pub placed_signature: bool,
+    /// Pending redaction save-naming state (`_Redacted` / avoiding overwrite of redacted files).
+    #[serde(default)]
+    pub redactions: crate::Redactions,
+    /// The document has no saved on-disk baseline for `File ▸ Revert` until saved in this window.
+    #[serde(default)]
+    pub no_revert_base: bool,
+    /// XFA scripts were disabled for this document after running past their budget.
+    #[serde(default)]
+    pub xfa_scripts_off: bool,
 }
 
 /// The recovery folder.
@@ -177,9 +194,13 @@ impl RecoveryStore {
     /// is no longer held is a crash's leftover and is removed. The name comes from the sidecar,
     /// which is untrusted, so only a plain `instance-….lock` name in the folder is looked at.
     fn written_by_a_live_instance(&self, meta: &RecoveryMeta) -> bool {
-        let Some(name) = meta.instance.as_deref() else { return false };
+        self.instance_lock_is_live(meta.instance.as_deref(), false)
+    }
+
+    fn instance_lock_is_live(&self, instance: Option<&str>, treat_own_as_live: bool) -> bool {
+        let Some(name) = instance else { return false };
         if self.own_lock().is_some_and(|l| l.name == name) {
-            return false;
+            return treat_own_as_live;
         }
         let plain = name.starts_with("instance-")
             && name.ends_with(".lock")
@@ -234,41 +255,84 @@ impl RecoveryStore {
     }
 
     pub fn remove(&self, key: &str) {
+        if Self::is_handoff_name(key) {
+            self.remove_handoff(key);
+            return;
+        }
         let _ = std::fs::remove_file(self.dir.join(format!("{key}.json")));
         let _ = std::fs::remove_file(self.dir.join(format!("{key}.pdf")));
     }
 
-    /// Snapshots, newest first, leaving out what another running instance is autosaving.
+    /// Snapshots, newest first, leaving out what another running instance is autosaving (and any
+    /// in-flight handoff bundles owned by a live instance; handoff bundles orphaned by a crashed
+    /// parent are surfaced so the user can recover or discard them).
     /// Listing never removes a snapshot; missing metadata uses the file name.
     pub fn list(&self) -> Vec<RecoveryMeta> {
         let Ok(dir) = std::fs::read_dir(&self.dir) else { return Vec::new() };
         let mut out = Vec::new();
         for entry in dir.flatten() {
             let path = entry.path();
-            if path.extension().and_then(std::ffi::OsStr::to_str) != Some("pdf") || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            if !entry.file_type().is_ok_and(|t| t.is_file()) {
                 continue;
             }
+            let ext = path.extension().and_then(std::ffi::OsStr::to_str);
             let Some(key) = path.file_stem().and_then(std::ffi::OsStr::to_str) else { continue };
-            let meta = read_meta(&path.with_extension("json"))
-                .and_then(|m| if m.key == key { Ok(m) } else { Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "snapshot key mismatch")) });
-            out.push(meta.unwrap_or_else(|e| {
-                log::warn!("recovering snapshot without metadata: {}: {e}", path.display());
+            if ext == Some("pdf") {
+                let meta = read_meta(&path.with_extension("json")).and_then(|m| {
+                    if m.key == key { Ok(m) } else { Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "snapshot key mismatch")) }
+                });
+                out.push(meta.unwrap_or_else(|e| {
+                    log::warn!("recovering snapshot without metadata: {}: {e}", path.display());
+                    let saved_at = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_secs());
+                    RecoveryMeta {
+                        key: key.to_string(),
+                        name: format!("{key}.pdf"),
+                        path: None,
+                        saved_at,
+                        // This is only a display hint; opening the PDF still detects encryption.
+                        encrypted: false,
+                        instance: None,
+                        xfa_initialized: false,
+                        placed_signature: false,
+                        redactions: crate::Redactions::default(),
+                        no_revert_base: false,
+                        xfa_scripts_off: false,
+                    }
+                }));
+            } else if ext == Some("bin") && Self::is_handoff_name(key) {
+                let handoff_meta = read_handoff_meta(&path.with_extension("meta")).ok();
+                if handoff_meta.as_ref().is_some_and(|m| self.instance_lock_is_live(m.instance.as_deref(), true)) {
+                    continue;
+                }
                 let saved_at = entry
                     .metadata()
                     .and_then(|m| m.modified())
                     .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(0, |d| d.as_secs());
-                RecoveryMeta {
+                let (name, orig_path, placed_signature, redactions, xfa_scripts_off) = match handoff_meta {
+                    Some(m) => (m.name, m.path, m.placed_signature, m.redactions, m.xfa_scripts_off),
+                    None => (format!("{key}.pdf"), None, false, crate::Redactions::default(), false),
+                };
+                out.push(RecoveryMeta {
                     key: key.to_string(),
-                    name: format!("{key}.pdf"),
-                    path: None,
+                    name,
+                    path: orig_path,
                     saved_at,
-                    // This is only a display hint; opening the PDF still detects encryption.
                     encrypted: false,
                     instance: None,
-                }
-            }));
+                    xfa_initialized: true,
+                    placed_signature,
+                    redactions,
+                    no_revert_base: true,
+                    xfa_scripts_off,
+                });
+            }
         }
         out.retain(|m| !self.written_by_a_live_instance(m));
         out.sort_by_key(|m| std::cmp::Reverse(m.saved_at));
@@ -278,6 +342,9 @@ impl RecoveryStore {
     /// Rewrite `meta`'s sidecar when it is missing, unreadable or names another key (a snapshot
     /// recovered without metadata), so damaged metadata doesn't stay behind. The PDF is untouched.
     pub fn repair_meta(&self, meta: &RecoveryMeta) {
+        if Self::is_handoff_name(&meta.key) {
+            return;
+        }
         let path = self.dir.join(format!("{}.json", meta.key));
         let readable = read_meta(&path).is_ok_and(|m| m.key == meta.key);
         if readable {
@@ -295,9 +362,27 @@ impl RecoveryStore {
     /// Only a regular file is read, and no more than it held when it was opened: anyone who can
     /// write the recovery folder can put a FIFO there, which would hold the read forever, or a
     /// link to a device such as `/dev/zero`, which never ends (#3923). Snapshots have no size
-    /// limit of their own, as autosave writes whatever the document holds.
+    /// limit of their own, as autosave writes whatever the document holds; orphaned handoff
+    /// bundles enforce [`MAX_HANDOFF_BYTES`].
     pub fn read(&self, key: &str) -> std::io::Result<Vec<u8>> {
         use std::io::Read;
+        if Self::is_handoff_name(key) {
+            let path = self.dir.join(format!("{key}{HANDOFF_BIN_END}"));
+            let meta = std::fs::symlink_metadata(&path)?;
+            if !meta.is_file() {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "handoff entry is not a regular file"));
+            }
+            let len = meta.len();
+            if len > MAX_HANDOFF_BYTES {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "handoff document is too large"));
+            }
+            let mut bytes = Vec::new();
+            File::open(&path)?.take(len.saturating_add(1)).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > len {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "handoff document grew while it was read"));
+            }
+            return Ok(bytes);
+        }
         let path = self.dir.join(format!("{key}.pdf"));
         let meta = std::fs::metadata(&path)?;
         if !meta.is_file() {
@@ -320,11 +405,17 @@ impl RecoveryStore {
         let Ok(dir) = std::fs::read_dir(&self.dir) else { return };
         for entry in dir.flatten() {
             let path = entry.path();
-            // Only sidecars whose PDF is gone: they hold no document content.
-            if path.extension().and_then(std::ffi::OsStr::to_str) == Some("json")
-                && entry.file_type().is_ok_and(|t| t.is_file())
-                && !path.with_extension("pdf").exists()
-            {
+            if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            let ext = path.extension().and_then(std::ffi::OsStr::to_str);
+            // Only sidecars whose payload is gone: they hold no document content.
+            let orphan_json = ext == Some("json") && !path.with_extension("pdf").exists();
+            let orphan_handoff_meta = ext == Some("meta")
+                && path.file_stem().and_then(std::ffi::OsStr::to_str).is_some_and(Self::is_handoff_name)
+                && !path.with_extension("bin").exists()
+                && !read_handoff_meta(&path).ok().is_some_and(|m| self.instance_lock_is_live(m.instance.as_deref(), true));
+            if orphan_json || orphan_handoff_meta {
                 let _ = std::fs::remove_file(&path);
             }
         }
@@ -345,6 +436,42 @@ const MAX_RESTART_FILES_BYTES: u64 = 1 << 20;
 const OPEN_ACK_START: &str = "open-ack-";
 const OPEN_ACK_END: &str = ".txt";
 const MAX_OPEN_ACK_BYTES: u64 = 128;
+
+const HANDOFF_START: &str = "handoff-";
+const HANDOFF_BIN_END: &str = ".bin";
+const HANDOFF_META_END: &str = ".meta";
+const MAX_HANDOFF_NAME_LEN: usize = 96;
+/// Maximum PDF payload allowed in a one-shot `--handoff` bundle (checked on both write and read so
+/// a planted or oversized file cannot exhaust memory before the app reports an error).
+pub const MAX_HANDOFF_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Metadata written alongside the working PDF bytes when handing off an unsaved or pathless
+/// non-encrypted tab to a newly spawned window (`--handoff <name>`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HandoffMeta {
+    /// Display title for the tab (original filename or untitled name).
+    pub name: String,
+    /// Original file path on disk, if any. Always treated as a Save-As suggestion until confirmed
+    /// (`recovered_paths`, #3923), so an untrusted sidecar can never overwrite an arbitrary file.
+    pub path: Option<String>,
+    /// Whether the handed-off document had unsaved edits.
+    pub dirty: bool,
+    /// Whether a Fill & Sign signature/initials was placed since the last save, so the child still
+    /// asks whether to lock it on first save (#2149).
+    #[serde(default)]
+    pub placed_signature: bool,
+    /// Pending redaction save-naming state (`_Redacted` / avoiding overwrite of redacted files).
+    #[serde(default)]
+    pub redactions: crate::Redactions,
+    /// The lock file of the parent instance that staged this handoff bundle, so live transfers are
+    /// ignored by `list()`/`clear()` while bundles orphaned by a crashed parent are surfaced for
+    /// recovery or cleanup.
+    #[serde(default)]
+    pub instance: Option<String>,
+    /// XFA scripts were disabled for this document after running past their budget.
+    #[serde(default)]
+    pub xfa_scripts_off: bool,
+}
 
 /// Status of a one-shot open confirmation between a parent window and a newly spawned child.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -492,9 +619,22 @@ impl RecoveryStore {
             return OpenAckState::Failed;
         }
         let mut buf = String::new();
-        let Ok(_) = File::open(&path).and_then(|f| f.take(MAX_OPEN_ACK_BYTES).read_to_string(&mut buf)) else {
+        let Ok(file) = File::open(&path) else {
             return OpenAckState::Pending;
         };
+        let locked = match file.try_lock_shared() {
+            Ok(()) => true,
+            Err(TryLockError::WouldBlock) => return OpenAckState::Pending,
+            Err(TryLockError::Error(_)) => false,
+        };
+        let read_ok = (&file).take(MAX_OPEN_ACK_BYTES).read_to_string(&mut buf).is_ok();
+        if locked {
+            let _ = file.unlock();
+        }
+        drop(file);
+        if !read_ok {
+            return OpenAckState::Pending;
+        }
         let trimmed = buf.trim();
         if trimmed == "ok" {
             let _ = std::fs::remove_file(&path);
@@ -520,6 +660,210 @@ impl RecoveryStore {
             let _ = std::fs::remove_file(&path);
         }
     }
+
+    /// Mark an in-flight handoff confirmation marker as cancelled by the source window (e.g. the
+    /// user closed the source tab and chose "Don't save" after the child started), so a child that
+    /// already read the bundle aborts before committing (and cleans up any recovery snapshot it
+    /// wrote). Serialized with [`Self::commit_open_ack_if_pending`] via an exclusive file lock.
+    pub fn cancel_open_ack(&self, name: &str) {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        if !Self::is_open_ack_name(name) {
+            return;
+        }
+        let path = self.dir.join(name);
+        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            return;
+        }
+        let Ok(mut file) = File::options().read(true).write(true).open(&path) else { return };
+        let locked = file.lock().is_ok();
+        let mut buf = String::new();
+        let _ = (&file).take(MAX_OPEN_ACK_BYTES).read_to_string(&mut buf);
+        if buf.trim() == "pending" && file.seek(SeekFrom::Start(0)).is_ok() && file.set_len(0).is_ok() && file.write_all(b"cancel\n").is_ok() {
+            let _ = file.sync_all();
+        }
+        if locked {
+            let _ = file.unlock();
+        }
+    }
+
+    /// Atomically transition an open-confirmation marker from `"pending"` to `"ok:<fp>"` (or
+    /// `"ok"`), serialized against [`Self::cancel_open_ack`] with an exclusive file lock.
+    /// Returns `false` if the source window already cancelled the handoff (`"cancel"`), in which
+    /// case the marker is removed so the caller can close its tab and delete its recovery snapshot.
+    pub fn commit_open_ack_if_pending(&self, name: &str, fingerprint: Option<&str>) -> bool {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        if !Self::is_open_ack_name(name) {
+            return true;
+        }
+        let path = self.dir.join(name);
+        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            return true;
+        }
+        let Ok(mut file) = File::options().read(true).write(true).open(&path) else {
+            return true;
+        };
+        let locked = file.lock().is_ok();
+        let mut buf = String::new();
+        let _ = (&file).take(MAX_OPEN_ACK_BYTES).read_to_string(&mut buf);
+        let cancelled = buf.trim() == "cancel";
+        if !cancelled {
+            let payload = match fingerprint {
+                Some(fp) if !fp.is_empty() => format!("ok:{fp}\n"),
+                _ => "ok\n".to_owned(),
+            };
+            if file.seek(SeekFrom::Start(0)).is_ok() && file.set_len(0).is_ok() && file.write_all(payload.as_bytes()).is_ok() {
+                let _ = file.sync_all();
+            }
+        }
+        if locked {
+            let _ = file.unlock();
+        }
+        drop(file);
+        if cancelled {
+            let _ = std::fs::remove_file(&path);
+            return false;
+        }
+        true
+    }
+
+    /// Whether the source window explicitly cancelled this handoff (`"cancel"`). Removes the
+    /// marker when cancelled.
+    pub fn is_open_ack_cancelled(&self, name: &str) -> bool {
+        use std::io::Read;
+        if !Self::is_open_ack_name(name) {
+            return false;
+        }
+        let path = self.dir.join(name);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { return false };
+        if !meta.is_file() || meta.len() > MAX_OPEN_ACK_BYTES {
+            return false;
+        }
+        let mut buf = String::new();
+        if File::open(&path).and_then(|f| f.take(MAX_OPEN_ACK_BYTES).read_to_string(&mut buf)).is_err() {
+            return false;
+        }
+        if buf.trim() == "cancel" {
+            let _ = std::fs::remove_file(&path);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether `name` is a valid plain handoff bundle identifier created by [`Self::write_handoff`].
+    /// Disallows path separators, dots and traversal sequences so `--handoff` never touches files
+    /// outside the private recovery folder.
+    pub fn is_handoff_name(name: &str) -> bool {
+        name.len() <= MAX_HANDOFF_NAME_LEN
+            && name.strip_prefix(HANDOFF_START).is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    }
+
+    /// Stage a one-shot handoff bundle (`<name>.bin` + `<name>.meta`) in the private recovery
+    /// folder for a newly spawned window. Uses `.bin`/`.meta` (not `.pdf`/`.json`) so crash
+    /// recovery listing and cleanup never mistake an in-flight handoff for a crashed autosave.
+    pub fn write_handoff(&self, meta: &HandoffMeta, bytes: &[u8]) -> std::io::Result<String> {
+        self.write_handoff_with_limit(meta, bytes, MAX_HANDOFF_BYTES)
+    }
+
+    fn write_handoff_with_limit(&self, meta: &HandoffMeta, bytes: &[u8], max_bytes: u64) -> std::io::Result<String> {
+        if bytes.len() as u64 > max_bytes {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "handoff document is too large"));
+        }
+        self.create_dir()?;
+        let mut stamped = meta.clone();
+        if stamped.instance.is_none() {
+            stamped.instance = self.instance();
+        }
+        let name = format!("{HANDOFF_START}{}-{}-{}", now_secs(), std::process::id(), CLAIMS.fetch_add(1, Ordering::Relaxed));
+        let bin_path = self.dir.join(format!("{name}{HANDOFF_BIN_END}"));
+        let meta_path = self.dir.join(format!("{name}{HANDOFF_META_END}"));
+        // Publish `.meta` (carrying the live owner's instance lock) BEFORE `.bin`: `list()` scans
+        // `*.bin` and skips bundles owned by a live instance, so another window scanning mid-write
+        // can never mistake a live handoff for an orphaned `.bin` without metadata.
+        let json = serde_json::to_vec(&stamped).map_err(std::io::Error::other)?;
+        crate::editing::write_atomically(&meta_path.to_string_lossy(), &json)?;
+        if let Err(e) = crate::editing::write_atomically(&bin_path.to_string_lossy(), bytes) {
+            let _ = std::fs::remove_file(&meta_path);
+            return Err(e);
+        }
+        Ok(name)
+    }
+
+    /// Read a staged handoff bundle created by [`Self::write_handoff`] without deleting it yet,
+    /// verifying both files are regular files (no symlinks/FIFOs, #3923) within [`MAX_HANDOFF_BYTES`].
+    /// Callers remove the bundle via [`Self::remove_handoff`] once the handed-off document is
+    /// safely open and persisted in the child's recovery store.
+    pub fn read_handoff(&self, name: &str) -> std::io::Result<(HandoffMeta, Vec<u8>)> {
+        self.read_handoff_with_limit(name, MAX_HANDOFF_BYTES)
+    }
+
+    fn read_handoff_with_limit(&self, name: &str, max_bytes: u64) -> std::io::Result<(HandoffMeta, Vec<u8>)> {
+        use std::io::Read;
+        if !Self::is_handoff_name(name) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid handoff bundle name"));
+        }
+        let bin_path = self.dir.join(format!("{name}{HANDOFF_BIN_END}"));
+        let meta_path = self.dir.join(format!("{name}{HANDOFF_META_END}"));
+        let meta_stat = std::fs::symlink_metadata(&meta_path)?;
+        let bin_stat = std::fs::symlink_metadata(&bin_path)?;
+        if !meta_stat.is_file() || !bin_stat.is_file() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "handoff entry is not a regular file"));
+        }
+        if meta_stat.len() > MAX_META_BYTES {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "handoff metadata is too large"));
+        }
+        let mut meta_bytes = Vec::new();
+        File::open(&meta_path)?.take(MAX_META_BYTES.saturating_add(1)).read_to_end(&mut meta_bytes)?;
+        if meta_bytes.len() as u64 > MAX_META_BYTES {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "handoff metadata grew while it was read"));
+        }
+        let meta: HandoffMeta = serde_json::from_slice(&meta_bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        if meta.name.trim().is_empty() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "handoff metadata has an empty document name"));
+        }
+        let bin_len = bin_stat.len();
+        if bin_len > max_bytes {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "handoff document is too large"));
+        }
+        let limit = bin_len.min(max_bytes);
+        let mut bytes = Vec::new();
+        File::open(&bin_path)?.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "handoff document grew while it was read"));
+        }
+        Ok((meta, bytes))
+    }
+
+    /// Consume a one-shot handoff bundle created by [`Self::write_handoff`], verifying both files
+    /// are regular files (no symlinks/FIFOs, #3923) with bounded reads and removing them on read.
+    pub fn take_handoff(&self, name: &str) -> std::io::Result<(HandoffMeta, Vec<u8>)> {
+        let result = self.read_handoff(name);
+        self.remove_handoff(name);
+        result
+    }
+
+    /// Whether either file of a staged handoff bundle still exists on disk.
+    pub fn has_handoff(&self, name: &str) -> bool {
+        if !Self::is_handoff_name(name) {
+            return false;
+        }
+        [HANDOFF_META_END, HANDOFF_BIN_END].iter().any(|end| std::fs::symlink_metadata(self.dir.join(format!("{name}{end}"))).is_ok())
+    }
+
+    /// Remove an unconsumed handoff bundle (on spawn failure, child open failure, timeout or exit).
+    /// Removes `.bin` BEFORE `.meta` so another window scanning `*.bin` mid-removal never sees a
+    /// payload without its owner-instance metadata and mistakes it for an orphaned draft.
+    pub fn remove_handoff(&self, name: &str) {
+        if !Self::is_handoff_name(name) {
+            return;
+        }
+        for end in [HANDOFF_BIN_END, HANDOFF_META_END] {
+            let path = self.dir.join(format!("{name}{end}"));
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
 }
 
 /// The most a sidecar may hold. One PdfCraft writes is a name, a path and a few fields, well under
@@ -536,6 +880,27 @@ fn read_meta(path: &Path) -> std::io::Result<RecoveryMeta> {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "recovery metadata is too large"));
     }
     serde_json::from_slice(&bytes).map_err(std::io::Error::other)
+}
+
+fn read_handoff_meta(path: &Path) -> std::io::Result<HandoffMeta> {
+    use std::io::Read;
+    let stat = std::fs::symlink_metadata(path)?;
+    if !stat.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "handoff metadata is not a regular file"));
+    }
+    if stat.len() > MAX_META_BYTES {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "handoff metadata is too large"));
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?.take(MAX_META_BYTES.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_META_BYTES {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "handoff metadata grew while it was read"));
+    }
+    let meta: HandoffMeta = serde_json::from_slice(&bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    if meta.name.trim().is_empty() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "handoff metadata has an empty document name"));
+    }
+    Ok(meta)
 }
 
 fn now_secs() -> u64 {
@@ -556,6 +921,7 @@ struct PendingWrite {
     meta: RecoveryMeta,
     bytes: Arc<Vec<u8>>,
     wake: Option<egui::Context>,
+    cleanup_handoff: Option<String>,
 }
 
 #[derive(Default)]
@@ -650,9 +1016,16 @@ impl AutosaveWriter {
         meta: RecoveryMeta,
         bytes: Arc<Vec<u8>>,
         wake: Option<egui::Context>,
+        cleanup_handoff: Option<String>,
     ) -> std::io::Result<()> {
         if !self.ensure_thread() {
-            return store.write(&meta, &bytes);
+            let res = store.write(&meta, &bytes);
+            if res.is_ok()
+                && let Some(handoff) = &cleanup_handoff
+            {
+                store.remove_handoff(handoff);
+            }
+            return res;
         }
         let mut state = lock_writer(&self.shared.state);
         state.next_seq = state.next_seq.wrapping_add(1);
@@ -660,7 +1033,7 @@ impl AutosaveWriter {
         state.latest_seq.insert(meta.key.clone(), seq);
         state.failed.retain(|(_, k)| k != &meta.key);
         self.shared.has_failures.store(!state.failed.is_empty(), Ordering::Release);
-        let job = PendingWrite { seq, doc, store, meta, bytes, wake };
+        let job = PendingWrite { seq, doc, store, meta, bytes, wake, cleanup_handoff };
         if let Some(existing) = state.pending.iter_mut().find(|p| p.meta.key == job.meta.key) {
             *existing = job;
         } else {
@@ -859,6 +1232,10 @@ fn autosave_worker(shared: Arc<WriterShared>) {
         };
         if cancelled_after_write {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.store.remove(&job.meta.key)));
+        } else if result.is_ok()
+            && let Some(handoff) = &job.cleanup_handoff
+        {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.store.remove_handoff(handoff)));
         }
         let mut notify_wake = None;
         {
@@ -943,9 +1320,21 @@ impl PdfCraftApp {
         let Some(store) = self.recovery.clone() else { return };
         for snap in self.session.autosave_snapshots() {
             let key = self.recovery_keys.entry(snap.doc).or_insert_with(|| format!("{}-{}-{}", now_secs(), std::process::id(), snap.doc.0)).clone();
-            let meta =
-                RecoveryMeta { key, name: snap.name, path: snap.path, saved_at: now_secs(), encrypted: snap.encrypted, instance: store.instance() };
-            if let Err(e) = self.autosave_writer.enqueue(snap.doc, store.clone(), meta, snap.bytes, Some(ctx.clone())) {
+            let meta = RecoveryMeta {
+                key,
+                name: snap.name,
+                path: snap.path,
+                saved_at: now_secs(),
+                encrypted: snap.encrypted,
+                instance: store.instance(),
+                xfa_initialized: snap.xfa_initialized,
+                placed_signature: self.placed_signatures.contains(&snap.doc),
+                redactions: self.redactions.get(&snap.doc).copied().unwrap_or_default(),
+                no_revert_base: snap.no_revert_base,
+                xfa_scripts_off: snap.xfa_scripts_off,
+            };
+            let cleanup_handoff = self.orphaned_handoff_keys.get(&snap.doc).cloned();
+            if let Err(e) = self.autosave_writer.enqueue(snap.doc, store.clone(), meta, snap.bytes, Some(ctx.clone()), cleanup_handoff) {
                 log::warn!("autosave failed: {e}");
                 self.session.autosave_failed(snap.doc);
             }
@@ -957,13 +1346,26 @@ impl PdfCraftApp {
     pub(crate) fn autosave_into(&mut self, store: &RecoveryStore) {
         for snap in self.session.autosave_snapshots() {
             let key = self.recovery_keys.entry(snap.doc).or_insert_with(|| format!("{}-{}-{}", now_secs(), std::process::id(), snap.doc.0)).clone();
-            let meta =
-                RecoveryMeta { key, name: snap.name, path: snap.path, saved_at: now_secs(), encrypted: snap.encrypted, instance: store.instance() };
+            let meta = RecoveryMeta {
+                key,
+                name: snap.name,
+                path: snap.path,
+                saved_at: now_secs(),
+                encrypted: snap.encrypted,
+                instance: store.instance(),
+                xfa_initialized: snap.xfa_initialized,
+                placed_signature: self.placed_signatures.contains(&snap.doc),
+                redactions: self.redactions.get(&snap.doc).copied().unwrap_or_default(),
+                no_revert_base: snap.no_revert_base,
+                xfa_scripts_off: snap.xfa_scripts_off,
+            };
             if let Err(e) = store.write(&meta, &snap.bytes) {
                 log::warn!("autosave failed: {e}");
                 // Still due: the next autosave writes it. After `renew_recovery` there is no
                 // older snapshot to fall back on.
                 self.session.autosave_failed(snap.doc);
+            } else if let Some(handoff) = self.orphaned_handoff_keys.remove(&snap.doc) {
+                store.remove_handoff(&handoff);
             }
         }
     }
@@ -976,23 +1378,76 @@ impl PdfCraftApp {
         self.recovery.as_ref().map(|store| store.take_restart_files(name)).unwrap_or_default()
     }
 
-    /// Drop a document's recovery entry (it was saved, discarded or closed).
-    pub(crate) fn forget_recovery(&mut self, doc: pdfcraft_engine::DocId) {
-        // Saved (to a destination the user chose), closed or reloaded from its file: the path is
-        // no longer only what the sidecar said.
-        self.recovered_paths.remove(&doc);
+    /// Read a staged `--handoff` bundle from this app's recovery store without removing it yet.
+    pub(crate) fn read_handoff(&self, name: &str) -> std::io::Result<(HandoffMeta, Vec<u8>)> {
+        let store = self
+            .recovery
+            .as_ref()
+            .or(self.restart_store.as_ref())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "recovery folder is unavailable"))?;
+        store.read_handoff(name)
+    }
+
+    /// Remove a staged `--handoff` bundle from this app's recovery store.
+    pub(crate) fn remove_handoff(&self, name: &str) {
+        if let Some(store) = self.recovery.as_ref().or(self.restart_store.as_ref()) {
+            store.remove_handoff(name);
+        }
+    }
+
+    /// Synchronously persist a recovery snapshot for document `id` if it is due.
+    /// Returns `true` when the document does not need a snapshot or its snapshot was durably
+    /// written to `self.recovery`, and `false` otherwise.
+    pub(crate) fn autosave_doc_now(&mut self, id: pdfcraft_engine::DocId) -> bool {
+        if !self.session.autosave_due(id) {
+            return true;
+        }
+        if self.recovery.is_none() {
+            return false;
+        }
+        self.autosave_now();
+        !self.session.autosave_due(id)
+    }
+
+    /// Consume a one-shot `--handoff` bundle from this app's recovery store.
+    pub fn take_handoff(&self, name: &str) -> std::io::Result<(HandoffMeta, Vec<u8>)> {
+        let store = self
+            .recovery
+            .as_ref()
+            .or(self.restart_store.as_ref())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "recovery folder is unavailable"))?;
+        store.take_handoff(name)
+    }
+
+    /// Drop a document's on-disk recovery snapshot without clearing [`Self::recovered_paths`]
+    /// (used when replacing a snapshot in place via [`Self::renew_recovery`], where the user has
+    /// not yet confirmed the path via Save).
+    fn drop_recovery_snapshot(&mut self, doc: pdfcraft_engine::DocId) {
         if let (Some(store), Some(key)) = (&self.recovery, self.recovery_keys.remove(&doc))
             && self.autosave_writer.cancel_and_wait_key(&key)
         {
             store.remove(&key);
         }
+        if let (Some(store), Some(handoff)) = (&self.recovery, self.orphaned_handoff_keys.remove(&doc)) {
+            store.remove_handoff(&handoff);
+        }
+    }
+
+    /// Drop a document's recovery entry (it was saved, discarded or closed).
+    pub(crate) fn forget_recovery(&mut self, doc: pdfcraft_engine::DocId) {
+        // Saved (to a destination the user chose), closed or reloaded from its file: the path is
+        // no longer only what the sidecar said.
+        self.recovered_paths.remove(&doc);
+        self.drop_recovery_snapshot(doc);
     }
 
     /// Replace a document's recovery snapshot with its current state now. After an edit that takes
     /// content out (Apply Redactions, Sanitize, Remove Hidden Information), the last snapshot still
     /// holds what went, until the next autosave, and for good if the app is killed before then.
+    /// Keeps `recovered_paths` intact so a sidecar-suggested path still requires Save As (#3923).
     pub(crate) fn renew_recovery(&mut self, doc: pdfcraft_engine::DocId) {
-        self.forget_recovery(doc);
+        self.cancel_pending_handoffs_for_doc(doc);
+        self.drop_recovery_snapshot(doc);
         self.autosave_now();
     }
 
@@ -1060,7 +1515,7 @@ impl PdfCraftApp {
                     continue;
                 }
             };
-            match self.open_bytes(&meta.name, None, bytes) {
+            match self.open_recovered_bytes(&meta.name, bytes, meta.xfa_initialized) {
                 Ok(()) if self.password_prompt.is_none() => self.finish_recovery(&meta),
                 // Encrypted: the password prompt opens it, and finishes its recovery once it
                 // does. The association travels with the prompt, so cancelling it cannot hand
@@ -1080,8 +1535,31 @@ impl PdfCraftApp {
     pub(crate) fn finish_recovery(&mut self, meta: &RecoveryMeta) {
         let Some(id) = self.views.last().map(|v| v.id) else { return };
         self.session.mark_recovered(id, meta.path.clone());
+        if meta.no_revert_base {
+            self.session.mark_no_revert_base(id);
+        }
+        if meta.xfa_scripts_off {
+            self.session.disable_xfa_scripts(id);
+        }
         if meta.path.is_some() {
             self.recovered_paths.insert(id);
+        }
+        if meta.placed_signature {
+            self.placed_signatures.insert(id);
+        }
+        if meta.redactions.applied > 0 || meta.redactions.restores_saved() {
+            self.redactions.insert(id, meta.redactions);
+        }
+        // Recovering an orphaned `handoff-*` bundle promotes it into a normal recovery snapshot
+        // owned by this instance before deleting the old `.bin`/`.meta` files. If promotion fails
+        // right now (e.g. full disk), remember the old handoff key separately rather than storing
+        // a `handoff-*` stem in `recovery_keys`, so the next autosave writes under a normal key
+        // and cleans up the old bundle only after succeeding.
+        if RecoveryStore::is_handoff_name(&meta.key) {
+            self.orphaned_handoff_keys.insert(id, meta.key.clone());
+            self.session.autosave_failed(id);
+            let _ = self.autosave_doc_now(id);
+            return;
         }
         self.recovery_keys.insert(id, meta.key.clone());
         // A snapshot recovered without readable metadata gets a fresh sidecar now, so the
@@ -1090,7 +1568,12 @@ impl PdfCraftApp {
             let mut meta = meta.clone();
             if let Some(doc) = self.session.get(id) {
                 meta.encrypted = doc.info.encrypted;
+                meta.xfa_initialized = doc.info.xfa.is_some();
+                meta.no_revert_base = !doc.has_revert_base();
+                meta.xfa_scripts_off = doc.xfa_scripts_off();
             }
+            meta.placed_signature = self.placed_signatures.contains(&id);
+            meta.redactions = self.redactions.get(&id).copied().unwrap_or_default();
             store.repair_meta(&meta);
         }
     }
@@ -1183,7 +1666,19 @@ mod idle_tests {
         let dir = TestDir::new();
         let store = RecoveryStore::new(dir.path());
         store.claim();
-        let meta = RecoveryMeta { key: "k".into(), name: "a.pdf".into(), path: None, saved_at: 0, encrypted: false, instance: store.instance() };
+        let meta = RecoveryMeta {
+            key: "k".into(),
+            name: "a.pdf".into(),
+            path: None,
+            saved_at: 0,
+            encrypted: false,
+            instance: store.instance(),
+            xfa_initialized: false,
+            placed_signature: false,
+            redactions: crate::Redactions::default(),
+            no_revert_base: false,
+            xfa_scripts_off: false,
+        };
         store.write(&meta, b"%PDF-1.7").unwrap();
         assert!(RecoveryStore::new(dir.path()).list().is_empty(), "held by a live instance");
         store.release();
@@ -1396,6 +1891,11 @@ mod sidecar_tests {
             saved_at: 1,
             encrypted: false,
             instance: None,
+            xfa_initialized: false,
+            placed_signature: false,
+            redactions: crate::Redactions::default(),
+            no_revert_base: false,
+            xfa_scripts_off: false,
         };
         store.write(&meta, b"%PDF-1.7\n").unwrap();
         let listed = store.list();
@@ -1602,17 +2102,28 @@ mod async_autosave_tests {
             }
         })));
 
-        let meta =
-            |key: &str| RecoveryMeta { key: key.into(), name: format!("{key}.pdf"), path: None, saved_at: 1, encrypted: false, instance: None };
-        writer.enqueue(pdfcraft_engine::DocId(1), store.clone(), meta("k1"), Arc::new(b"%PDF-1.7-k1".to_vec()), None).unwrap();
+        let meta = |key: &str| RecoveryMeta {
+            key: key.into(),
+            name: format!("{key}.pdf"),
+            path: None,
+            saved_at: 1,
+            encrypted: false,
+            instance: None,
+            xfa_initialized: false,
+            placed_signature: false,
+            redactions: crate::Redactions::default(),
+            no_revert_base: false,
+            xfa_scripts_off: false,
+        };
+        writer.enqueue(pdfcraft_engine::DocId(1), store.clone(), meta("k1"), Arc::new(b"%PDF-1.7-k1".to_vec()), None, None).unwrap();
         entered.recv_timeout(Duration::from_secs(5)).expect("k1 write started");
 
         // While k1 is blocked in flight, enqueue two versions of k2; the first must be coalesced
         // away and only the newest bytes written once.
         let v1 = Arc::new(b"%PDF-1.7-v1".to_vec());
         let v1_weak = Arc::downgrade(&v1);
-        writer.enqueue(pdfcraft_engine::DocId(2), store.clone(), meta("k2"), v1, None).unwrap();
-        writer.enqueue(pdfcraft_engine::DocId(2), store.clone(), meta("k2"), Arc::new(b"%PDF-1.7-v2".to_vec()), None).unwrap();
+        writer.enqueue(pdfcraft_engine::DocId(2), store.clone(), meta("k2"), v1, None, None).unwrap();
+        writer.enqueue(pdfcraft_engine::DocId(2), store.clone(), meta("k2"), Arc::new(b"%PDF-1.7-v2".to_vec()), None, None).unwrap();
         assert!(v1_weak.upgrade().is_none(), "superseded snapshot buffer must be dropped immediately");
 
         gate.release();
@@ -1713,8 +2224,20 @@ mod async_autosave_tests {
         let (entered, gate, hook) = test_gate();
         writer.set_write_hook(Some(hook));
 
-        let meta = RecoveryMeta { key: "hung".into(), name: "Hung.pdf".into(), path: None, saved_at: 1, encrypted: false, instance: None };
-        writer.enqueue(pdfcraft_engine::DocId(1), store.clone(), meta, Arc::new(b"%PDF-1.7-hung".to_vec()), None).unwrap();
+        let meta = RecoveryMeta {
+            key: "hung".into(),
+            name: "Hung.pdf".into(),
+            path: None,
+            saved_at: 1,
+            encrypted: false,
+            instance: None,
+            xfa_initialized: false,
+            placed_signature: false,
+            redactions: crate::Redactions::default(),
+            no_revert_base: false,
+            xfa_scripts_off: false,
+        };
+        writer.enqueue(pdfcraft_engine::DocId(1), store.clone(), meta, Arc::new(b"%PDF-1.7-hung".to_vec()), None, None).unwrap();
         entered.recv_timeout(Duration::from_secs(5)).expect("hung write started");
 
         let started = Instant::now();
@@ -1790,8 +2313,20 @@ mod async_autosave_tests {
         let (entered, gate, hook) = test_gate();
         writer.set_write_hook(Some(hook));
 
-        let meta = RecoveryMeta { key: "partial".into(), name: "Partial.pdf".into(), path: None, saved_at: 1, encrypted: false, instance: None };
-        writer.enqueue(pdfcraft_engine::DocId(1), store.clone(), meta, Arc::new(b"%PDF-1.7-partial".to_vec()), None).unwrap();
+        let meta = RecoveryMeta {
+            key: "partial".into(),
+            name: "Partial.pdf".into(),
+            path: None,
+            saved_at: 1,
+            encrypted: false,
+            instance: None,
+            xfa_initialized: false,
+            placed_signature: false,
+            redactions: crate::Redactions::default(),
+            no_revert_base: false,
+            xfa_scripts_off: false,
+        };
+        writer.enqueue(pdfcraft_engine::DocId(1), store.clone(), meta, Arc::new(b"%PDF-1.7-partial".to_vec()), None, None).unwrap();
         entered.recv_timeout(Duration::from_secs(5)).expect("partial write started");
         assert!(!writer.cancel_and_wait_key("partial"));
 
@@ -1808,9 +2343,20 @@ mod async_autosave_tests {
         let store = RecoveryStore::new(dir.path().join("recovery"));
         let mut writer = AutosaveWriter::default();
 
-        let meta =
-            |key: &str| RecoveryMeta { key: key.into(), name: format!("{key}.pdf"), path: None, saved_at: 1, encrypted: false, instance: None };
-        writer.enqueue(pdfcraft_engine::DocId(1), store.clone(), meta("first"), Arc::new(b"%PDF-1.7-1".to_vec()), None).unwrap();
+        let meta = |key: &str| RecoveryMeta {
+            key: key.into(),
+            name: format!("{key}.pdf"),
+            path: None,
+            saved_at: 1,
+            encrypted: false,
+            instance: None,
+            xfa_initialized: false,
+            placed_signature: false,
+            redactions: crate::Redactions::default(),
+            no_revert_base: false,
+            xfa_scripts_off: false,
+        };
+        writer.enqueue(pdfcraft_engine::DocId(1), store.clone(), meta("first"), Arc::new(b"%PDF-1.7-1".to_vec()), None, None).unwrap();
         let flushed = writer.flush();
         assert!(flushed.completed && flushed.failures.is_empty());
 
@@ -1839,9 +2385,81 @@ mod async_autosave_tests {
         assert!(started.elapsed() < Duration::from_secs(2), "waiters must not hang when worker has exited");
 
         // Enqueueing a new snapshot must respawn the worker and write cleanly.
-        writer.enqueue(pdfcraft_engine::DocId(2), store.clone(), meta("second"), Arc::new(b"%PDF-1.7-2".to_vec()), None).unwrap();
+        writer.enqueue(pdfcraft_engine::DocId(2), store.clone(), meta("second"), Arc::new(b"%PDF-1.7-2".to_vec()), None, None).unwrap();
         let flushed = writer.flush();
         assert!(flushed.completed && flushed.failures.is_empty());
         assert_eq!(store.read("second").unwrap(), b"%PDF-1.7-2");
+    }
+
+    #[test]
+    fn handoff_bundle_round_trips_once_stays_out_of_recovery_list_and_rejects_bad_names() {
+        let dir = TestDir::new();
+        let store = RecoveryStore::new(dir.path().join("recovery"));
+        store.claim();
+        let meta = HandoffMeta {
+            name: "Draft.pdf".into(),
+            path: Some("/tmp/Draft.pdf".into()),
+            dirty: true,
+            placed_signature: true,
+            redactions: crate::Redactions { applied: 2, undone_after_save: 0, saved_cut_off: false },
+            instance: store.instance(),
+            xfa_scripts_off: false,
+        };
+        let payload = b"%PDF-1.7\n%handoff-payload\n".to_vec();
+
+        let name = store.write_handoff(&meta, &payload).unwrap();
+        assert!(RecoveryStore::is_handoff_name(&name));
+        assert!(store.has_handoff(&name));
+        // While the parent instance is live, the in-flight handoff is invisible to list()/clear().
+        assert!(store.list().is_empty(), "live handoff bundle is invisible to crash recovery list");
+        let peer = RecoveryStore::new(dir.path().join("recovery"));
+        assert!(peer.list().is_empty(), "live handoff bundle is invisible to another instance");
+        store.clear();
+        // read_handoff leaves the bundle intact until explicitly removed.
+        assert_eq!(store.read_handoff(&name).unwrap(), (meta.clone(), payload.clone()));
+        assert!(store.has_handoff(&name));
+        assert_eq!(store.take_handoff(&name).unwrap(), (meta.clone(), payload.clone()));
+        assert!(!store.has_handoff(&name));
+        // One-shot consumption removes both files.
+        assert!(store.take_handoff(&name).is_err(), "handoff bundle can only be consumed once");
+
+        // Oversized payloads are rejected on both write and read before reading unbounded bytes.
+        let big = vec![b'x'; 256];
+        assert!(store.write_handoff_with_limit(&meta, &big, 128).is_err(), "oversized write rejected");
+        let staged_big = store.write_handoff_with_limit(&meta, &big, 256).unwrap();
+        assert!(store.read_handoff_with_limit(&staged_big, 128).is_err(), "oversized read rejected");
+        store.remove_handoff(&staged_big);
+        assert!(!store.has_handoff(&staged_big));
+
+        // Invalid / traversal names are rejected without touching unrelated files.
+        std::fs::write(dir.path().join("handoff-outside.bin"), b"keep").unwrap();
+        std::fs::write(dir.path().join("handoff-outside.meta"), b"keep").unwrap();
+        for bad in ["../handoff-outside", "handoff-", "other-123", "handoff-1.bin", "handoff-a/b"] {
+            assert!(!RecoveryStore::is_handoff_name(bad), "expected invalid: {bad}");
+            assert!(store.take_handoff(bad).is_err());
+            store.remove_handoff(bad);
+        }
+        assert!(dir.path().join("handoff-outside.bin").exists());
+        assert!(dir.path().join("handoff-outside.meta").exists());
+
+        // remove_handoff cleans up unconsumed bundles.
+        let orphan = store.write_handoff(&meta, &payload).unwrap();
+        store.remove_handoff(&orphan);
+        assert!(store.take_handoff(&orphan).is_err());
+
+        // Once the parent instance releases its lock (crash), an orphaned handoff bundle is
+        // surfaced by list(), readable via read(), and sweepable via clear().
+        let crashed = store.write_handoff(&meta, &payload).unwrap();
+        store.release();
+        let next = RecoveryStore::new(dir.path().join("recovery"));
+        next.claim();
+        let listed = next.list();
+        assert_eq!(listed.len(), 1, "orphaned handoff surfaced after parent crash");
+        assert_eq!(listed[0].key, crashed);
+        assert_eq!(listed[0].name, "Draft.pdf");
+        assert!(listed[0].xfa_initialized);
+        assert_eq!(next.read(&crashed).unwrap(), payload);
+        next.clear();
+        assert!(!next.has_handoff(&crashed), "Discard all / clear sweeps orphaned handoff bundles");
     }
 }

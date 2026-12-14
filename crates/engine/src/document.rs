@@ -635,6 +635,23 @@ impl Document {
         self.redo_label().map(Label::as_str)
     }
 
+    /// Whether `File ▸ Revert` has a real saved baseline to restore (false for a dirty document
+    /// handed off from another window until it is saved here).
+    pub fn has_revert_base(&self) -> bool {
+        self.editor.as_ref().is_some_and(|e| !e.no_revert_base)
+    }
+
+    /// Whether `File ▸ Revert` can run now.
+    pub fn can_revert(&self) -> bool {
+        self.can_undo().is_some() && self.has_revert_base()
+    }
+
+    /// Whether any AcroForm `/Password` or XFA `<passwordEdit/>` field currently holds an
+    /// in-memory value that saving intentionally strips (#3926, #3944).
+    pub fn has_password_field_values(&self) -> bool {
+        self.editor.as_ref().is_some_and(|e| pdfcraft_forms::has_password_values(&e.cos) || pdfcraft_xfa::has_password_values(&e.cos))
+    }
+
     /// How many steps Undo can take back: a step still at this depth is still the last one.
     pub fn undo_depth(&self) -> usize {
         self.editor.as_ref().map_or(0, |e| e.undo.len())

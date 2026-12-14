@@ -728,8 +728,14 @@ impl Session {
     /// second time under the same path, through a link, or under another letter case where the
     /// folder ignores it. Each such document holds its own copy of the file and its own edits,
     /// and saves in place to the path it was opened from.
+    /// Excludes unsaved handed-off drafts (`no_revert_base`) whose `path` is only a Save-As
+    /// suggestion rather than an open file that saves in place.
     pub fn other_document_at(&self, id: DocId, path: &Path) -> Option<DocId> {
-        self.docs.iter().filter(|d| d.id != id).find(|d| d.path.as_deref().is_some_and(|p| one_entry(Path::new(p), path))).map(|d| d.id)
+        self.docs
+            .iter()
+            .filter(|d| d.id != id && !d.editor.as_ref().is_some_and(|e| e.no_revert_base))
+            .find(|d| d.path.as_deref().is_some_and(|p| one_entry(Path::new(p), path)))
+            .map(|d| d.id)
     }
 
     /// Another open document than `id` that saves to the name `target`, which the file at
@@ -738,7 +744,7 @@ impl Session {
     fn other_document_saving_to(&self, id: DocId, target: &Path, current: &Path) -> Option<DocId> {
         self.docs
             .iter()
-            .filter(|d| d.id != id)
+            .filter(|d| d.id != id && !d.editor.as_ref().is_some_and(|e| e.no_revert_base))
             .find(|d| d.path.as_deref().is_some_and(|p| names_one_place(Path::new(p), target, current)))
             .map(|d| d.id)
     }

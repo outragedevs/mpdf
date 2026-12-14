@@ -229,7 +229,9 @@ pub fn tab_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                                 }
                                 response.context_menu(|ui| tab_menu(app, ui, i, &mut action));
                                 // Double-clicking the tab's name renames its file, as in Finder and File Explorer.
-                                if response.double_clicked() && doc.path.is_some() {
+                                // A path that came only from a recovery/handoff sidecar is a Save-As suggestion,
+                                // not an established on-disk file, until the user saves (#3923).
+                                if response.double_clicked() && doc.path.is_some() && !app.recovered_paths.contains(&app.views[i].id) {
                                     action = Some(crate::tab_context::Action::Rename(app.views[i].id));
                                 }
                                 if response.clicked() {
@@ -428,22 +430,27 @@ fn tab_menu(app: &PdfCraftApp, ui: &mut egui::Ui, index: usize, action: &mut Opt
     }
     ui.separator();
     let reveal = app.session.get(id).is_some_and(|d| d.path.is_some());
+    let rename = reveal && !app.recovered_paths.contains(&id);
     let label = if cfg!(target_os = "macos") { tl!("Reveal in Finder") } else { tl!("Reveal in File Explorer") };
     if ui.add_enabled(reveal, egui::Button::new(label)).clicked() {
         *action = Some(Action::Reveal(id));
         ui.close();
     }
-    if ui.add_enabled(reveal, egui::Button::new(tl!("Rename…"))).clicked() {
+    if ui.add_enabled(rename, egui::Button::new(tl!("Rename…"))).clicked() {
         *action = Some(Action::Rename(id));
         ui.close();
     }
 }
 
 /// Draw a floating badge clamped inside the nearest edge of `window` while a dragged tab is
-/// armed to detach into a new window (or explain before release if it must be saved first).
-fn paint_tear_off_hint(ui: &egui::Ui, window: Rect, pos: egui::Pos2, can_detach: bool) {
+/// armed to detach into a new window (or explain before release if it cannot detach yet).
+fn paint_tear_off_hint(ui: &egui::Ui, window: Rect, pos: egui::Pos2, block_reason: Option<&'static str>) {
     let t = Tokens::get(ui.ctx());
-    let label = if can_detach { tl!("Open in new window") } else { tl!("Save the document first to open it in a new window.") };
+    let can_detach = block_reason.is_none();
+    let label = match block_reason {
+        None => tl!("Open in new window"),
+        Some(reason) => tl!(reason),
+    };
     let font = theme::medium(12.5);
     let text_w = widgets::text_width(ui, label, &font);
     let badge_size = vec2(text_w + 42.0, 32.0);
@@ -567,6 +574,9 @@ fn tab_drag(app: &mut PdfCraftApp, ui: &egui::Ui, slots: &[(usize, Rect)], strip
             }
         });
         crate::drag_pointer::set_tab_drag_active(ui.ctx(), place_bit, false);
+        if place == Place::Main {
+            app.tab_drag_detach_cache = None;
+        }
         return None;
     };
     let recorded_button: Option<egui::PointerButton> = ui.ctx().data(|d| d.get_temp(button_id));
@@ -660,8 +670,9 @@ fn tab_drag(app: &mut PdfCraftApp, ui: &egui::Ui, slots: &[(usize, Rect)], strip
         TabDrop::NewWindow => {
             if !released {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                paint_tear_off_hint(ui, content, pos, app.tab_can_open_in_new_window(from));
+                paint_tear_off_hint(ui, content, pos, app.cached_tab_detach_block_reason(from));
             } else if !busy {
+                app.tab_drag_detach_cache = None;
                 let drop_pos = crate::drag_pointer::drop_window_position(ui.ctx(), pos, app.ui_scale, app.system_text_scale, app.monitor_at.as_ref());
                 app.open_tab_in_new_window(from, drop_pos);
             }

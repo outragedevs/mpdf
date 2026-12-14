@@ -7,7 +7,7 @@ impl PdfCraftApp {
             use pdfcraft_engine::commands::Needs;
             // A tool that needs a document, chosen with none open, asks for the file and then
             // runs on it, instead of only saying to open one first.
-            let needs_document = !matches!(spec.needs, Needs::Nothing | Needs::Undo | Needs::Redo);
+            let needs_document = !matches!(spec.needs, Needs::Nothing | Needs::Undo | Needs::Redo | Needs::Revert);
             let is_tool = pdfcraft_engine::catalog::TOOL_GROUPS
                 .iter()
                 .flat_map(|g| g.sections.iter().flat_map(|s| s.items.iter()))

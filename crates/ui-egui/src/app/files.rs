@@ -86,6 +86,14 @@ impl PdfCraftApp {
         self.open_bytes_with_focus(name, path, bytes, true)
     }
 
+    /// Open recovery snapshot bytes inline, skipping XFA open-time dataset import and opening
+    /// scripts when `xfa_initialized` is set so user edits survive crash recovery.
+    pub(crate) fn open_recovered_bytes(&mut self, name: &str, bytes: Vec<u8>, xfa_initialized: bool) -> Result<(), String> {
+        self.startup_superseded = true;
+        self.apply_status_captions(i18n::Lang::from_pref(&self.language));
+        self.try_open_with_xfa_mode(name, None, std::sync::Arc::new(bytes), None, true, xfa_initialized)
+    }
+
     pub(super) fn open_bytes_with_focus(&mut self, name: &str, path: Option<String>, bytes: Vec<u8>, activate: bool) -> Result<(), String> {
         // Files opened before the first frame (the ones named at startup) are drawn once, in the
         // interface language, rather than in English and again when the frame applies it.
@@ -128,8 +136,12 @@ impl PdfCraftApp {
             worker.set_context(ctx);
         }
         // A new document opens with the remembered Highlight fields, which its scripts read; the
-        // session keeps the document in front's.
-        let context = self.session.open_context().with_highlight(self.view_defaults.highlight_fields);
+        // session keeps the document in front's. Recovered XFA snapshots skip open-time scripts so
+        // initialize/calculate handlers cannot overwrite recovered user edits.
+        let mut context = self.session.open_context().with_highlight(self.view_defaults.highlight_fields);
+        if request.recovered.as_ref().is_some_and(|m| m.xfa_initialized) {
+            context = context.without_xfa_on_open();
+        }
         let receiver = if priority {
             worker.submit_priority(token, context, request.name.clone(), request.path.clone(), request.password, request.input)?
         } else {
@@ -475,10 +487,25 @@ impl PdfCraftApp {
         password: Option<&str>,
         activate: bool,
     ) -> Result<(), String> {
+        self.try_open_with_xfa_mode(name, path, bytes, password, activate, false)
+    }
+
+    fn try_open_with_xfa_mode(
+        &mut self,
+        name: &str,
+        path: Option<String>,
+        bytes: std::sync::Arc<Vec<u8>>,
+        password: Option<&str>,
+        activate: bool,
+        skip_xfa_on_open: bool,
+    ) -> Result<(), String> {
         use pdfcraft_render::OpenError;
         // A new document opens with the remembered Highlight fields, which its scripts read; the
         // session keeps the document in front's.
-        let context = self.session.open_context().with_highlight(self.view_defaults.highlight_fields);
+        let mut context = self.session.open_context().with_highlight(self.view_defaults.highlight_fields);
+        if skip_xfa_on_open {
+            context = context.without_xfa_on_open();
+        }
         let prepared = match context.prepare_open(name, path.clone(), bytes.clone(), password) {
             Ok(prepared) => prepared,
             Err(e @ (OpenError::NeedsPassword | OpenError::WrongPassword)) => {
@@ -860,7 +887,8 @@ impl PdfCraftApp {
         }
         let (path_for_watch, stamp_for_watch) = (p.path.clone(), p.stamp);
         let after_open = p.after_open.clone();
-        let opened = self.try_open(&p.name, p.path.take(), p.bytes.clone(), Some(&pw), p.activate);
+        let skip_xfa = p.recovered.as_ref().is_some_and(|m| m.xfa_initialized);
+        let opened = self.try_open_with_xfa_mode(&p.name, p.path.take(), p.bytes.clone(), Some(&pw), p.activate, skip_xfa);
         drop(pw);
         match opened {
             Err(e) => {
@@ -949,9 +977,13 @@ impl PdfCraftApp {
     }
 
     /// The tab already showing the file at `path` (the same path, or one that names the same
-    /// file once made absolute).
+    /// file once made absolute). Excludes documents whose path is only an unconfirmed recovery or
+    /// handoff Save-As suggestion (`recovered_paths`, #3923) so users can still open the saved
+    /// original from disk beside a handed-off draft.
     pub(crate) fn tab_showing(&self, path: &str) -> Option<usize> {
-        self.views.iter().position(|v| self.session.get(v.id).and_then(|d| d.path.as_deref()).is_some_and(|p| same_file(p, path)))
+        self.views.iter().position(|v| {
+            !self.recovered_paths.contains(&v.id) && self.session.get(v.id).and_then(|d| d.path.as_deref()).is_some_and(|p| same_file(p, path))
+        })
     }
 
     /// Open a file from a recent list: focus the tab already showing it, else open it (File ▸
@@ -1273,6 +1305,161 @@ impl PdfCraftApp {
         self.open_path_request(path, then, display_override, launch_options, open_ack)
     }
 
+    /// Consume a one-shot `--handoff <name>` bundle staged by a parent window for an unsaved or
+    /// pathless non-encrypted tab, restoring its title, dirty state, Save-As path suggestion
+    /// (`recovered_paths`, #3923), Fill & Sign lock prompt state and redaction naming state,
+    /// persisting a durable recovery snapshot before deleting the bundle or confirming `--open-ack`.
+    pub fn open_handoff_with_launch_options(
+        &mut self,
+        name: &str,
+        display_override: Option<(canvas::PageLayout, bool)>,
+        launch_options: Vec<(String, String)>,
+    ) -> Result<(), String> {
+        let open_ack = self.startup_open_ack.take();
+        if let Some((store, ack)) = &open_ack
+            && store.is_open_ack_cancelled(ack)
+        {
+            self.remove_handoff(name);
+            return Err("handoff cancelled by source window".into());
+        }
+        let (meta, bytes) = match self.read_handoff(name) {
+            Ok(bundle) => bundle,
+            Err(e) => {
+                let msg = e.to_string();
+                if let Some((store, ack)) = open_ack {
+                    store.write_open_ack(&ack, false);
+                }
+                self.notify_fmt("Couldn't open the handed-off document: {e}", &[("e", &msg)]);
+                return Err(msg);
+            }
+        };
+        let bytes = std::sync::Arc::new(bytes);
+        self.startup_superseded = true;
+        self.apply_status_captions(i18n::Lang::from_pref(&self.language));
+        // Skip XFA open-time dataset import and opening scripts (`without_xfa_on_open`): the
+        // parent window already initialized the form, so re-running opening scripts would overwrite
+        // the user's edits before confirming the handoff.
+        let context = self.session.open_context().with_highlight(self.view_defaults.highlight_fields).without_xfa_on_open();
+        let prepared = match context.prepare_open(&meta.name, None, bytes.clone(), None) {
+            Ok(prepared) => prepared,
+            Err(pdfcraft_render::OpenError::NeedsPassword | pdfcraft_render::OpenError::WrongPassword) => {
+                if let Some((store, ack)) = open_ack {
+                    store.write_open_ack(&ack, false);
+                } else {
+                    self.remove_handoff(name);
+                }
+                let msg = "encrypted documents cannot be handed off".to_string();
+                self.notify_fmt("Couldn't open the handed-off document: {e}", &[("e", &msg)]);
+                return Err(msg);
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if let Some((store, ack)) = open_ack {
+                    store.write_open_ack(&ack, false);
+                }
+                self.notify_fmt("Couldn't open the handed-off document: {e}", &[("e", &msg)]);
+                return Err(msg);
+            }
+        };
+        let id = match self.finish_open(&meta.name, None, bytes.len(), prepared, true) {
+            Ok(id) => id,
+            Err(e) => {
+                if let Some((store, ack)) = open_ack {
+                    store.write_open_ack(&ack, false);
+                }
+                self.notify_fmt("Couldn't open the handed-off document: {e}", &[("e", &e)]);
+                return Err(e);
+            }
+        };
+        let view_idx = self.views.iter().rposition(|v| v.id == id);
+        // Defense in depth: never accept an encrypted PDF via a handoff bundle (including
+        // blank-password encrypted PDFs), so passwords and plaintext never cross process boundaries.
+        let encrypted_or_missing = view_idx.is_none() || self.session.get(id).is_none_or(|d| d.info.encrypted);
+        if encrypted_or_missing {
+            if let Some(idx) = view_idx {
+                self.close_tab(idx);
+            }
+            if let Some((store, ack)) = open_ack {
+                store.write_open_ack(&ack, false);
+            } else {
+                self.remove_handoff(name);
+            }
+            let msg = "encrypted documents cannot be handed off".to_string();
+            self.notify_fmt("Couldn't open the handed-off document: {e}", &[("e", &msg)]);
+            return Err(msg);
+        }
+        let Some(view_idx) = view_idx else {
+            return Err("the document could not be opened".into());
+        };
+        let suggested_path = meta.path.filter(|p| !p.is_empty());
+        // Every handed-off document (dirty OR pathless) has no confirmed on-disk file yet: clean
+        // saved files open directly by path rather than through `--handoff`. Always mark it as an
+        // unsaved handoff (disabling Revert and requiring Save As / recovery persistence) so even
+        // a pathless attachment or crafted `dirty: false` sidecar is protected before the source
+        // tab can close.
+        self.session.mark_handed_off(id, suggested_path.clone(), true);
+        if meta.xfa_scripts_off {
+            self.session.disable_xfa_scripts(id);
+        }
+        if suggested_path.is_some() {
+            self.recovered_paths.insert(id);
+        }
+        if meta.placed_signature {
+            self.placed_signatures.insert(id);
+        }
+        if meta.redactions.applied > 0 || meta.redactions.restores_saved() {
+            self.redactions.insert(id, meta.redactions);
+        }
+        // Check once more right before persisting a recovery snapshot in case the user closed the
+        // source tab ("Don't save") while this child was parsing the handed-off PDF.
+        if let Some((store, ack)) = &open_ack
+            && store.is_open_ack_cancelled(ack)
+        {
+            self.close_tab(view_idx);
+            self.remove_handoff(name);
+            return Err("handoff cancelled by source window".into());
+        }
+        // Persist a durable recovery snapshot BEFORE removing the handoff bundle or confirming
+        // `--open-ack` so there is never a crash-recovery gap after the parent closes its tab.
+        // On failure (e.g. full disk), leave the handoff bundle intact on disk: a live parent
+        // removes it upon seeing `OpenAckState::Failed`, while if the parent already crashed this
+        // bundle remains recoverable once disk space is freed.
+        if !self.autosave_doc_now(id) {
+            self.close_tab(view_idx);
+            if let Some((store, ack)) = open_ack {
+                store.write_open_ack(&ack, false);
+            }
+            let msg = "couldn't persist crash-recovery snapshot".to_string();
+            self.notify_fmt("Couldn't open the handed-off document: {e}", &[("e", &msg)]);
+            return Err(msg);
+        }
+        let opened_fingerprint = self.session.get(id).map(|d| RecoveryStore::content_fingerprint(&d.bytes));
+        // Atomically commit `--open-ack` under an exclusive file lock against parent cancellation:
+        // if the user clicked "Don't save" while we were persisting our recovery snapshot, roll
+        // back both the tab and its newly written recovery snapshot cleanly.
+        if let Some((store, ack)) = open_ack
+            && !store.commit_open_ack_if_pending(&ack, opened_fingerprint.as_deref())
+        {
+            self.close_tab(view_idx);
+            self.remove_handoff(name);
+            return Err("handoff cancelled by source window".into());
+        }
+        if let Some((layout, continuous)) = display_override
+            && let Some(view) = self.views.get_mut(view_idx)
+        {
+            view.set_display(layout, continuous);
+        }
+        self.run_or_defer_doc_then(id, launch_options, None);
+        self.remove_handoff(name);
+        // If the parent crashed mid-launch right before startup, `enable_recovery` may have listed
+        // this bundle as orphaned; remove it now that we opened and persisted it directly.
+        self.recoverable.retain(|m| m.key != name);
+        if self.recoverable.is_empty() && matches!(self.dialog, Some(crate::Dialog::Recovery)) {
+            self.dialog = None;
+        }
+        Ok(())
+    }
+
     /// Whether a CLI view option targets the active document rather than app-wide settings.
     pub fn is_document_option(key: &str) -> bool {
         matches!(
@@ -1338,6 +1525,7 @@ impl PdfCraftApp {
         }
         self.remember_view(index);
         let view = self.views.remove(index);
+        self.cancel_pending_handoffs_for_tab(view.view_key());
         let (id, place) = (view.id, view.place());
         // Another tab showing the same document (split view) keeps it open, and takes over text
         // that is in no document. (Typing a Save writes was asked about, and "Don't save" chosen.)
