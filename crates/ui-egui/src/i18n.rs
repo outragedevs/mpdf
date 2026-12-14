@@ -1076,6 +1076,7 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ),
     ("Standard (300 DPI — best sharpness)", "Standard (300 DPI – höchste Schärfe)"),
     ("Compact (200 DPI — usually smaller file for portals)", "Kompakt (200 DPI – meist kleinere Datei für Portale)"),
+    ("Small (150 DPI — usually smallest file, e.g. for email)", "Klein (150 DPI – meist kleinste Datei, z. B. für E-Mail)"),
     ("Also lock document permissions (permissions password)", "Zusätzlich mit Bearbeitungsschutz versehen (Berechtigungspasswort)"),
     (
         "Not required — pages are already fixed as flat images. Some portals (e.g. banks, ELSTER) reject password-protected PDFs.",
@@ -1121,8 +1122,16 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("Page {page} has invalid page dimensions.", "Seite {page} hat ungültige Seitenmaße."),
     ("Page {page} exceeds the maximum PDF page size.", "Seite {page} überschreitet die maximale PDF-Seitengröße."),
     (
-        "The file exceeded the {limit} MiB limit at page {page}. Try Compact (200 DPI) or split the document.",
-        "Die Datei hat bei Seite {page} das Limit von {limit} MiB überschritten. Versuche es mit Kompakt (200 DPI) oder teile das Dokument auf.",
+        "The file exceeded the {limit} MiB limit at page {page}. Try Compact (200 DPI), Small (150 DPI) or split the document.",
+        "Die Datei hat bei Seite {page} das Limit von {limit} MiB überschritten. Versuche es mit Kompakt (200 DPI), Klein (150 DPI) oder teile das Dokument auf.",
+    ),
+    (
+        "The file exceeded the {limit} MiB limit at page {page}. Try Small (150 DPI) or split the document.",
+        "Die Datei hat bei Seite {page} das Limit von {limit} MiB überschritten. Versuche es mit Klein (150 DPI) oder teile das Dokument auf.",
+    ),
+    (
+        "The file exceeded the {limit} MiB limit at page {page}. Split the document into smaller parts.",
+        "Die Datei hat bei Seite {page} das Limit von {limit} MiB überschritten. Teile das Dokument in kleinere Teile auf.",
     ),
     ("Not enough memory to create the non-editable PDF.", "Nicht genügend Arbeitsspeicher zum Erstellen des nicht bearbeitbaren PDFs."),
     ("Could not generate a secure random password.", "Es konnte kein sicheres zufälliges Passwort erzeugt werden."),

@@ -2,8 +2,8 @@
 //!
 //! Renders each displayed page of an [`ExportSource`] (respecting unsaved edits such as cover
 //! sheets, stamps, filled form fields, visible markup and visible layers) at the requested
-//! resolution (300 DPI by default, or 200 DPI in Compact mode) and assembles a brand-new PDF
-//! containing only one flat raster image per page at the exact original physical page
+//! resolution (300 DPI by default, or 200 / 150 DPI in Compact / Small modes) and assembles a
+//! brand-new PDF containing only one flat raster image per page at the exact original physical page
 //! dimensions—with no editable text, form fields, annotations, layers, JavaScript, embedded files,
 //! metadata or incremental history.
 //!
@@ -39,6 +39,9 @@ pub const DEFAULT_FIXED_DPI: f64 = 300.0;
 /// Compact resolution preset: 200 DPI yields smaller files for bank/ELSTER upload limits while
 /// keeping financial tables and stamps clearly legible.
 pub const COMPACT_FIXED_DPI: f64 = 200.0;
+/// Small resolution preset: 150 DPI produces the smallest files (e.g. for strict email attachment
+/// limits or very long scanned documents) while keeping regular office text legible.
+pub const SMALL_FIXED_DPI: f64 = 150.0;
 /// Default JPEG quality (1–100) when JPEG beats lossless FlateDecode (e.g. photographic scans).
 pub const DEFAULT_FIXED_JPEG_QUALITY: u8 = 88;
 /// Suffix appended before `.pdf` for the suggested output file name.

@@ -441,6 +441,7 @@ fn save_fixed_pdf_compact_preset_and_unsaved_form_value() {
     let out_before = dir.join("form_before_fixiert.pdf");
     let out_std = dir.join("form_std_fixiert.pdf");
     let out_cmp = dir.join("form_cmp_fixiert.pdf");
+    let out_small = dir.join("form_small_fixiert.pdf");
 
     let mut h = harness(Some(Templates::default()));
     // Capture a baseline Compact fixed PDF before filling the text field.
@@ -470,7 +471,7 @@ fn save_fixed_pdf_compact_preset_and_unsaved_form_value() {
     h.state_mut().fixed_pdf_path_override = Some(out_std.to_string_lossy().into_owned());
     h.get_by_label(FIXED_TIP).click();
     h.run_steps(3);
-    assert!(!h.state().fixed_pdf_draft.compact, "Standard (300 DPI) must be the default");
+    assert_eq!(h.state().fixed_pdf_draft.preset, pdfcraft_ui_egui::FixedPdfPreset::Standard, "Standard (300 DPI) must be the default");
     h.get_by_label("Save as…").click();
     h.run_steps(4);
 
@@ -480,7 +481,17 @@ fn save_fixed_pdf_compact_preset_and_unsaved_form_value() {
     h.run_steps(3);
     h.get_by_label("Compact (200 DPI — usually smaller file for portals)").click();
     h.run_steps(2);
-    assert!(h.state().fixed_pdf_draft.compact);
+    assert_eq!(h.state().fixed_pdf_draft.preset, pdfcraft_ui_egui::FixedPdfPreset::Compact);
+    h.get_by_label("Save as…").click();
+    h.run_steps(4);
+
+    // Save Small (150 DPI).
+    h.state_mut().fixed_pdf_path_override = Some(out_small.to_string_lossy().into_owned());
+    h.get_by_label(FIXED_TIP).click();
+    h.run_steps(3);
+    h.get_by_label("Small (150 DPI — usually smallest file, e.g. for email)").click();
+    h.run_steps(2);
+    assert_eq!(h.state().fixed_pdf_draft.preset, pdfcraft_ui_egui::FixedPdfPreset::Small);
     h.get_by_label("Save as…").click();
     h.run_steps(4);
 
@@ -501,7 +512,8 @@ fn save_fixed_pdf_compact_preset_and_unsaved_form_value() {
     };
     let w_std = image_width(&out_std);
     let w_cmp = image_width(&out_cmp);
-    assert!(w_cmp < w_std, "Compact 200 DPI width ({w_cmp}) must be smaller than Standard 300 DPI ({w_std})");
+    let w_small = image_width(&out_small);
+    assert!(w_small < w_cmp && w_cmp < w_std, "widths must order Small ({w_small}) < Compact ({w_cmp}) < Standard ({w_std})");
 
     // Verify form fields are baked (none remain interactive) AND the unsaved "998877" glyphs
     // actually appear as dark pixels inside the field rectangle in the Compact output.

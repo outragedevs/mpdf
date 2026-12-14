@@ -12,19 +12,42 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use egui::{Align, Layout};
 use pdfcraft_engine::fixed_pdf::{
-    COMPACT_FIXED_DPI, DEFAULT_FIXED_DPI, DEFAULT_FIXED_JPEG_QUALITY, FixedPdfError, FixedPdfOptions, FixedPdfResult, build_fixed_pdf,
-    fixed_pdf_filename, same_destination, validate_options,
+    COMPACT_FIXED_DPI, DEFAULT_FIXED_DPI, DEFAULT_FIXED_JPEG_QUALITY, FixedPdfError, FixedPdfOptions, FixedPdfResult, SMALL_FIXED_DPI,
+    build_fixed_pdf, fixed_pdf_filename, same_destination, validate_options,
 };
 
 use crate::panels::human_size;
 use crate::theme::{self, Tokens};
 use crate::{PdfCraftApp, widgets};
 
+/// Resolution preset offered in `Dialog::SaveFixed`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FixedPdfPreset {
+    /// 300 DPI — sharpest fine numbers, cover sheets and stamps.
+    #[default]
+    Standard,
+    /// 200 DPI — usually smaller files for bank/ELSTER upload limits.
+    Compact,
+    /// 150 DPI — smallest files, e.g. for email attachment limits.
+    Small,
+}
+
+impl FixedPdfPreset {
+    /// Target rendering resolution in DPI for this preset.
+    pub fn dpi(self) -> f64 {
+        match self {
+            Self::Standard => DEFAULT_FIXED_DPI,
+            Self::Compact => COMPACT_FIXED_DPI,
+            Self::Small => SMALL_FIXED_DPI,
+        }
+    }
+}
+
 /// Dialog state for `Dialog::SaveFixed`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FixedPdfDraft {
-    /// Resolution preset: `false` = Standard (300 DPI), `true` = Compact (200 DPI, smaller file).
-    pub compact: bool,
+    /// Resolution preset: Standard (300 DPI), Compact (200 DPI), or Small (150 DPI).
+    pub preset: FixedPdfPreset,
     /// Unchecked by default: flat raster pages already prevent editing/moving content.
     pub lock_permissions: bool,
     /// Optional owner password when `lock_permissions` is enabled; empty generates a random one.
@@ -43,7 +66,7 @@ impl Drop for FixedPdfDraft {
 impl FixedPdfDraft {
     fn options(&self) -> FixedPdfOptions {
         FixedPdfOptions {
-            dpi: if self.compact { COMPACT_FIXED_DPI } else { DEFAULT_FIXED_DPI },
+            dpi: self.preset.dpi(),
             jpeg_quality: DEFAULT_FIXED_JPEG_QUALITY,
             lock_permissions: self.lock_permissions,
             permissions_password: (!self.permissions_password.is_empty()).then(|| self.permissions_password.clone()),
@@ -52,11 +75,11 @@ impl FixedPdfDraft {
 
     /// Why Save As is disabled, if it is.
     pub fn problem(&self) -> Option<String> {
-        validate_options(&self.options()).err().map(|e| localize_error(&e))
+        validate_options(&self.options()).err().map(|e| localize_error(&e, self.preset))
     }
 }
 
-fn localize_error(err: &FixedPdfError) -> String {
+fn localize_error(err: &FixedPdfError, preset: FixedPdfPreset) -> String {
     match err {
         FixedPdfError::InvalidDpi => tl!("Resolution must be between 72 and 600 DPI.").to_string(),
         FixedPdfError::InvalidQuality => tl!("Image quality must be between 50 and 100.").to_string(),
@@ -75,10 +98,20 @@ fn localize_error(err: &FixedPdfError) -> String {
         FixedPdfError::DimensionsTooLarge { page } => {
             crate::i18n::fmt(tl!("Page {page} exceeds the maximum PDF page size."), &[("page", &page.to_string())])
         }
-        FixedPdfError::SizeLimitExceeded { limit_mib, page } => crate::i18n::fmt(
-            tl!("The file exceeded the {limit} MiB limit at page {page}. Try Compact (200 DPI) or split the document."),
-            &[("limit", &limit_mib.to_string()), ("page", &page.to_string())],
-        ),
+        FixedPdfError::SizeLimitExceeded { limit_mib, page } => {
+            let tpl = match preset {
+                FixedPdfPreset::Standard => {
+                    tl!("The file exceeded the {limit} MiB limit at page {page}. Try Compact (200 DPI), Small (150 DPI) or split the document.")
+                }
+                FixedPdfPreset::Compact => {
+                    tl!("The file exceeded the {limit} MiB limit at page {page}. Try Small (150 DPI) or split the document.")
+                }
+                FixedPdfPreset::Small => {
+                    tl!("The file exceeded the {limit} MiB limit at page {page}. Split the document into smaller parts.")
+                }
+            };
+            crate::i18n::fmt(tpl, &[("limit", &limit_mib.to_string()), ("page", &page.to_string())])
+        }
         FixedPdfError::OutOfMemory => tl!("Not enough memory to create the non-editable PDF.").to_string(),
         FixedPdfError::NoRandomness => tl!("Could not generate a secure random password.").to_string(),
         FixedPdfError::Encode(detail) | FixedPdfError::Pdf(detail) => detail.clone(),
@@ -94,6 +127,7 @@ enum FixedPdfState {
 pub(crate) struct FixedPdfJob {
     dest: PathBuf,
     initial_stamp: Option<crate::file_watch::Stamp>,
+    preset: FixedPdfPreset,
     state: Arc<Mutex<FixedPdfState>>,
     cancel: Arc<AtomicBool>,
 }
@@ -125,8 +159,9 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> (boo
 
     ui.label(egui::RichText::new(tl!("Resolution")).font(theme::semibold(12.5)));
     ui.add_space(2.0);
-    widgets::radio_value(ui, &mut d.compact, false, tl!("Standard (300 DPI — best sharpness)"));
-    widgets::radio_value(ui, &mut d.compact, true, tl!("Compact (200 DPI — usually smaller file for portals)"));
+    widgets::radio_value(ui, &mut d.preset, FixedPdfPreset::Standard, tl!("Standard (300 DPI — best sharpness)"));
+    widgets::radio_value(ui, &mut d.preset, FixedPdfPreset::Compact, tl!("Compact (200 DPI — usually smaller file for portals)"));
+    widgets::radio_value(ui, &mut d.preset, FixedPdfPreset::Small, tl!("Small (150 DPI — usually smallest file, e.g. for email)"));
     ui.add_space(10.0);
 
     ui.add(widgets::checkbox(&mut d.lock_permissions, tl!("Also lock document permissions (permissions password)")));
@@ -244,6 +279,7 @@ impl PdfCraftApp {
         let total = src.pages;
         let suggested = fixed_pdf_filename(&doc.name);
         let doc_path = doc.path.clone();
+        let preset = draft.preset;
         let opts = draft.options();
 
         let start = move |app: &mut Self, dest: PathBuf, inline: bool| {
@@ -280,7 +316,7 @@ impl PdfCraftApp {
                 let mut guard = st.lock().unwrap_or_else(PoisonError::into_inner);
                 *guard = FixedPdfState::Ready(outcome);
             };
-            app.fixed_pdf_job = Some(FixedPdfJob { dest, initial_stamp, state, cancel });
+            app.fixed_pdf_job = Some(FixedPdfJob { dest, initial_stamp, preset, state, cancel });
             if inline {
                 work();
                 app.poll_fixed_pdf(true);
@@ -402,7 +438,7 @@ impl PdfCraftApp {
             }
             Err(FixedPdfError::Cancelled) => self.notify_tr("Non-editable PDF cancelled"),
             Err(e) => {
-                let localized = localize_error(&e);
+                let localized = localize_error(&e, job.preset);
                 self.notify_fmt("Couldn't save non-editable PDF: {e}", &[("e", &localized)]);
             }
         }
@@ -426,7 +462,13 @@ mod tests {
             move |_cc| {
                 let mut app = PdfCraftApp::new();
                 app.set_option("language", "en").unwrap();
-                app.fixed_pdf_job = Some(FixedPdfJob { dest: PathBuf::from("out_fixiert.pdf"), initial_stamp: None, state, cancel });
+                app.fixed_pdf_job = Some(FixedPdfJob {
+                    dest: PathBuf::from("out_fixiert.pdf"),
+                    initial_stamp: None,
+                    preset: FixedPdfPreset::Standard,
+                    state,
+                    cancel,
+                });
                 app
             }
         });
@@ -459,7 +501,7 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(true));
         let ready = FixedPdfResult { bytes: b"%PDF-1.7\n".to_vec(), pages: 1, lowered_pages: 0, lowest_dpi: None, locked: false, warnings: vec![] };
         let state = Arc::new(Mutex::new(FixedPdfState::Ready(Ok(ready))));
-        app.fixed_pdf_job = Some(FixedPdfJob { dest: dest.clone(), initial_stamp: None, state, cancel });
+        app.fixed_pdf_job = Some(FixedPdfJob { dest: dest.clone(), initial_stamp: None, preset: FixedPdfPreset::Standard, state, cancel });
         app.poll_fixed_pdf(true);
 
         assert!(!dest.exists(), "cancelled job must never write the destination file");
@@ -484,7 +526,7 @@ mod tests {
             move |_cc| {
                 let mut app = PdfCraftApp::new();
                 app.set_option("language", "en").unwrap();
-                app.fixed_pdf_job = Some(FixedPdfJob { dest, initial_stamp: None, state, cancel });
+                app.fixed_pdf_job = Some(FixedPdfJob { dest, initial_stamp: None, preset: FixedPdfPreset::Standard, state, cancel });
                 app
             }
         });
@@ -538,7 +580,7 @@ mod tests {
             move |_cc| {
                 let mut app = PdfCraftApp::new();
                 app.set_option("language", "en").unwrap();
-                app.fixed_pdf_job = Some(FixedPdfJob { dest, initial_stamp: None, state, cancel });
+                app.fixed_pdf_job = Some(FixedPdfJob { dest, initial_stamp: None, preset: FixedPdfPreset::Standard, state, cancel });
                 app
             }
         });
@@ -588,7 +630,7 @@ mod tests {
             move |_cc| {
                 let mut app = PdfCraftApp::new();
                 app.set_option("language", "en").unwrap();
-                app.fixed_pdf_job = Some(FixedPdfJob { dest, initial_stamp: None, state, cancel });
+                app.fixed_pdf_job = Some(FixedPdfJob { dest, initial_stamp: None, preset: FixedPdfPreset::Standard, state, cancel });
                 app
             }
         });
@@ -638,7 +680,7 @@ mod tests {
             move |_cc| {
                 let mut app = PdfCraftApp::new();
                 app.set_option("language", "en").unwrap();
-                app.fixed_pdf_job = Some(FixedPdfJob { dest, initial_stamp: None, state, cancel });
+                app.fixed_pdf_job = Some(FixedPdfJob { dest, initial_stamp: None, preset: FixedPdfPreset::Standard, state, cancel });
                 app
             }
         });
@@ -685,7 +727,8 @@ mod tests {
         app.set_progress_notice(widgets::ProgressOwner::Print, "Sending to Office…".into(), 0.2, false);
         let state = Arc::new(Mutex::new(FixedPdfState::Running { done: 1, total: 5 }));
         let cancel = Arc::new(AtomicBool::new(false));
-        app.fixed_pdf_job = Some(FixedPdfJob { dest: PathBuf::from("preempt_fixiert.pdf"), initial_stamp: None, state, cancel });
+        app.fixed_pdf_job =
+            Some(FixedPdfJob { dest: PathBuf::from("preempt_fixiert.pdf"), initial_stamp: None, preset: FixedPdfPreset::Standard, state, cancel });
         app.poll_fixed_pdf(false);
         assert_eq!(app.progress_notice.as_ref().map(|p| p.owner), Some(widgets::ProgressOwner::FixedPdf));
         assert!(app.progress_notice.as_ref().is_some_and(|p| p.cancellable));
@@ -720,6 +763,7 @@ mod tests {
                 app.fixed_pdf_job = Some(FixedPdfJob {
                     dest: PathBuf::from("concurrent_fixiert.pdf"),
                     initial_stamp: None,
+                    preset: FixedPdfPreset::Standard,
                     state: fixed_state,
                     cancel: fixed_cancel,
                 });
@@ -742,5 +786,17 @@ mod tests {
         h.get_by_label("Cancel").click();
         h.run_steps(2);
         assert!(fixed_cancel.load(Ordering::Acquire), "FixedPdf must be cancelled once it owns the card");
+    }
+
+    #[test]
+    fn size_limit_hint_matches_active_preset() {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let err = FixedPdfError::SizeLimitExceeded { limit_mib: 200, page: 12 };
+        let std_msg = localize_error(&err, FixedPdfPreset::Standard);
+        assert!(std_msg.contains("Compact (200 DPI)") && std_msg.contains("Small (150 DPI)"), "{std_msg}");
+        let cmp_msg = localize_error(&err, FixedPdfPreset::Compact);
+        assert!(!cmp_msg.contains("200 DPI") && cmp_msg.contains("Small (150 DPI)"), "{cmp_msg}");
+        let small_msg = localize_error(&err, FixedPdfPreset::Small);
+        assert!(!small_msg.contains("200 DPI") && !small_msg.contains("150 DPI"), "{small_msg}");
     }
 }
