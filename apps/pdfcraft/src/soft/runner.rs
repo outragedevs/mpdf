@@ -90,6 +90,9 @@ const MEMORY_KEY: &str = "egui";
 /// offers, so pages are cut into tiles the same way as on a GPU.
 const MAX_TEXTURE_SIDE: usize = 16384;
 
+/// Host hook run once the software runner's winit window exists, before the app is created.
+pub(crate) type WindowCreatedCallback<'a> = Box<dyn FnOnce(&Arc<Window>) + 'a>;
+
 /// What the window is made from.
 pub(crate) struct Setup<'a> {
     pub viewport: ViewportBuilder,
@@ -97,6 +100,8 @@ pub(crate) struct Setup<'a> {
     pub settings_file: Option<PathBuf>,
     /// Secondary windows read `app.ron` once on startup and never write back to it.
     pub read_only_settings: bool,
+    /// True when `--window-pos-px` (tab tear-off) requested full-size fitting inside the target monitor.
+    pub window_pos_physical: bool,
     /// As `NativeOptions::clipboard_shortcuts`, so copy and paste keys behave as on eframe's path.
     pub clipboard_shortcuts: bool,
     /// The least time from one frame to the next.
@@ -105,8 +110,8 @@ pub(crate) struct Setup<'a> {
     /// `None` lets `frame_interval` follow remote/local session changes.
     pub max_fps: Option<u32>,
     pub app_creator: eframe::AppCreator<'a>,
-    /// Called with the window before the app is created (the taskbar icon).
-    pub window_created: fn(&Window),
+    /// Called with the window before the app is created (the taskbar icon and monitor DPI hook).
+    pub window_created: WindowCreatedCallback<'a>,
     /// The fault the painter has on purpose, to try the fallback and the recovery.
     pub fault: Fault,
     /// Whether the session was shown remotely when `frame_interval` was chosen: the value later
@@ -732,6 +737,7 @@ impl<'a> Running<'a> {
             viewport,
             settings_file,
             read_only_settings,
+            window_pos_physical,
             clipboard_shortcuts,
             frame_interval: _,
             max_fps: _,
@@ -758,6 +764,7 @@ impl<'a> Running<'a> {
         let largest = largest_monitor(zoom, event_loop);
         let mut builder = viewport;
         let mut explicit_phys_pos: Option<(i32, i32)> = None;
+        let mut explicit_monitors = Vec::new();
         if let Some(settings) = &mut restored {
             settings.clamp_size_to_sane_values(largest);
             settings.clamp_position_to_monitors(zoom, event_loop);
@@ -767,7 +774,7 @@ impl<'a> Running<'a> {
                 builder = builder.with_inner_size(size.min(largest));
             }
             if let Some(pos) = explicit_pos {
-                let monitors: Vec<crate::startup::MonitorInfo> = event_loop
+                explicit_monitors = event_loop
                     .available_monitors()
                     .map(|m| {
                         let origin = m.position();
@@ -779,7 +786,7 @@ impl<'a> Running<'a> {
                         }
                     })
                     .collect();
-                let (logical, phys) = crate::startup::place_on_monitors(pos, &monitors);
+                let (logical, phys) = crate::startup::place_on_monitors(pos, (0, 0), &explicit_monitors);
                 builder = builder.with_position(logical);
                 explicit_phys_pos = phys;
             }
@@ -791,10 +798,24 @@ impl<'a> Running<'a> {
             Ok(opened) => opened,
             Err(reason) => return Err(Failed::BeforeApp { reason, app_creator }),
         };
-        if let Some((px, py)) = explicit_phys_pos {
-            // Apply exact physical coordinates using the destination monitor's DPI scale while the
-            // window is still hidden so mixed-DPI monitors land where requested.
-            window.set_outer_position(winit::dpi::PhysicalPosition::new(px, py));
+        if let Some(pos) = explicit_pos.filter(|_| restored.is_none()) {
+            let clamped = if window_pos_physical {
+                let outer = window.outer_size();
+                let inner = window.inner_size();
+                let (resized, fitted_outer) =
+                    crate::startup::fit_window_to_monitor(pos, (outer.width, outer.height), (inner.width, inner.height), &explicit_monitors);
+                if let Some((w, h)) = resized {
+                    let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
+                }
+                crate::startup::place_on_monitors(pos, fitted_outer, &explicit_monitors).1
+            } else {
+                explicit_phys_pos
+            };
+            if let Some((px, py)) = clamped.or(explicit_phys_pos) {
+                // Apply exact physical coordinates while the window is still hidden so mixed-DPI
+                // monitors land cleanly where requested.
+                window.set_outer_position(winit::dpi::PhysicalPosition::new(px, py));
+            }
         } else if let Some(settings) = &restored {
             settings.initialize_window(&window);
         }

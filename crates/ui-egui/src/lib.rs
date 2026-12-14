@@ -315,6 +315,20 @@ impl Redactions {
 /// settings owner after the primary closed).
 pub type SettingsWriter = std::sync::Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
+/// Destination display geometry and native OS scale factor at a physical desktop coordinate
+/// (used on Windows and Linux X11 for cross-DPI tab tear-off offsets and monitor clamping).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DestinationMonitor {
+    /// Native display scale factor (e.g. `1.0`, `1.5`, `2.0`).
+    pub scale: f32,
+    /// Display rectangle in unified physical desktop pixels.
+    pub bounds: egui::Rect,
+}
+
+/// Optional host hook querying the destination display at a physical desktop coordinate
+/// (Windows and Linux X11) so cross-DPI tear-off offsets and clamping match the target monitor.
+pub type MonitorAtQuery = std::sync::Arc<dyn Fn(egui::Pos2) -> Option<DestinationMonitor> + Send + Sync>;
+
 /// Result returned when a read-only secondary window acquires `settings.lock` after the previous
 /// primary window exits.
 pub struct PromotedSettings {
@@ -598,6 +612,9 @@ pub struct PdfCraftApp {
     pub os_events: Option<OsEventsFn>,
     /// Spawns a new independent window (the desktop app sets it; tests inject a mock).
     pub new_window_launcher: Option<new_window::NewWindowLauncher>,
+    /// Optional host hook querying the destination display (scale and bounds) at a physical
+    /// desktop coordinate on Windows/Linux so cross-DPI tab tear-off stays on the target monitor.
+    pub monitor_at: Option<MonitorAtQuery>,
     /// Secondary windows (`--new-window`) inherit settings on startup without writing back over
     /// the primary window's `app.ron` or session list.
     pub read_only_settings: bool,

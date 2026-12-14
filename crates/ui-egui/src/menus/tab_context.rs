@@ -300,6 +300,16 @@ impl crate::PdfCraftApp {
 
     /// Open tab `index` in a new window, returning an actionable error string on refusal or
     /// launch failure (used by both the UI action and the UI control channel).
+    /// Whether tab `index` can currently be opened in a new window (matches the exact gate used
+    /// by [`Self::open_tab_in_new_window_result`], so drag tear-off hints stay in sync).
+    pub(crate) fn tab_can_open_in_new_window(&self, index: usize) -> bool {
+        let Some(id) = self.views.get(index).map(|v| v.id) else {
+            return false;
+        };
+        let has_path = self.session.get(id).and_then(|d| d.path.as_deref()).is_some_and(|p| !p.is_empty());
+        has_path && !self.document_has_unsaved_work(id) && self.texts_lost_with(index).is_empty()
+    }
+
     pub(crate) fn open_tab_in_new_window_result(&mut self, index: usize, position: Option<egui::Pos2>) -> Result<(), String> {
         let Some(view) = self.views.get(index) else {
             return Err("tab no longer exists".into());
@@ -332,6 +342,7 @@ impl crate::PdfCraftApp {
             page: Some(page),
             zoom_percent,
             position,
+            position_physical: position.is_some() && !cfg!(target_os = "macos"),
             open_ack: ack_name.clone(),
             javascript: Some(self.session.javascript()),
         };
@@ -1002,5 +1013,146 @@ mod ui_tests {
         signing.sign_draft = None;
         assert!(signing.try_promote_settings(), "promotion completes once signing ends");
         assert!(!signing.read_only_settings);
+    }
+
+    #[test]
+    fn dragging_a_tab_outside_the_window_opens_it_in_a_new_window_and_escape_cancels() {
+        use egui::{Event, Key, Modifiers, PointerButton};
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("pdfcraft-tear-off-ui-{}-{nonce}", std::process::id()));
+        let store = crate::RecoveryStore::new(&dir);
+        let ack_store = store.clone();
+        let launched = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&launched);
+        let form_fp = crate::RecoveryStore::content_fingerprint(include_bytes!("../../tests/data/form.pdf"));
+
+        let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_| {
+            let mut app = PdfCraftApp::new();
+            app.set_option("language", "en").unwrap();
+            app.enable_recovery(store.clone());
+            app.new_window_launcher = Some(std::sync::Arc::new(move |req| {
+                sink.lock().unwrap().push(req.clone());
+                if let Some(ack) = &req.open_ack {
+                    ack_store.write_open_ack_with_fingerprint(ack, true, Some(&form_fp));
+                }
+                Ok(())
+            }));
+            app.open_bytes("first.pdf", Some("/tmp/first.pdf".into()), include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap();
+            app.open_bytes("second.pdf", Some("/tmp/second.pdf".into()), include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap();
+            app
+        });
+        h.run_steps(6);
+
+        let outside = egui::pos2(1500.0, 200.0);
+
+        // 1. Pressing Escape and releasing the mouse outside in the SAME frame cancels tear-off
+        //    cleanly — even in Classic mode with an active tool that consumes Escape before
+        //    `tab_drag` runs (`Harness::input_mut().events` puts both events in one frame).
+        h.state_mut().set_option("ui-layout", "classic").unwrap();
+        h.state_mut().set_option("tool", "comment").unwrap();
+        h.run_steps(2);
+        let tab_pos = h.get_by_role_and_label(egui::accesskit::Role::Tab, "first.pdf").rect().center();
+        h.hover_at(tab_pos);
+        h.run_steps(1);
+        h.event(Event::PointerButton { pos: tab_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+        h.hover_at(outside);
+        h.run_steps(2);
+        // Tear-off badge is shown while armed outside the window.
+        assert!(h.query_by_label("Open in new window").is_some(), "tear-off hint badge is visible while armed");
+        h.input_mut().events.push(Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        h.input_mut().events.push(Event::PointerButton { pos: outside, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.run_steps(3);
+        assert!(launched.lock().unwrap().is_empty(), "same-frame Escape + release cancels tear-off even when a tool consumes Escape");
+        assert_eq!(h.state().views.len(), 2);
+
+        // 1b. Releasing inside the window followed by PointerMoved outside in the SAME frame uses
+        //     the release position and does NOT tear off.
+        let tab_pos = h.get_by_role_and_label(egui::accesskit::Role::Tab, "first.pdf").rect().center();
+        h.hover_at(tab_pos);
+        h.run_steps(1);
+        h.event(Event::PointerButton { pos: tab_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+        h.hover_at(egui::pos2(tab_pos.x + 20.0, tab_pos.y));
+        h.run_steps(1);
+        h.input_mut().events.push(Event::PointerButton { pos: tab_pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.input_mut().events.push(Event::PointerMoved(outside));
+        h.run_steps(3);
+        assert!(launched.lock().unwrap().is_empty(), "same-frame post-release PointerMoved outside does not trigger tear-off");
+        assert_eq!(h.state().views.len(), 2);
+
+        // 1c. Middle-button dragging a tab past the second tab reorders along the strip without
+        //     tearing off into a new window.
+        let second_rect = h.get_by_role_and_label(egui::accesskit::Role::Tab, "second.pdf").rect();
+        let past_second = egui::pos2(second_rect.right() + 20.0, second_rect.center().y);
+        h.hover_at(tab_pos);
+        h.run_steps(1);
+        h.event(Event::PointerButton { pos: tab_pos, button: PointerButton::Middle, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+        h.hover_at(past_second);
+        h.run_steps(2);
+        h.event(Event::PointerButton { pos: past_second, button: PointerButton::Middle, pressed: false, modifiers: Modifiers::NONE });
+        h.run_steps(3);
+        assert!(launched.lock().unwrap().is_empty(), "middle-button drag never tears off");
+        assert_eq!(h.state().session.get(h.state().views[0].id).unwrap().name, "second.pdf");
+        assert_eq!(h.state().session.get(h.state().views[1].id).unwrap().name, "first.pdf");
+
+        // 2. Dragging past the window edge and releasing spawns a new window and closes the source
+        //    tab once the child confirms opening the file.
+        let tab_pos = h.get_by_role_and_label(egui::accesskit::Role::Tab, "first.pdf").rect().center();
+        h.hover_at(tab_pos);
+        h.run_steps(1);
+        h.event(Event::PointerButton { pos: tab_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+        h.hover_at(outside);
+        h.run_steps(2);
+        h.event(Event::PointerButton { pos: outside, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.run_steps(4);
+        assert_eq!(launched.lock().unwrap().len(), 1);
+        assert_eq!(launched.lock().unwrap()[0].path.as_deref(), Some("/tmp/first.pdf"));
+        assert_eq!(h.state().views.len(), 1, "source tab closed after child confirmed open");
+        assert_eq!(h.state().session.get(h.state().views[0].id).unwrap().name, "second.pdf");
+
+        // 3. Dragging an unsaved/pathless tab outside shows the save-first hint BEFORE release
+        //    and leaves the tab open on drop.
+        h.state_mut().open_bytes("unsaved.pdf", None, include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap();
+        h.run_steps(3);
+        let unsaved_pos = h.get_by_role_and_label(egui::accesskit::Role::Tab, "unsaved.pdf").rect().center();
+        h.hover_at(unsaved_pos);
+        h.run_steps(1);
+        h.event(Event::PointerButton { pos: unsaved_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+        h.hover_at(outside);
+        h.run_steps(2);
+        assert!(
+            h.query_by_label("Save the document first to open it in a new window.").is_some(),
+            "unsaved tab shows save-first hint before release"
+        );
+        h.event(Event::PointerButton { pos: outside, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.run_steps(3);
+        assert_eq!(launched.lock().unwrap().len(), 1, "unsaved tab does not launch a new window");
+        assert_eq!(h.state().views.len(), 2);
+        h.state_mut().close_tab(1);
+        h.run_steps(2);
+
+        // 4. Dragging the sole remaining tab outside the window does NOT tear off.
+        let sole_pos = h.get_by_role_and_label(egui::accesskit::Role::Tab, "second.pdf").rect().center();
+        h.hover_at(sole_pos);
+        h.run_steps(1);
+        h.event(Event::PointerButton { pos: sole_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+        h.hover_at(outside);
+        h.run_steps(2);
+        assert!(h.query_by_label("Open in new window").is_none(), "single tab shows no tear-off badge");
+        h.event(Event::PointerButton { pos: outside, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.run_steps(3);
+        assert_eq!(launched.lock().unwrap().len(), 1, "single tab does not launch a new window");
+        assert_eq!(h.state().views.len(), 1);
+
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

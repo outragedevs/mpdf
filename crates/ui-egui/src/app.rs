@@ -140,6 +140,7 @@ impl PdfCraftApp {
             dialog: None,
             printer_source: None,
             new_window_launcher: None,
+            monitor_at: None,
             read_only_settings: false,
             settings_writer: None,
             settings_promoter: None,
@@ -650,6 +651,8 @@ impl eframe::App for PdfCraftApp {
         self.perf.begin_pass(std::time::Instant::now(), wait, scrolled, &raw.events);
         // The button's release a window move or resize kept from egui.
         window_controls::release_after_desktop_grab(ctx, raw);
+        // A tab drag whose native mouse-up was lost after `CursorLeft` cleared pointer position.
+        drag_pointer::finish_lost_tab_drag(ctx, raw);
         // The wheel after Alt+Tab back, before the mouse has moved (#1518).
         let known = ctx.input(|i| i.pointer.latest_pos().is_some());
         let size = ctx.input(|i| i.viewport().inner_rect).map_or(egui::Vec2::ZERO, |r| r.size());
@@ -1023,6 +1026,9 @@ impl PdfCraftApp {
         craft_menu::bar::leave_for_shortcut(ctx);
         self.hotbar.close_hidden_picker(ctx, self.hotbar_hidden());
         self.page_keys = page_keys::PageKeys::new(self.over_pages(ctx));
+        // Snapshot Escape before shortcuts (e.g. an active tool in Classic mode) can consume it,
+        // so an in-progress tab tear-off drag still cancels if Escape and release share a frame.
+        drag_pointer::record_frame_escape(ctx);
         self.shortcuts(ctx);
         // Scrolling and group-drag previews are transient: never resume after changing tabs,
         // opening a modal/palette, or returning to a window that lost focus.

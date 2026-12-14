@@ -253,6 +253,7 @@ fn main() -> eframe::Result {
         new_window,
         relaunch_primary,
         window_pos,
+        window_pos_physical,
         open_ack,
         javascript,
         two_paged,
@@ -327,6 +328,7 @@ fn main() -> eframe::Result {
         read_only_settings,
         settings_lock_error,
         window_pos,
+        window_pos_physical,
         open_ack,
         javascript,
         integrated,
@@ -339,6 +341,8 @@ fn main() -> eframe::Result {
         zoom_stretch,
         diagnostics: diagnostics.then_some(process_started),
         software: software.then(|| software_renderer_line(choice, renderer.as_deref())),
+        #[cfg(target_os = "windows")]
+        soft_window: std::sync::Arc::new(std::sync::Mutex::new(None)),
     };
     // Finder, Open With and the Dock deliver files as Apple events, not arguments; catch the one
     // that launched us as well as later ones. Lives until the event loop returns.
@@ -384,7 +388,15 @@ fn main() -> eframe::Result {
     let first = if choice == RendererChoice::Gl { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu };
     let result = eframe::run_native(
         pdfcraft_ui_egui::i18n::product_name(),
-        native_options(launch.integrated, first, launch.dithering, partial_repaint(launch.reduced_effects), launch.window_pos, read_only_settings),
+        native_options(
+            launch.integrated,
+            first,
+            launch.dithering,
+            partial_repaint(launch.reduced_effects),
+            launch.window_pos,
+            launch.window_pos_physical,
+            read_only_settings,
+        ),
         app_creator(
             launch.clone(),
             Rc::clone(&started),
@@ -409,6 +421,7 @@ fn main() -> eframe::Result {
                     launch.dithering,
                     partial_repaint(launch.reduced_effects),
                     launch.window_pos,
+                    launch.window_pos_physical,
                     read_only_settings,
                 ),
                 app_creator(
@@ -546,6 +559,11 @@ fn renderer_choice(value: Option<&str>) -> RendererChoice {
     }
 }
 
+/// What [`run_in_software`] returns when the window was lost and must relaunch on wgpu:
+/// `(reason, restart_files_name, javascript_override)`.
+#[cfg(windows)]
+type SoftwareRelaunch = (String, Option<String>, Option<bool>);
+
 /// Run the window with the CPU painter, on an event loop that eframe's wgpu path takes over when
 /// the painter can't start on the window (Windows allows one event loop per process). OpenGL is
 /// not tried after that. `Some` when the window was lost and the program should start again on
@@ -557,7 +575,7 @@ fn run_in_software(
     instance: Option<&single_instance::Server>,
     machine: &machine::Machine,
     settings_owner: std::sync::Arc<std::sync::Mutex<Option<SettingsOwnerLock>>>,
-) -> eframe::Result<Option<(String, Option<String>, Option<bool>)>> {
+) -> eframe::Result<Option<SoftwareRelaunch>> {
     use winit::platform::run_on_demand::EventLoopExtRunOnDemand as _;
     let name = pdfcraft_ui_egui::i18n::product_name();
     let mut event_loop = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build()?;
@@ -569,21 +587,29 @@ fn run_in_software(
             launch.dithering,
             partial_repaint(launch.reduced_effects),
             launch.window_pos,
+            launch.window_pos_physical,
             read_only_settings,
         )
     };
     let eframe::NativeOptions { viewport, clipboard_shortcuts, .. } = options();
     let settings_file = settings_dir().map(|d| d.join("app.ron"));
+    let soft_window_slot = std::sync::Arc::clone(&launch.soft_window);
     let setup = soft::runner::Setup {
         viewport,
         settings_file,
         read_only_settings,
+        window_pos_physical: launch.window_pos_physical,
         clipboard_shortcuts,
         // Explicit PDFCRAFT_MAX_FPS wins; otherwise remote sessions pace at ~30 fps and local at 60 fps.
         frame_interval: soft::pacing::frame_interval(machine.shown_remotely(), launch.max_fps),
         max_fps: launch.max_fps,
         app_creator: app_creator(launch.clone(), Rc::clone(&started), instance, settings_owner),
-        window_created: set_taskbar_icon,
+        window_created: Box::new(move |window| {
+            set_taskbar_icon(window);
+            if let Ok(mut slot) = soft_window_slot.lock() {
+                *slot = Some(std::sync::Arc::clone(window));
+            }
+        }),
         fault: soft::fault::Fault::from_process(),
         remote: machine.shown_remotely(),
     };
@@ -824,6 +850,7 @@ fn native_options(
     dithering: bool,
     partial_repaint: eframe::egui_wgpu::PartialRepaint,
     window_pos: Option<egui::Pos2>,
+    window_pos_physical: bool,
     secondary_window: bool,
 ) -> eframe::NativeOptions {
     let mut viewport = egui::ViewportBuilder::default()
@@ -831,7 +858,13 @@ fn native_options(
         .with_inner_size(pdfcraft_ui_egui::window_state::DEFAULT_SIZE)
         .with_min_inner_size(pdfcraft_ui_egui::MIN_WINDOW_SIZE)
         .with_drag_and_drop(true);
-    if let Some(pos) = window_pos {
+    // macOS `--window-pos` is logical screen points; Windows software runner reads `viewport.position`
+    // as unified physical pixels and runs `place_on_monitors` before showing; Linux `--window-pos`
+    // keeps its documented logical screen points, while Linux `--window-pos-px` skips `with_position`
+    // and applies exact physical pixels in `configure_platform_window`.
+    if let Some(pos) = window_pos
+        && (cfg!(any(target_os = "macos", target_os = "windows")) || !window_pos_physical)
+    {
         viewport = viewport.with_position(pos);
     }
     // eframe replaces ICON_BIG with a system-sized icon on its first active frame.
@@ -901,9 +934,10 @@ struct Launch {
     read_only_settings: bool,
     /// Error encountered while claiming `settings.lock`, surfaced to the user on startup.
     settings_lock_error: Option<String>,
-    /// `--window-pos X,Y`: explicit starting position (physical desktop pixels on Windows, logical
-    /// screen points on macOS and Linux).
+    /// `--window-pos X,Y` or `--window-pos-px X,Y`: explicit starting position.
     window_pos: Option<egui::Pos2>,
+    /// True when `--window-pos-px` was passed (unified physical desktop pixels on X11/Windows).
+    window_pos_physical: bool,
     /// `--open-ack <name>`: one-shot open confirmation marker in the recovery folder.
     open_ack: Option<String>,
     /// `--javascript=on|off`: explicit JavaScript switch forwarded from a parent window.
@@ -928,6 +962,10 @@ struct Launch {
     /// The diagnostics line saying why the CPU painter draws ([`software_renderer_line`]), or
     /// `None` when it doesn't ([`draws_in_software`]).
     software: Option<String>,
+    /// Handle to the software runner's winit window so cross-DPI tab tear-off can query monitor
+    /// scale factors on Windows just like the eframe path.
+    #[cfg(target_os = "windows")]
+    soft_window: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<winit::window::Window>>>>,
 }
 
 impl Launch {
@@ -1048,7 +1086,81 @@ fn configure_startup_settings(
     }
 }
 
-/// Build the [`eframe::AppCreator`] closure that initializes [`PdfCraftApp`] once the window and renderer are ready.
+/// Wire Windows/Linux window setup: explicit `--window-pos` placement in unified physical desktop
+/// pixels on mixed-DPI monitors, live destination-monitor scale lookup for cross-DPI tab tear-off,
+/// plus Windows taskbar icon and animation preference.
+#[cfg(not(target_os = "macos"))]
+fn configure_platform_window(
+    app: &mut PdfCraftApp,
+    cc: &eframe::CreationContext<'_>,
+    #[cfg(target_os = "windows")] soft_window: &std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<winit::window::Window>>>>,
+    window_pos: Option<egui::Pos2>,
+    window_pos_physical: bool,
+    software: bool,
+) {
+    if let Some(window) = cc.winit_window() {
+        #[cfg(target_os = "windows")]
+        set_taskbar_icon(window);
+        if !software
+            && (cfg!(target_os = "windows") || window_pos_physical)
+            && let Some(pos) = window_pos
+        {
+            let monitors: Vec<startup::MonitorInfo> = window
+                .available_monitors()
+                .map(|m| {
+                    let origin = m.position();
+                    let size = m.size();
+                    startup::MonitorInfo {
+                        origin_px: (origin.x, origin.y),
+                        size_px: (size.width, size.height),
+                        scale: f64::from(cc.egui_ctx.zoom_factor()) * m.scale_factor(),
+                    }
+                })
+                .collect();
+            let clamp_size = if window_pos_physical {
+                let outer = window.outer_size();
+                let inner = window.inner_size();
+                let (resized, fitted_outer) =
+                    startup::fit_window_to_monitor(pos, (outer.width, outer.height), (inner.width, inner.height), &monitors);
+                if let Some((w, h)) = resized {
+                    let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
+                }
+                fitted_outer
+            } else {
+                // Keep the original 64 pt edge margin for explicit `--window-pos` launches.
+                (0, 0)
+            };
+            let (_, phys) = startup::place_on_monitors(pos, clamp_size, &monitors);
+            window.set_fullscreen(None);
+            window.set_maximized(false);
+            let (px, py) = phys.unwrap_or((pos.x.round() as i32, pos.y.round() as i32));
+            window.set_outer_position(winit::dpi::PhysicalPosition::new(px, py));
+            app.initial_window_pos = None;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    let scale_window = cc.winit_window().cloned().or_else(|| soft_window.lock().ok().and_then(|g| g.clone()));
+    #[cfg(not(target_os = "windows"))]
+    let scale_window = cc.winit_window().cloned();
+    if let Some(window) = scale_window {
+        app.monitor_at = Some(std::sync::Arc::new(move |pos_px| {
+            let monitors: Vec<startup::MonitorInfo> = window
+                .available_monitors()
+                .map(|m| {
+                    let origin = m.position();
+                    let size = m.size();
+                    startup::MonitorInfo { origin_px: (origin.x, origin.y), size_px: (size.width, size.height), scale: m.scale_factor() }
+                })
+                .collect();
+            startup::destination_monitor_for_point(pos_px, &monitors)
+        }));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        app.motion.source = Some(motion::source());
+    }
+}
+
 fn app_creator<'a>(
     launch: Launch,
     started: Rc<Cell<bool>>,
@@ -1071,6 +1183,10 @@ fn app_creator<'a>(
         read_only_settings,
         settings_lock_error,
         window_pos,
+        #[cfg(not(target_os = "macos"))]
+        window_pos_physical,
+        #[cfg(target_os = "macos")]
+            window_pos_physical: _,
         open_ack,
         javascript,
         integrated,
@@ -1083,6 +1199,8 @@ fn app_creator<'a>(
         zoom_stretch,
         diagnostics,
         software,
+        #[cfg(target_os = "windows")]
+        soft_window,
     } = launch;
     Box::new(move |cc| {
         started.set(true);
@@ -1109,36 +1227,16 @@ fn app_creator<'a>(
         app.integrated_titlebar = integrated;
         // Windows' Animation effects setting, which Preferences ▸ Animation effects follows unless
         // it is set to On or Off.
-        #[cfg(target_os = "windows")]
-        {
-            if let Some(window) = cc.winit_window() {
-                set_taskbar_icon(window);
-                if software.is_none()
-                    && let Some(pos) = window_pos
-                {
-                    let monitors: Vec<startup::MonitorInfo> = window
-                        .available_monitors()
-                        .map(|m| {
-                            let origin = m.position();
-                            let size = m.size();
-                            startup::MonitorInfo {
-                                origin_px: (origin.x, origin.y),
-                                size_px: (size.width, size.height),
-                                scale: f64::from(cc.egui_ctx.zoom_factor()) * m.scale_factor(),
-                            }
-                        })
-                        .collect();
-                    let (_, phys) = startup::place_on_monitors(pos, &monitors);
-                    window.set_fullscreen(None);
-                    window.set_maximized(false);
-                    if let Some((px, py)) = phys {
-                        window.set_outer_position(winit::dpi::PhysicalPosition::new(px, py));
-                        app.initial_window_pos = None;
-                    }
-                }
-            }
-            app.motion.source = Some(motion::source());
-        }
+        #[cfg(not(target_os = "macos"))]
+        configure_platform_window(
+            &mut app,
+            cc,
+            #[cfg(target_os = "windows")]
+            &soft_window,
+            window_pos,
+            window_pos_physical,
+            software.is_some(),
+        );
         app.printer_source = Some(pdfcraft_ui_egui::system_printers());
         app.two_sided_source = Some(pdfcraft_ui_egui::system_two_sided());
         app.new_window_launcher = Some(pdfcraft_ui_egui::new_window::system_launcher());

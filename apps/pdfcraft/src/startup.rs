@@ -21,9 +21,11 @@ pub(super) struct Arguments {
     /// losing its software presenter, so it keeps the primary role even without `--restart-files`
     /// while a restarting secondary window stays secondary even with `--restart-files`.
     pub relaunch_primary: bool,
-    /// `--window-pos X,Y`: open the window at this desktop position (physical pixels on Windows,
-    /// logical screen points on macOS/Linux) instead of restoring the last saved position.
+    /// `--window-pos X,Y` (or `--window-pos-px X,Y` for physical desktop pixels on X11): open the
+    /// window at this desktop position instead of restoring the last saved position.
     pub window_pos: Option<egui::Pos2>,
+    /// True when `--window-pos-px` was given (unified physical desktop pixels on X11/Windows).
+    pub window_pos_physical: bool,
     window_pos_error: Option<String>,
     /// `--open-ack <name>`: one-shot confirmation marker in the recovery folder written once the
     /// startup document opens or fails (so the launching window only closes its source tab after
@@ -159,31 +161,42 @@ impl Arguments {
                         parsed.open_ack_error = Some("--open-ack requires a confirmation marker name".into());
                     }
                 },
-                "--window-pos" => match args.next() {
-                    Some(raw) => match parse_window_pos(&raw) {
-                        Ok(pos) => {
-                            parsed.window_pos = Some(pos);
-                            parsed.window_pos_error = None;
-                        }
-                        Err(e) => {
+                flag @ ("--window-pos" | "--window-pos-px") => {
+                    let physical = flag == "--window-pos-px";
+                    match args.next() {
+                        Some(raw) => match parse_window_pos(&raw) {
+                            Ok(pos) => {
+                                parsed.window_pos = Some(pos);
+                                parsed.window_pos_physical = physical;
+                                parsed.window_pos_error = None;
+                            }
+                            Err(e) => {
+                                parsed.window_pos = None;
+                                parsed.window_pos_physical = false;
+                                parsed.window_pos_error = Some(e);
+                            }
+                        },
+                        None => {
                             parsed.window_pos = None;
-                            parsed.window_pos_error = Some(e);
+                            parsed.window_pos_physical = false;
+                            parsed.window_pos_error = Some(format!("{flag} requires X,Y coordinates"));
                         }
-                    },
-                    None => {
-                        parsed.window_pos = None;
-                        parsed.window_pos_error = Some("--window-pos requires X,Y coordinates".into());
                     }
-                },
-                flag if flag.starts_with("--window-pos=") => {
-                    let raw = flag.trim_start_matches("--window-pos=");
+                }
+                flag if flag.starts_with("--window-pos=") || flag.starts_with("--window-pos-px=") => {
+                    let (physical, raw) = match flag.strip_prefix("--window-pos-px=") {
+                        Some(rest) => (true, rest),
+                        None => (false, flag.trim_start_matches("--window-pos=")),
+                    };
                     match parse_window_pos(raw) {
                         Ok(pos) => {
                             parsed.window_pos = Some(pos);
+                            parsed.window_pos_physical = physical;
                             parsed.window_pos_error = None;
                         }
                         Err(e) => {
                             parsed.window_pos = None;
+                            parsed.window_pos_physical = false;
                             parsed.window_pos_error = Some(e);
                         }
                     }
@@ -258,7 +271,7 @@ pub(super) fn parse_window_pos(raw: &str) -> Result<egui::Pos2, String> {
 }
 
 /// One display's physical geometry and effective scale (`zoom * monitor.scale_factor()`).
-#[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "used by the Windows software runner and tests"))]
+#[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code, reason = "used on Windows/Linux and tests"))]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MonitorInfo {
     pub origin_px: (i32, i32),
@@ -266,12 +279,13 @@ pub(super) struct MonitorInfo {
     pub scale: f64,
 }
 
-/// Clamp an explicit `--window-pos` (in unified physical desktop pixels) onto the nearest
-/// available monitor, returning both the clamped logical position (in that monitor's scale) and
-/// exact physical pixels. Because physical virtual-screen rectangles never overlap across
-/// mixed-DPI monitors, monitor selection is completely independent of enumeration order.
-#[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "used by the Windows software runner and tests"))]
-pub(super) fn place_on_monitors(pos_px: egui::Pos2, monitors: &[MonitorInfo]) -> (egui::Pos2, Option<(i32, i32)>) {
+/// Clamp an explicit `--window-pos` / `--window-pos-px` (in unified physical desktop pixels) onto
+/// the nearest available monitor so the window (`window_size_px`, falling back to a minimum edge
+/// margin when `(0, 0)`) stays inside that monitor's usable area. Because physical virtual-screen
+/// rectangles never overlap across mixed-DPI monitors, monitor selection is completely independent
+/// of enumeration order.
+#[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code, reason = "used on Windows/Linux and tests"))]
+pub(super) fn place_on_monitors(pos_px: egui::Pos2, window_size_px: (u32, u32), monitors: &[MonitorInfo]) -> (egui::Pos2, Option<(i32, i32)>) {
     const EDGE_MARGIN_POINTS: f64 = 64.0;
     let phys_rect = |m: MonitorInfo| {
         let min_x = f64::from(m.origin_px.0);
@@ -282,10 +296,12 @@ pub(super) fn place_on_monitors(pos_px: egui::Pos2, monitors: &[MonitorInfo]) ->
     };
     let clamp_in = |m: MonitorInfo| {
         let scale = if m.scale.is_finite() && m.scale > 0.0 { m.scale } else { 1.0 };
-        let margin_px = (EDGE_MARGIN_POINTS * scale).round();
+        let min_margin = (EDGE_MARGIN_POINTS * scale).round();
+        let margin_x = if window_size_px.0 > 0 { f64::from(window_size_px.0) } else { min_margin };
+        let margin_y = if window_size_px.1 > 0 { f64::from(window_size_px.1) } else { min_margin };
         let (min_x, min_y, max_x, max_y) = phys_rect(m);
-        let clamp_max_x = (max_x - margin_px).max(min_x);
-        let clamp_max_y = (max_y - margin_px).max(min_y);
+        let clamp_max_x = (max_x - margin_x).max(min_x);
+        let clamp_max_y = (max_y - margin_y).max(min_y);
         let px_x = f64::from(pos_px.x).clamp(min_x, clamp_max_x).round() as i32;
         let px_y = f64::from(pos_px.y).clamp(min_y, clamp_max_y).round() as i32;
         let logical = egui::pos2((f64::from(px_x) / scale) as f32, (f64::from(px_y) / scale) as f32);
@@ -310,6 +326,74 @@ pub(super) fn place_on_monitors(pos_px: egui::Pos2, monitors: &[MonitorInfo]) ->
             da.total_cmp(&db)
         })
         .map_or((pos_px, None), |(logical, phys)| (logical, Some(phys)))
+}
+
+/// If the window's outer size `(outer_w, outer_h)` exceeds the destination monitor containing
+/// physical point `pos_px`, return `(Some((new_inner_w, new_inner_h)), fitted_outer)` so the
+/// torn-off window shrinks to fit smaller displays instead of extending past their right/bottom
+/// edges. Preserves native frame decorations (`outer - inner`).
+#[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code, reason = "used on Windows/Linux and tests"))]
+pub(super) fn fit_window_to_monitor(
+    pos_px: egui::Pos2,
+    outer: (u32, u32),
+    inner: (u32, u32),
+    monitors: &[MonitorInfo],
+) -> (Option<(u32, u32)>, (u32, u32)) {
+    let Some(dest) = destination_monitor_for_point(pos_px, monitors) else {
+        return (None, outer);
+    };
+    let mon_w = dest.bounds.width().max(1.0).round() as u32;
+    let mon_h = dest.bounds.height().max(1.0).round() as u32;
+    if outer.0 <= mon_w && outer.1 <= mon_h {
+        return (None, outer);
+    }
+    let frame_w = outer.0.saturating_sub(inner.0);
+    let frame_h = outer.1.saturating_sub(inner.1);
+    let max_inner_w = mon_w.saturating_sub(frame_w).max(1);
+    let max_inner_h = mon_h.saturating_sub(frame_h).max(1);
+    let new_inner = (inner.0.min(max_inner_w), inner.1.min(max_inner_h));
+    let fitted_outer = (outer.0.min(mon_w), outer.1.min(mon_h));
+    (Some(new_inner), fitted_outer)
+}
+
+/// Return the native scale factor and physical rectangle of the monitor containing physical
+/// desktop point `pos_px` (or the nearest monitor when slightly outside all monitor rectangles).
+#[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code, reason = "used on Windows/Linux and tests"))]
+pub(super) fn destination_monitor_for_point(pos_px: egui::Pos2, monitors: &[MonitorInfo]) -> Option<pdfcraft_ui_egui::DestinationMonitor> {
+    if !(pos_px.x.is_finite() && pos_px.y.is_finite()) {
+        return None;
+    }
+    let contains = |m: MonitorInfo| {
+        let min_x = f64::from(m.origin_px.0);
+        let min_y = f64::from(m.origin_px.1);
+        let max_x = min_x + f64::from(m.size_px.0);
+        let max_y = min_y + f64::from(m.size_px.1);
+        let (x, y) = (f64::from(pos_px.x), f64::from(pos_px.y));
+        x >= min_x && x < max_x && y >= min_y && y < max_y
+    };
+    let chosen = monitors.iter().copied().find(|&m| contains(m)).or_else(|| {
+        monitors.iter().copied().min_by(|a, b| {
+            let dist = |m: MonitorInfo| {
+                let min_x = f64::from(m.origin_px.0);
+                let min_y = f64::from(m.origin_px.1);
+                let max_x = (min_x + f64::from(m.size_px.0) - 1.0).max(min_x);
+                let max_y = (min_y + f64::from(m.size_px.1) - 1.0).max(min_y);
+                let cx = f64::from(pos_px.x).clamp(min_x, max_x);
+                let cy = f64::from(pos_px.y).clamp(min_y, max_y);
+                (cx - f64::from(pos_px.x)).powi(2) + (cy - f64::from(pos_px.y)).powi(2)
+            };
+            dist(*a).total_cmp(&dist(*b))
+        })
+    })?;
+    if !(chosen.scale.is_finite() && chosen.scale > 0.0) {
+        return None;
+    }
+    let min = egui::pos2(chosen.origin_px.0 as f32, chosen.origin_px.1 as f32);
+    let max = egui::pos2(
+        (chosen.origin_px.0 as f64 + f64::from(chosen.size_px.0)) as f32,
+        (chosen.origin_px.1 as f64 + f64::from(chosen.size_px.1)) as f32,
+    );
+    Some(pdfcraft_ui_egui::DestinationMonitor { scale: chosen.scale as f32, bounds: egui::Rect::from_min_max(min, max) })
 }
 
 /// UI-state options that must run *after* command-line files open (e.g. `--home on report.pdf`
@@ -704,6 +788,8 @@ mod tests {
             &["--window-pos", "abc"],
             &["--window-pos=10,NaN"],
             &["--window-pos", "999999,0"],
+            &["--window-pos-px"],
+            &["--window-pos-px=bad"],
             &["--open-ack"],
             &["--open-ack", "../escape.txt"],
         ] {
@@ -711,6 +797,15 @@ mod tests {
             assert!(!parsed.may_hand_off());
             assert!(parsed.validation_error().is_some(), "expected error for {bad:?}");
         }
+        let logical = parse(&["--window-pos", "500,200", "a.pdf"]);
+        assert_eq!(logical.window_pos, Some(egui::pos2(500.0, 200.0)));
+        assert!(!logical.window_pos_physical);
+        assert!(logical.validation_error().is_none());
+        let physical = parse(&["--window-pos-px", "2200,150", "a.pdf"]);
+        assert_eq!(physical.window_pos, Some(egui::pos2(2200.0, 150.0)));
+        assert!(physical.window_pos_physical);
+        assert!(!physical.may_hand_off());
+        assert!(physical.validation_error().is_none());
     }
 
     #[test]
@@ -722,17 +817,43 @@ mod tests {
         let reversed = [hidpi_right, primary, left];
 
         // A point at x = 1600 belongs unambiguously to `primary` (0..1920) regardless of monitor order.
-        assert_eq!(place_on_monitors(egui::pos2(1600.0, 150.0), &forward), (egui::pos2(1600.0, 150.0), Some((1600, 150))));
-        assert_eq!(place_on_monitors(egui::pos2(1600.0, 150.0), &reversed), (egui::pos2(1600.0, 150.0), Some((1600, 150))));
+        assert_eq!(place_on_monitors(egui::pos2(1600.0, 150.0), (0, 0), &forward), (egui::pos2(1600.0, 150.0), Some((1600, 150))));
+        assert_eq!(place_on_monitors(egui::pos2(1600.0, 150.0), (0, 0), &reversed), (egui::pos2(1600.0, 150.0), Some((1600, 150))));
+        // With an explicit window size (1440x920), a drop near the bottom-right corner of primary
+        // clamps to (480, 160) so the whole window stays on-screen instead of dangling off the edge.
+        assert_eq!(place_on_monitors(egui::pos2(1850.0, 1050.0), (1440, 920), &forward), (egui::pos2(480.0, 160.0), Some((480, 160))));
         // A point at x = 2400 belongs unambiguously to `hidpi_right` (1920..4800, scale 1.5x).
-        assert_eq!(place_on_monitors(egui::pos2(2400.0, 150.0), &forward), (egui::pos2(1600.0, 100.0), Some((2400, 150))));
-        assert_eq!(place_on_monitors(egui::pos2(2400.0, 150.0), &reversed), (egui::pos2(1600.0, 100.0), Some((2400, 150))));
+        assert_eq!(place_on_monitors(egui::pos2(2400.0, 150.0), (0, 0), &forward), (egui::pos2(1600.0, 100.0), Some((2400, 150))));
+        assert_eq!(place_on_monitors(egui::pos2(2400.0, 150.0), (0, 0), &reversed), (egui::pos2(1600.0, 100.0), Some((2400, 150))));
         // Left negative-coordinate monitor.
-        assert_eq!(place_on_monitors(egui::pos2(-1500.0, 100.0), &forward), (egui::pos2(-1500.0, 100.0), Some((-1500, 100))));
+        assert_eq!(place_on_monitors(egui::pos2(-1500.0, 100.0), (0, 0), &forward), (egui::pos2(-1500.0, 100.0), Some((-1500, 100))));
         // Far off-screen right snaps to hidpi_right's right edge minus 64*1.5 = 96 physical px (4704).
-        assert_eq!(place_on_monitors(egui::pos2(9000.0, 200.0), &forward), (egui::pos2(3136.0, 200.0 / 1.5), Some((4704, 200))));
+        assert_eq!(place_on_monitors(egui::pos2(9000.0, 200.0), (0, 0), &forward), (egui::pos2(3136.0, 200.0 / 1.5), Some((4704, 200))));
         // Empty monitor list returns position unchanged with no physical override.
-        assert_eq!(place_on_monitors(egui::pos2(40.0, 50.0), &[]), (egui::pos2(40.0, 50.0), None));
+        assert_eq!(place_on_monitors(egui::pos2(40.0, 50.0), (0, 0), &[]), (egui::pos2(40.0, 50.0), None));
+        assert_eq!(
+            destination_monitor_for_point(egui::pos2(1600.0, 150.0), &forward),
+            Some(pdfcraft_ui_egui::DestinationMonitor {
+                scale: 1.0,
+                bounds: egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1920.0, 1080.0)),
+            })
+        );
+        let right = Some(pdfcraft_ui_egui::DestinationMonitor {
+            scale: 1.5,
+            bounds: egui::Rect::from_min_max(egui::pos2(1920.0, 0.0), egui::pos2(4800.0, 1620.0)),
+        });
+        assert_eq!(destination_monitor_for_point(egui::pos2(2400.0, 150.0), &forward), right);
+        assert_eq!(destination_monitor_for_point(egui::pos2(2400.0, 150.0), &reversed), right);
+        assert_eq!(destination_monitor_for_point(egui::pos2(9000.0, 200.0), &forward), right);
+        assert_eq!(destination_monitor_for_point(egui::pos2(40.0, 50.0), &[]), None);
+
+        // Tearing off a 1440x920 (outer 1444x952 with 4x32 frame) window onto a smaller 1280x720
+        // monitor shrinks the inner size to fit (1276x688) and clamps position to (1920, 0).
+        let small = MonitorInfo { origin_px: (1920, 0), size_px: (1280, 720), scale: 1.0 };
+        let (resized, fitted_outer) = fit_window_to_monitor(egui::pos2(2400.0, 300.0), (1444, 952), (1440, 920), &[primary, small]);
+        assert_eq!(resized, Some((1276, 688)));
+        assert_eq!(fitted_outer, (1280, 720));
+        assert_eq!(place_on_monitors(egui::pos2(2400.0, 300.0), fitted_outer, &[primary, small]), (egui::pos2(1920.0, 0.0), Some((1920, 0))));
     }
 
     #[test]

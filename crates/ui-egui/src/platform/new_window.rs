@@ -21,10 +21,13 @@ pub struct NewWindowRequest {
     pub page: Option<usize>,
     /// Optional zoom percentage (`--zoom Z`, 8–6400).
     pub zoom_percent: Option<u32>,
-    /// Optional top-left window position (`--window-pos X,Y`): physical desktop pixels on Windows
-    /// (matching unified virtual-screen coordinates across mixed-DPI monitors) and logical screen
-    /// points on macOS and Linux.
+    /// Optional top-left window position (`--window-pos X,Y`, or `--window-pos-px X,Y` when
+    /// `position_physical` is set on non-macOS): physical desktop pixels on Windows and X11
+    /// tear-off, and logical screen points on macOS and manual `--window-pos` launches on Linux.
     pub position: Option<egui::Pos2>,
+    /// When true on non-macOS, [`Self::position`] is in unified physical desktop pixels and is
+    /// emitted as `--window-pos-px` so existing logical `--window-pos` callers on X11 stay intact.
+    pub position_physical: bool,
     /// Optional one-shot confirmation marker name in the recovery folder (`--open-ack <name>`).
     pub open_ack: Option<String>,
     /// Optional JavaScript preference override (`--javascript=on|off`) so a newly spawned window
@@ -44,7 +47,8 @@ pub fn build_args(request: &NewWindowRequest) -> Vec<OsString> {
     {
         let x = pos.x.clamp(-MAX_COORD, MAX_COORD).round() as i32;
         let y = pos.y.clamp(-MAX_COORD, MAX_COORD).round() as i32;
-        args.push(OsString::from("--window-pos"));
+        let flag = if request.position_physical && !cfg!(target_os = "macos") { "--window-pos-px" } else { "--window-pos" };
+        args.push(OsString::from(flag));
         args.push(OsString::from(format!("{x},{y}")));
     }
     if let Some(page) = request.page.filter(|&p| p >= 1) {
@@ -131,6 +135,7 @@ mod tests {
             page: Some(5),
             zoom_percent: Some(150),
             position: Some(egui::pos2(-1920.4, 84.6)),
+            position_physical: false,
             open_ack: Some("open-ack-1-2-3.txt".into()),
             javascript: Some(false),
         };
@@ -141,6 +146,10 @@ mod tests {
         );
         assert_eq!(args[10], "--");
         assert!(args[11].ends_with("--weird report.pdf"), "{:?}", args[11]);
+
+        let phys = NewWindowRequest { position: Some(egui::pos2(2200.0, 150.0)), position_physical: true, ..Default::default() };
+        let expected_flag = if cfg!(target_os = "macos") { "--window-pos" } else { "--window-pos-px" };
+        assert_eq!(strings(build_args(&phys)), ["--new-window", expected_flag, "2200,150"]);
     }
 
     #[test]
@@ -150,6 +159,7 @@ mod tests {
             page: Some(0),
             zoom_percent: Some(99_999),
             position: Some(egui::pos2(f32::NAN, 10.0)),
+            position_physical: true,
             open_ack: Some("../escape.txt".into()),
             javascript: None,
         };
