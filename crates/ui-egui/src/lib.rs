@@ -310,6 +310,10 @@ impl Redactions {
     }
 }
 
+/// Writer invoked by `PdfCraftApp::save` when eframe's own `FileStorage` is isolated from `app.ron`
+/// (e.g. `--window-pos` skips restoring window geometry) while this window still owns settings.
+pub type SettingsWriter = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
 pub struct PdfCraftApp {
     /// Split view (`panes`); which pane shows each tab is its view's.
     pub panes: panes::Panes,
@@ -489,6 +493,9 @@ pub struct PdfCraftApp {
     /// The files open when PdfCraft last closed, read from the settings for
     /// [`PdfCraftApp::reopen_last_files`].
     pub last_session: last_session::LastSession,
+    /// When started as a standalone `--new-window` that intentionally skipped restoring the
+    /// previous session, keep `last_session` intact when persisting instead of overwriting it.
+    pub preserve_last_session: bool,
     /// Quitting closes unsaved tabs one by one: what was open when the quit began.
     quit_session: Option<last_session::LastSession>,
     /// Preferences: reload a document when its file changes on disk (#431).
@@ -580,6 +587,9 @@ pub struct PdfCraftApp {
     /// Secondary windows (`--new-window`) inherit settings on startup without writing back over
     /// the primary window's `app.ron` or session list.
     pub read_only_settings: bool,
+    /// Optional writer used when `eframe`'s storage path is isolated (e.g. `--window-pos` skips
+    /// restoring persisted window geometry) while this window still owns `app.ron`.
+    pub settings_writer: Option<SettingsWriter>,
     /// Explicit starting window position (`--window-pos`) to apply once on the first frame for
     /// backends whose persisted window geometry may otherwise override `ViewportBuilder::position`.
     pub initial_window_pos: Option<egui::Pos2>,

@@ -84,7 +84,7 @@ pub fn segmented_pill_choice_a11y_query<T: PartialEq + Copy>(
 
                     let resp = theme::hand(resp);
                     let key_select = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter));
-                    if (resp.clicked() || key_select) && *current != value {
+                    if ui.is_enabled() && (resp.clicked() || key_select) && *current != value {
                         *current = value;
                         changed = true;
                     }

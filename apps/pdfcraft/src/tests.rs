@@ -1097,3 +1097,34 @@ fn start_up_and_the_panic_hook_never_use_eprintln() {
         offenders.join("\n")
     );
 }
+
+#[test]
+fn explicit_window_pos_isolates_eframe_storage_and_write_app_json_preserves_window_key() {
+    let isolated =
+        super::native_options(false, eframe::Renderer::Wgpu, true, eframe::egui_wgpu::PartialRepaint::Off, Some(egui::pos2(120.0, 80.0)), false);
+    assert!(!isolated.persist_window);
+    assert!(
+        isolated.persistence_path.as_deref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("secondary-window-")),
+        "explicit --window-pos isolates eframe storage so saved fullscreen/geometry is not restored: {:?}",
+        isolated.persistence_path
+    );
+
+    let dir = scratch();
+    let app_ron = dir.join("app.ron");
+    let mut initial = std::collections::HashMap::new();
+    initial.insert("window".to_owned(), "(fullscreen:true)".to_owned());
+    initial.insert("pdfcraft".to_owned(), r#"{"javascript":true}"#.to_owned());
+    std::fs::write(&app_ron, ron::to_string(&initial).unwrap()).unwrap();
+
+    super::write_app_json(&app_ron, r#"{"javascript":false}"#).unwrap();
+    let updated: std::collections::HashMap<String, String> = ron::from_str(&std::fs::read_to_string(&app_ron).unwrap()).unwrap();
+    assert_eq!(updated.get("window").map(String::as_str), Some("(fullscreen:true)"));
+    assert_eq!(updated.get("pdfcraft").map(String::as_str), Some(r#"{"javascript":false}"#));
+
+    // Corrupt `app.ron` is refused rather than overwritten.
+    std::fs::write(&app_ron, "not valid ron {{{").unwrap();
+    assert!(super::write_app_json(&app_ron, r#"{"javascript":true}"#).is_err());
+    assert_eq!(std::fs::read_to_string(&app_ron).unwrap(), "not valid ron {{{");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

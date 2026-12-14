@@ -254,6 +254,7 @@ fn main() -> eframe::Result {
         relaunch_primary,
         window_pos,
         open_ack,
+        javascript,
         two_paged,
         ..
     } = startup;
@@ -321,6 +322,7 @@ fn main() -> eframe::Result {
         read_only_settings,
         window_pos,
         open_ack,
+        javascript,
         integrated,
         two_paged,
         reduced_effects,
@@ -551,8 +553,8 @@ fn run_in_software(
             read_only_settings,
         )
     };
-    let eframe::NativeOptions { viewport, persistence_path, clipboard_shortcuts, .. } = options();
-    let settings_file = if read_only_settings { settings_dir().map(|d| d.join("app.ron")) } else { persistence_path };
+    let eframe::NativeOptions { viewport, clipboard_shortcuts, .. } = options();
+    let settings_file = settings_dir().map(|d| d.join("app.ron"));
     let setup = soft::runner::Setup {
         viewport,
         settings_file,
@@ -724,6 +726,32 @@ fn app_json_in(app_ron: &str) -> Option<String> {
     entries.get("pdfcraft").or_else(|| entries.get(LEGACY_STORAGE_KEY)).cloned()
 }
 
+/// Update only the `"pdfcraft"` JSON entry inside `app.ron`, preserving existing `"window"` and
+/// `"egui"` keys. Used on GPU runs with `--window-pos` where eframe's own `persistence_path` is
+/// isolated so persisted window geometry/fullscreen is never restored over the requested position.
+fn write_app_json(path: &std::path::Path, json: &str) -> std::io::Result<()> {
+    use std::io::Read;
+    const MAX_BYTES: u64 = 16 * 1024 * 1024;
+    let mut entries: std::collections::HashMap<String, String> = match std::fs::File::open(path) {
+        Ok(file) => {
+            let mut text = String::new();
+            file.take(MAX_BYTES.saturating_add(1)).read_to_string(&mut text)?;
+            if text.len() as u64 > MAX_BYTES {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "settings file too large"));
+            }
+            ron::from_str(&text).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::collections::HashMap::new(),
+        Err(e) => return Err(e),
+    };
+    entries.insert("pdfcraft".to_owned(), json.to_owned());
+    let serialized = ron::ser::to_string_pretty(&entries, ron::ser::PrettyConfig::default()).map_err(std::io::Error::other)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    pdfcraft_platform::staging::write_atomically(path, serialized.as_bytes(), pdfcraft_platform::staging::StagingName::TagThenSuffix)
+}
+
 /// The app's settings in the text of `app.ron`: eframe's RON map from key to string, where they
 /// are the JSON under the app's storage key ([`PdfCraftApp::persist`]).
 #[cfg(test)]
@@ -770,25 +798,20 @@ fn native_options(
     if integrated {
         viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
     }
-    // Secondary windows (`--new-window` without `--relaunch-primary`) must never read or write the
-    // shared `app.ron` through eframe's `FileStorage`: passing `None` would fall back to the
-    // default `mPDF/app.ron`, so point eframe at an isolated per-process path while also disabling
-    // `persist_window`, `persist_egui_memory`, and `PdfCraftApp::save` (keeping `dirty == false`
-    // so eframe never even creates the file, and never restores primary window geometry over
-    // `--window-pos`).
-    let persistence_path = if secondary_window {
+    // Isolate eframe's `FileStorage` whenever this window must not overwrite `app.ron`
+    // (`read_only_settings`) OR whenever `--window-pos` is explicit: eframe reads `"window"` from
+    // `persistence_path` unconditionally (even with `persist_window: false`) and would otherwise
+    // restore fullscreen/maximized/geometry over `--window-pos`. Passing `None` would fall back to
+    // the default `mPDF/app.ron`, so point eframe at a non-existent per-process path while keeping
+    // `FileStorage.dirty == false` (so eframe never creates it on disk).
+    let isolate_storage = secondary_window || window_pos.is_some();
+    let persistence_path = if isolate_storage {
         Some(settings_dir().unwrap_or_else(std::env::temp_dir).join(format!("secondary-window-{}.ron", std::process::id())))
     } else {
         settings_dir().map(|d| d.join("app.ron"))
     };
     // Set explicitly, so the renderer never depends on which one eframe defaults to.
-    let mut native = eframe::NativeOptions {
-        viewport,
-        persistence_path,
-        persist_window: window_pos.is_none() && !secondary_window,
-        renderer,
-        ..Default::default()
-    };
+    let mut native = eframe::NativeOptions { viewport, persistence_path, persist_window: !isolate_storage, renderer, ..Default::default() };
     // mPDF draws its interface with embedded faces only; eframe's provider would read every
     // installed face, including proprietary ones, into every UI pass.
     native.system_font_fallback = false;
@@ -828,6 +851,8 @@ struct Launch {
     window_pos: Option<egui::Pos2>,
     /// `--open-ack <name>`: one-shot open confirmation marker in the recovery folder.
     open_ack: Option<String>,
+    /// `--javascript=on|off`: explicit JavaScript switch forwarded from a parent window.
+    javascript: Option<bool>,
     integrated: bool,
     two_paged: bool,
     /// `PDFCRAFT_REDUCED_EFFECTS`.
@@ -922,6 +947,7 @@ fn app_creator<'a>(
         read_only_settings,
         window_pos,
         open_ack,
+        javascript,
         integrated,
         two_paged,
         reduced_effects,
@@ -953,12 +979,27 @@ fn app_creator<'a>(
         if let Some(json) = cc
             .storage
             .and_then(|s| s.get_string("pdfcraft").or_else(|| s.get_string(LEGACY_STORAGE_KEY)))
-            .or_else(|| read_only_settings.then(saved_app_json).flatten())
+            .or_else(|| (read_only_settings || window_pos.is_some()).then(saved_app_json).flatten())
         {
             app.restore(&json);
         }
+        // Apply any explicit `--javascript=on|off` forwarded from a parent window before any
+        // startup document (including XFA forms) opens.
+        if let Some(js) = javascript {
+            app.session.set_javascript(js);
+        }
         app.read_only_settings = read_only_settings;
         if software.is_none() {
+            if !read_only_settings
+                && window_pos.is_some()
+                && let Some(app_ron) = settings_dir().map(|d| d.join("app.ron"))
+            {
+                app.settings_writer = Some(std::sync::Arc::new(move |json| {
+                    if let Err(e) = write_app_json(&app_ron, json) {
+                        log::warn!("couldn't save settings to {}: {e}", app_ron.display());
+                    }
+                }));
+            }
             app.initial_window_pos = window_pos;
         }
         app.window_state = pdfcraft_ui_egui::window_state::WindowState::started_with(cc.storage);
@@ -985,6 +1026,7 @@ fn app_creator<'a>(
                         })
                         .collect();
                     let (_, phys) = startup::place_on_monitors(pos, &monitors);
+                    window.set_fullscreen(None);
                     window.set_maximized(false);
                     if let Some((px, py)) = phys {
                         window.set_outer_position(winit::dpi::PhysicalPosition::new(px, py));
@@ -1060,7 +1102,12 @@ fn app_creator<'a>(
         let defer_layout = two_paged && !files.is_empty() && !create_images;
         // A deliberate `--new-window` starts clean rather than duplicating every tab from the
         // previous session (a wgpu restart still uses `--restart-files` and keeps its tabs).
+        // Keep the previously saved session intact so closing a standalone `--new-window` never
+        // overwrites the user's saved tab list with an empty session.
         let reopen_session = !secondary_window;
+        if !reopen_session {
+            app.preserve_last_session = true;
+        }
         // The saved documents a restart on wgpu left to open (`relaunch_command`): opened as
         // files named on the command line are, before them.
         let restarted = restart_files.map(|list| app.take_restart_files(&list)).unwrap_or_default();

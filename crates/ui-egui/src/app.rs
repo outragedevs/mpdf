@@ -141,6 +141,7 @@ impl PdfCraftApp {
             printer_source: None,
             new_window_launcher: None,
             read_only_settings: false,
+            settings_writer: None,
             initial_window_pos: None,
             pending_window_moves: Vec::new(),
             startup_open_ack: None,
@@ -162,6 +163,7 @@ impl PdfCraftApp {
             restore_last_view: true,
             last_views: Vec::new(),
             last_session: Default::default(),
+            preserve_last_session: false,
             quit_session: None,
             reload_changed_files: true,
             show_secured_notice: true,
@@ -657,11 +659,15 @@ impl eframe::App for PdfCraftApp {
     }
 
     fn persist_egui_memory(&self) -> bool {
-        !self.read_only_settings
+        !self.read_only_settings && self.settings_writer.is_none()
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         if self.read_only_settings {
+            return;
+        }
+        if let Some(writer) = &self.settings_writer {
+            writer(&self.persist());
             return;
         }
         // eframe has just stored the window as it is now: not while it is minimized.
@@ -881,6 +887,7 @@ impl PdfCraftApp {
         self.show_reveal_errors();
         self.poll_pending_window_moves(ctx);
         if let Some(pos) = self.initial_window_pos.take() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
         }

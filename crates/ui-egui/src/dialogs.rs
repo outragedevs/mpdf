@@ -1436,7 +1436,9 @@ fn dialog_preferences(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pendin
     if app.read_only_settings {
         ui.add_space(6.0);
         ui.label(
-            egui::RichText::new(tl!("Another PdfCraft window is open. Changes made here apply to this window only.")).small().color(t.text_muted),
+            egui::RichText::new(tl!("This secondary window uses read-only settings. Change preferences in the primary PdfCraft window."))
+                .small()
+                .color(t.text_muted),
         );
     }
     ui.add_space(10.0);
@@ -1449,7 +1451,9 @@ fn dialog_preferences(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pendin
     // (which only applies when the settings overflow it) opens the dialog at full size.
     // A scrollbar of its own: the floating one lies over the right edge of the theme
     // cards and other full-width rows (#3557).
-    preferences_scroll(ui, max, |ui| preferences::preferences_body(ui, app, &t));
+    preferences_scroll(ui, max, |ui| {
+        ui.add_enabled_ui(!app.read_only_settings, |ui| preferences::preferences_body(ui, app, &t));
+    });
     req.close = preferences::preferences_buttons(ui);
     false
 }

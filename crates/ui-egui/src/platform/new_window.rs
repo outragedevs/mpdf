@@ -25,6 +25,9 @@ pub struct NewWindowRequest {
     pub position: Option<egui::Pos2>,
     /// Optional one-shot confirmation marker name in the recovery folder (`--open-ack <name>`).
     pub open_ack: Option<String>,
+    /// Optional JavaScript preference override (`--javascript=on|off`) so a newly spawned window
+    /// immediately matches the parent window even before `app.ron` is flushed.
+    pub javascript: Option<bool>,
 }
 
 /// Hook installed by the desktop app (or a test double) to launch a new window.
@@ -53,6 +56,9 @@ pub fn build_args(request: &NewWindowRequest) -> Vec<OsString> {
     if let Some(ack) = request.open_ack.as_deref().filter(|a| crate::RecoveryStore::is_open_ack_name(a)) {
         args.push(OsString::from("--open-ack"));
         args.push(OsString::from(ack));
+    }
+    if let Some(js) = request.javascript {
+        args.push(OsString::from(if js { "--javascript=on" } else { "--javascript=off" }));
     }
     if let Some(path) = request.path.as_deref().filter(|p| !p.is_empty()) {
         // End option parsing so a filename starting with `--` is never read as a flag.
@@ -124,11 +130,15 @@ mod tests {
             zoom_percent: Some(150),
             position: Some(egui::pos2(-1920.4, 84.6)),
             open_ack: Some("open-ack-1-2-3.txt".into()),
+            javascript: Some(false),
         };
         let args = strings(build_args(&req));
-        assert_eq!(args[0..9], ["--new-window", "--window-pos", "-1920,85", "--page", "5", "--zoom", "150", "--open-ack", "open-ack-1-2-3.txt"]);
-        assert_eq!(args[9], "--");
-        assert!(args[10].ends_with("--weird report.pdf"), "{:?}", args[10]);
+        assert_eq!(
+            args[0..10],
+            ["--new-window", "--window-pos", "-1920,85", "--page", "5", "--zoom", "150", "--open-ack", "open-ack-1-2-3.txt", "--javascript=off"]
+        );
+        assert_eq!(args[10], "--");
+        assert!(args[11].ends_with("--weird report.pdf"), "{:?}", args[11]);
     }
 
     #[test]
@@ -139,6 +149,7 @@ mod tests {
             zoom_percent: Some(99_999),
             position: Some(egui::pos2(f32::NAN, 10.0)),
             open_ack: Some("../escape.txt".into()),
+            javascript: None,
         };
         assert_eq!(strings(build_args(&req)), ["--new-window"]);
     }

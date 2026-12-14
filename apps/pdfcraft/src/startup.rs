@@ -30,6 +30,10 @@ pub(super) struct Arguments {
     /// this window confirms the open).
     pub open_ack: Option<String>,
     open_ack_error: Option<String>,
+    /// `--javascript=on|off`: explicit JavaScript preference forwarded from a launching window so
+    /// newly spawned windows immediately honor the parent's current setting before opening files.
+    pub javascript: Option<bool>,
+    javascript_error: Option<String>,
     pub two_paged: bool,
     pub version: bool,
     pub help: bool,
@@ -65,6 +69,9 @@ impl Arguments {
         if let Some(err) = &self.open_ack_error {
             return Some(err.clone());
         }
+        if let Some(err) = &self.javascript_error {
+            return Some(err.clone());
+        }
         None
     }
 
@@ -91,6 +98,8 @@ impl Arguments {
             && self.window_pos_error.is_none()
             && self.open_ack.is_none()
             && self.open_ack_error.is_none()
+            && self.javascript.is_none()
+            && self.javascript_error.is_none()
             && !self.files.is_empty()
             && self.options.is_empty()
             && self.control_file.is_none()
@@ -179,6 +188,35 @@ impl Arguments {
                         }
                     }
                 }
+                "--javascript" => match args.next() {
+                    Some(raw) => match parse_bool_flag("--javascript", &raw) {
+                        Ok(on) => {
+                            parsed.javascript = Some(on);
+                            parsed.javascript_error = None;
+                        }
+                        Err(e) => {
+                            parsed.javascript = None;
+                            parsed.javascript_error = Some(e);
+                        }
+                    },
+                    None => {
+                        parsed.javascript = None;
+                        parsed.javascript_error = Some("--javascript requires on or off".into());
+                    }
+                },
+                flag if flag.starts_with("--javascript=") => {
+                    let raw = flag.trim_start_matches("--javascript=");
+                    match parse_bool_flag("--javascript", raw) {
+                        Ok(on) => {
+                            parsed.javascript = Some(on);
+                            parsed.javascript_error = None;
+                        }
+                        Err(e) => {
+                            parsed.javascript = None;
+                            parsed.javascript_error = Some(e);
+                        }
+                    }
+                }
                 "--two-paged" => parsed.two_paged = true,
                 flag if flag.starts_with("--two-paged=") => {
                     // It has no value: do not consume the following filename on malformed use.
@@ -192,6 +230,15 @@ impl Arguments {
             }
         }
         parsed
+    }
+}
+
+/// Parse a `--flag=on|off` boolean value.
+fn parse_bool_flag(flag: &str, raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" => Ok(true),
+        "off" | "false" | "0" => Ok(false),
+        _ => Err(format!("{flag} {raw:?}: expected on or off")),
     }
 }
 
@@ -725,6 +772,26 @@ mod tests {
         assert!((app.views[0].zoom - 1.5).abs() < 1e-4, "zoom 150 applied after unlock");
 
         std::fs::remove_file(encrypted).unwrap();
+    }
+
+    #[test]
+    fn javascript_flag_parses_validates_and_disables_hand_off() {
+        let off = Arguments::parse(["--new-window".into(), "--javascript=off".into(), "a.pdf".into()]);
+        assert_eq!(off.javascript, Some(false));
+        assert_eq!(off.validation_error(), None);
+        assert!(!off.may_hand_off());
+
+        let on = Arguments::parse(["--javascript".into(), "on".into(), "a.pdf".into()]);
+        assert_eq!(on.javascript, Some(true));
+        assert_eq!(on.validation_error(), None);
+        assert!(!on.may_hand_off());
+
+        let bad = Arguments::parse(["--javascript=maybe".into()]);
+        assert_eq!(bad.javascript, None);
+        assert!(bad.validation_error().is_some());
+
+        let missing = Arguments::parse(["--javascript".into()]);
+        assert!(missing.validation_error().is_some());
     }
 }
 

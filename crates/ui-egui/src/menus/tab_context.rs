@@ -88,11 +88,17 @@ impl crate::PdfCraftApp {
 
     /// Invoke [`Self::new_window_launcher`] directly and return the raw result (used by the UI
     /// control channel so callers receive launch errors rather than a silent success reply).
+    /// Always forwards the parent window's current JavaScript switch unless the caller set one
+    /// explicitly, so a recent toggle takes effect before `app.ron` is flushed.
     pub(crate) fn launch_new_window(&self, request: &crate::new_window::NewWindowRequest) -> Result<(), String> {
         let Some(launcher) = self.new_window_launcher.as_ref() else {
             return Err("New windows are not available here".into());
         };
-        launcher(request)
+        let mut req = request.clone();
+        if req.javascript.is_none() {
+            req.javascript = Some(self.session.javascript());
+        }
+        launcher(&req)
     }
 
     /// Launch a new independent window using [`Self::new_window_launcher`], reporting any error
@@ -244,8 +250,14 @@ impl crate::PdfCraftApp {
                 None
             }
         });
-        let request =
-            crate::new_window::NewWindowRequest { path: Some(path.clone()), page: Some(page), zoom_percent, position, open_ack: ack_name.clone() };
+        let request = crate::new_window::NewWindowRequest {
+            path: Some(path.clone()),
+            page: Some(page),
+            zoom_percent,
+            position,
+            open_ack: ack_name.clone(),
+            javascript: Some(self.session.javascript()),
+        };
         if let Err(e) = self.launch_new_window(&request) {
             if let (Some(store), Some(name)) = (ack_store, ack_name) {
                 store.remove_open_ack(&name);
@@ -543,9 +555,10 @@ mod tests {
             Ok(())
         }));
 
-        // File ▸ New window launches a blank window.
+        // File ▸ New window launches a blank window forwarding the parent's current JS setting.
+        app.session.set_javascript(false);
         assert!(app.execute("file.new_window"));
-        assert_eq!(launched.lock().unwrap().as_slice(), &[crate::new_window::NewWindowRequest::default()]);
+        assert_eq!(launched.lock().unwrap().as_slice(), &[crate::new_window::NewWindowRequest { javascript: Some(false), ..Default::default() }]);
         launched.lock().unwrap().clear();
 
         // Two saved tabs: moving the first passes its page/zoom/position and keeps the tab until
@@ -562,6 +575,7 @@ mod tests {
         assert_eq!(req.page, Some(3));
         assert_eq!(req.zoom_percent, Some(150));
         assert_eq!(req.position, Some(egui::pos2(300.0, 120.0)));
+        assert_eq!(req.javascript, Some(false), "child inherits disabled JavaScript immediately");
         let ack = req.open_ack.expect("multi-tab move creates an open confirmation marker");
 
         // Still pending: polling keeps the tab open.

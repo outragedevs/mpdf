@@ -1142,9 +1142,10 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("Couldn't open a new window: {e}", "Ein neues Fenster konnte nicht geöffnet werden: {e}"),
     ("Save the document first to open it in a new window.", "Speichere das Dokument zuerst, um es in einem neuen Fenster zu öffnen."),
     (
-        "Another PdfCraft window is open. Changes made here apply to this window only.",
-        "Ein weiteres PdfCraft-Fenster ist geöffnet. Änderungen hier gelten nur für dieses Fenster.",
+        "This secondary window uses read-only settings. Change preferences in the primary PdfCraft window.",
+        "Dieses zusätzliche Fenster nutzt schreibgeschützte Einstellungen. Ändere Einstellungen im ersten PdfCraft-Fenster.",
     ),
+    ("Custom stamps can only be changed in the primary PdfCraft window.", "Eigene Stempel können nur im ersten PdfCraft-Fenster geändert werden."),
 ];
 
 /// This fork's German for plural wordings ([`trn`]) no catalog has as a plural: the English

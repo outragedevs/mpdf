@@ -256,7 +256,10 @@ mod tests {
         assert_eq!(listed["enabled"], true);
         let reply = app.command("file.new_window").expect("ui.command runs file.new_window");
         assert_eq!(reply["ran"], "file.new_window");
-        assert_eq!(launched.lock().unwrap().as_slice(), &[crate::new_window::NewWindowRequest::default()]);
+        assert_eq!(
+            launched.lock().unwrap().as_slice(),
+            &[crate::new_window::NewWindowRequest { javascript: Some(app.session.javascript()), ..Default::default() }]
+        );
 
         // Failure propagates to the automation caller instead of claiming success.
         app.new_window_launcher = Some(std::sync::Arc::new(|_| Err("spawn denied".into())));
