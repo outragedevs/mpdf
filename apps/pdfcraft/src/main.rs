@@ -346,6 +346,7 @@ fn main() -> eframe::Result {
         // window keeps its primary vs secondary role across the restart.
         let control = launch.control_file.clone();
         let secondary_window = launch.secondary_window();
+        let javascript = launch.javascript;
         let restart = run_in_software(launch, started, instance.as_ref(), &machine)?;
         return match restart {
             None => Ok(()),
@@ -369,7 +370,7 @@ fn main() -> eframe::Result {
                         pdfcraft_ui_egui::OsEvent::Print(_) | pdfcraft_ui_egui::OsEvent::SaveFixed(_) | pdfcraft_ui_egui::OsEvent::Quit => {}
                     }
                 }
-                relaunch(&reason, list.as_deref(), control.as_deref(), secondary_window)
+                relaunch(&reason, list.as_deref(), control.as_deref(), secondary_window, javascript)
             }
         };
     }
@@ -463,11 +464,20 @@ fn software_renderer_line(choice: RendererChoice, value: Option<&str>) -> String
 /// fresh port and token to the same file, owner-only, on loopback as before. It never draws on
 /// the CPU, so it never restarts again.
 #[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "the CPU painter, and so the restart, is on Windows alone"))]
-fn relaunch_command(exe: &std::path::Path, restart_files: Option<&str>, control: Option<&str>, secondary_window: bool) -> std::process::Command {
+fn relaunch_command(
+    exe: &std::path::Path,
+    restart_files: Option<&str>,
+    control: Option<&str>,
+    secondary_window: bool,
+    javascript: Option<bool>,
+) -> std::process::Command {
     let mut command = std::process::Command::new(exe);
     command.arg("--new-window");
     if !secondary_window {
         command.arg("--relaunch-primary");
+    }
+    if let Some(js) = javascript {
+        command.arg(if js { "--javascript=on" } else { "--javascript=off" });
     }
     if let Some(list) = restart_files {
         command.arg("--restart-files").arg(list);
@@ -484,9 +494,9 @@ fn relaunch_command(exe: &std::path::Path, restart_files: Option<&str>, control:
 /// process can't be started nothing is lost: the error is logged ([`relaunch_failed`]), this
 /// process ends with it, and the next start offers them. Never tried twice.
 #[cfg(windows)]
-fn relaunch(reason: &str, restart_files: Option<&str>, control: Option<&str>, secondary_window: bool) -> eframe::Result {
+fn relaunch(reason: &str, restart_files: Option<&str>, control: Option<&str>, secondary_window: bool, javascript: Option<bool>) -> eframe::Result {
     log::warn!("restarting on wgpu: {reason}");
-    match std::env::current_exe().and_then(|exe| relaunch_command(&exe, restart_files, control, secondary_window).spawn()) {
+    match std::env::current_exe().and_then(|exe| relaunch_command(&exe, restart_files, control, secondary_window, javascript).spawn()) {
         Ok(_) => Ok(()),
         Err(e) => {
             let store = pdfcraft_ui_egui::RecoveryStore::default_dir().map(pdfcraft_ui_egui::RecoveryStore::new);
@@ -699,15 +709,19 @@ fn start_diagnostics(logger: &logging::AppLogger, logs: Option<&std::path::Path>
     }
 }
 
+/// Generous upper bound for reading `app.ron` directly: large enough for a custom stamp library
+/// encoded as Base64 in JSON (multiple stamps of up to several MiB each) while still guarding
+/// against unbounded reads from a corrupt or non-regular file.
+const MAX_SETTINGS_BYTES: u64 = 256 * 1024 * 1024;
+
 /// The app's saved JSON string in `app.ron`, read directly when a secondary window runs without
 /// writable eframe persistence so it still inherits theme, language, layout and stamps.
 fn saved_app_json() -> Option<String> {
     use std::io::Read;
-    const MAX_BYTES: u64 = 16 * 1024 * 1024;
     let file = std::fs::File::open(settings_dir()?.join("app.ron")).ok()?;
     let mut text = String::new();
-    file.take(MAX_BYTES + 1).read_to_string(&mut text).ok()?;
-    if text.len() as u64 > MAX_BYTES {
+    file.take(MAX_SETTINGS_BYTES.saturating_add(1)).read_to_string(&mut text).ok()?;
+    if text.len() as u64 > MAX_SETTINGS_BYTES {
         return None;
     }
     app_json_in(&text)
@@ -731,12 +745,11 @@ fn app_json_in(app_ron: &str) -> Option<String> {
 /// isolated so persisted window geometry/fullscreen is never restored over the requested position.
 fn write_app_json(path: &std::path::Path, json: &str) -> std::io::Result<()> {
     use std::io::Read;
-    const MAX_BYTES: u64 = 16 * 1024 * 1024;
     let mut entries: std::collections::HashMap<String, String> = match std::fs::File::open(path) {
         Ok(file) => {
             let mut text = String::new();
-            file.take(MAX_BYTES.saturating_add(1)).read_to_string(&mut text)?;
-            if text.len() as u64 > MAX_BYTES {
+            file.take(MAX_SETTINGS_BYTES.saturating_add(1)).read_to_string(&mut text)?;
+            if text.len() as u64 > MAX_SETTINGS_BYTES {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "settings file too large"));
             }
             ron::from_str(&text).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?
@@ -994,11 +1007,8 @@ fn app_creator<'a>(
                 && window_pos.is_some()
                 && let Some(app_ron) = settings_dir().map(|d| d.join("app.ron"))
             {
-                app.settings_writer = Some(std::sync::Arc::new(move |json| {
-                    if let Err(e) = write_app_json(&app_ron, json) {
-                        log::warn!("couldn't save settings to {}: {e}", app_ron.display());
-                    }
-                }));
+                app.settings_writer =
+                    Some(std::sync::Arc::new(move |json| write_app_json(&app_ron, json).map_err(|e| format!("{}: {e}", app_ron.display()))));
             }
             app.initial_window_pos = window_pos;
         }

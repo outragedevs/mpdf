@@ -268,6 +268,8 @@ impl PdfCraftApp {
                             self.password_retry = None;
                         }
                         self.notify_fmt("Couldn't open {name}: the background worker stopped", &[("name", &pending.name)]);
+                        crate::tab_context::complete_ack(pending.open_ack, false);
+                        self.apply_non_document_launch_options(&pending.launch_options);
                         continue;
                     }
                 },
@@ -292,23 +294,40 @@ impl PdfCraftApp {
         self.settle_launch_layout();
     }
 
+    /// Apply non-document UI launch options (such as `--dialog preferences` or `--home on`) when a
+    /// startup document open fails or its password prompt is cancelled, so those UI switches are
+    /// never silently lost.
+    fn apply_non_document_launch_options(&mut self, options: &[(String, String)]) {
+        for (k, v) in options {
+            if !Self::is_document_option(k)
+                && let Err(e) = self.set_option(k, v)
+            {
+                log::warn!("--{k} {v}: {e}");
+            }
+        }
+    }
+
     fn finish_pending_open(&mut self, pending: PendingOpen, kind: open_worker::ResultKind) {
         match kind {
             open_worker::ResultKind::ReadFailed(reason) => {
                 self.notify_fmt("Couldn't read {name}: {e}", &[("name", &pending.name), ("e", &reason)]);
                 crate::tab_context::complete_ack(pending.open_ack, false);
+                self.apply_non_document_launch_options(&pending.launch_options);
             }
             open_worker::ResultKind::RemoteFailed(reason) => {
                 self.notify_fmt("Couldn't follow linked PDF: {reason}", &[("reason", &reason)]);
                 crate::tab_context::complete_ack(pending.open_ack, false);
+                self.apply_non_document_launch_options(&pending.launch_options);
             }
             open_worker::ResultKind::RecoveryFailed(reason) => {
                 self.notify_fmt("Couldn't recover {name}: {e}", &[("name", &pending.name), ("e", &reason)]);
                 crate::tab_context::complete_ack(pending.open_ack, false);
+                self.apply_non_document_launch_options(&pending.launch_options);
             }
             open_worker::ResultKind::Failed(reason) => {
                 self.notify_fmt("Couldn't open {name}: {reason}", &[("name", &pending.name), ("reason", &reason)]);
                 crate::tab_context::complete_ack(pending.open_ack, false);
+                self.apply_non_document_launch_options(&pending.launch_options);
             }
             open_worker::ResultKind::Conversion(bytes, kind) => match self.open_converted_as(&pending.name, &bytes, kind) {
                 Ok(()) => {
@@ -330,6 +349,7 @@ impl PdfCraftApp {
                 Err(error) => {
                     self.notify_fmt("Couldn't open {name}: {e}", &[("name", &pending.name), ("e", &error)]);
                     crate::tab_context::complete_ack(pending.open_ack, false);
+                    self.apply_non_document_launch_options(&pending.launch_options);
                 }
             },
             // Refused as `open_converted` refuses it, from the worker's answer alone.
@@ -338,6 +358,7 @@ impl PdfCraftApp {
                 log::info!("an opened file was refused as a removed format ({format:?})");
                 self.notify_fmt("Couldn't open {name}: {e}", &[("name", &pending.name), ("e", crate::app::unconvertible_reason())]);
                 crate::tab_context::complete_ack(pending.open_ack, false);
+                self.apply_non_document_launch_options(&pending.launch_options);
             }
             open_worker::ResultKind::Prepared { bytes, result } => match *result {
                 Ok(prepared) => {
@@ -366,6 +387,7 @@ impl PdfCraftApp {
                         Err(error) => {
                             self.notify_fmt("Couldn't open {name}: {e}", &[("name", &pending.name), ("e", &error)]);
                             crate::tab_context::complete_ack(pending.open_ack, false);
+                            self.apply_non_document_launch_options(&pending.launch_options);
                         }
                     }
                 }
@@ -391,6 +413,7 @@ impl PdfCraftApp {
                 Err(error) => {
                     self.notify_fmt("Couldn't open {name}: {e}", &[("name", &pending.name), ("e", &error.to_string())]);
                     crate::tab_context::complete_ack(pending.open_ack, false);
+                    self.apply_non_document_launch_options(&pending.launch_options);
                 }
             },
         }
@@ -750,6 +773,7 @@ impl PdfCraftApp {
                 self.recoverable.push(meta);
             }
             crate::tab_context::complete_ack(p.open_ack.take(), false);
+            self.apply_non_document_launch_options(&p.launch_options);
             self.settle_launch_layout();
             return;
         };

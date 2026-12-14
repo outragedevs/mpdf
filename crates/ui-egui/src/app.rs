@@ -667,7 +667,10 @@ impl eframe::App for PdfCraftApp {
             return;
         }
         if let Some(writer) = &self.settings_writer {
-            writer(&self.persist());
+            if let Err(e) = writer(&self.persist()) {
+                log::warn!("couldn't save settings: {e}");
+                self.notify_fmt("Couldn't save settings: {e}", &[("e", &e)]);
+            }
             return;
         }
         // eframe has just stored the window as it is now: not while it is minimized.

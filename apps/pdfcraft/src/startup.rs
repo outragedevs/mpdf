@@ -771,6 +771,16 @@ mod tests {
         assert_eq!(app.views[0].current, 1, "page 2 applied after unlock");
         assert!((app.views[0].zoom - 1.5).abs() < 1e-4, "zoom 150 applied after unlock");
 
+        // Cancelling the password prompt still applies non-document UI options (`--dialog`).
+        let mut app = PdfCraftApp::new();
+        let path_str = encrypted.to_str().unwrap().to_string();
+        let opts = vec![("dialog".into(), "preferences".into()), ("page".into(), "2".into())];
+        open_files_with_options(&mut app, &egui::Context::default(), &[path_str], false, None, &opts, false);
+        assert!(app.views.is_empty(), "waiting for password");
+        app.submit_password(None);
+        assert!(app.views.is_empty());
+        assert!(matches!(app.dialog, Some(pdfcraft_ui_egui::Dialog::Preferences)), "--dialog preferences opens after cancelling password prompt");
+
         std::fs::remove_file(encrypted).unwrap();
     }
 

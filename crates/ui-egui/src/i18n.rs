@@ -1146,6 +1146,13 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Dieses zusätzliche Fenster nutzt schreibgeschützte Einstellungen. Ändere Einstellungen im ersten PdfCraft-Fenster.",
     ),
     ("Custom stamps can only be changed in the primary PdfCraft window.", "Eigene Stempel können nur im ersten PdfCraft-Fenster geändert werden."),
+    (
+        "Pinned folders can only be changed in the primary PdfCraft window.",
+        "Angeheftete Ordner können nur im ersten PdfCraft-Fenster geändert werden.",
+    ),
+    ("Digital IDs can only be changed in the primary PdfCraft window.", "Digitale IDs können nur im ersten PdfCraft-Fenster geändert werden."),
+    ("Custom actions can only be changed in the primary PdfCraft window.", "Eigene Aktionen können nur im ersten PdfCraft-Fenster geändert werden."),
+    ("Couldn't save settings: {e}", "Einstellungen konnten nicht gespeichert werden: {e}"),
 ];
 
 /// This fork's German for plural wordings ([`trn`]) no catalog has as a plural: the English

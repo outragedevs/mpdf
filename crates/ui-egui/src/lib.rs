@@ -312,7 +312,7 @@ impl Redactions {
 
 /// Writer invoked by `PdfCraftApp::save` when eframe's own `FileStorage` is isolated from `app.ron`
 /// (e.g. `--window-pos` skips restoring window geometry) while this window still owns settings.
-pub type SettingsWriter = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+pub type SettingsWriter = std::sync::Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 pub struct PdfCraftApp {
     /// Split view (`panes`); which pane shows each tab is its view's.

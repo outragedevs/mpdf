@@ -69,7 +69,7 @@ fn machine_remote_no_gpu() -> super::machine::Machine {
 #[test]
 fn a_relaunch_forces_wgpu_and_never_restarts_again() {
     use std::path::Path;
-    let c = super::relaunch_command(Path::new("mpdf.exe"), None, None, false);
+    let c = super::relaunch_command(Path::new("mpdf.exe"), None, None, false, None);
     assert_eq!(env_of(&c, "PDFCRAFT_RENDERER"), Some("wgpu"));
     assert!(!super::draws_in_software(super::renderer_choice(Some("wgpu")), &machine_remote_no_gpu()));
 }
@@ -80,18 +80,19 @@ fn a_relaunch_forces_wgpu_and_never_restarts_again() {
 fn a_relaunch_runs_this_program_with_the_rest_of_its_environment() {
     use std::path::Path;
     let exe = Path::new(r"C:\Program Files\mPDF\mpdf.exe");
-    let c = super::relaunch_command(exe, None, None, false);
+    let c = super::relaunch_command(exe, None, None, false, None);
     assert_eq!(c.get_program(), exe.as_os_str());
     assert_eq!(args_of(&c), ["--new-window", "--relaunch-primary"]);
     assert_eq!(c.get_envs().count(), 1);
     assert_eq!(c.get_current_dir(), None, "the working folder is inherited too");
-    // A restarting secondary window omits `--relaunch-primary` even with a restart list.
-    let sec = super::relaunch_command(exe, Some("open-after-restart-1-2-3.list"), None, true);
-    assert_eq!(args_of(&sec), ["--new-window", "--restart-files", "open-after-restart-1-2-3.list"]);
+    // A restarting secondary window omits `--relaunch-primary` even with a restart list and
+    // preserves an explicit `--javascript=off` flag so disabled scripts never re-enable.
+    let sec = super::relaunch_command(exe, Some("open-after-restart-1-2-3.list"), None, true, Some(false));
+    assert_eq!(args_of(&sec), ["--new-window", "--javascript=off", "--restart-files", "open-after-restart-1-2-3.list"]);
     let parsed_primary = super::startup::Arguments::parse(args_of(&c).into_iter().map(str::to_owned));
     assert!(parsed_primary.new_window && parsed_primary.relaunch_primary);
     let parsed_secondary = super::startup::Arguments::parse(args_of(&sec).into_iter().map(str::to_owned));
-    assert!(parsed_secondary.new_window && !parsed_secondary.relaunch_primary);
+    assert!(parsed_secondary.new_window && !parsed_secondary.relaunch_primary && parsed_secondary.javascript == Some(false));
 }
 
 /// Launched with `--control`, the relaunch keeps the control channel on, at the same file: the
@@ -100,7 +101,7 @@ fn a_relaunch_runs_this_program_with_the_rest_of_its_environment() {
 fn a_relaunch_keeps_the_control_channel_asked_for() {
     use std::path::Path;
     let file = r"C:\Users\me\.pdfcraft-control.json";
-    let c = super::relaunch_command(Path::new("mpdf.exe"), None, Some(file), false);
+    let c = super::relaunch_command(Path::new("mpdf.exe"), None, Some(file), false, None);
     assert_eq!(args_of(&c), ["--new-window", "--relaunch-primary", "--control", file]);
     let parsed = super::startup::Arguments::parse(args_of(&c).into_iter().map(str::to_owned));
     assert_eq!(parsed.control_file.as_deref(), Some(file));
@@ -114,7 +115,7 @@ fn a_relaunch_names_the_list_of_files_to_open() {
     use std::path::Path;
     let list = "open-after-restart-1-2-3.list";
     let file = r"C:\Users\me\.pdfcraft-control.json";
-    let c = super::relaunch_command(Path::new("mpdf.exe"), Some(list), Some(file), false);
+    let c = super::relaunch_command(Path::new("mpdf.exe"), Some(list), Some(file), false, None);
     assert_eq!(args_of(&c), ["--new-window", "--relaunch-primary", "--restart-files", list, "--control", file]);
     let parsed = super::startup::Arguments::parse(args_of(&c).into_iter().map(str::to_owned));
     assert_eq!(parsed.restart_files.as_deref(), Some(list));
@@ -145,7 +146,7 @@ fn a_failed_relaunch_removes_its_list_and_says_what_comes_back() {
 #[test]
 fn a_relaunch_never_hands_off_to_a_running_mpdf() {
     use std::path::Path;
-    let c = super::relaunch_command(Path::new("mpdf.exe"), None, None, false);
+    let c = super::relaunch_command(Path::new("mpdf.exe"), None, None, false, None);
     let parsed = super::startup::Arguments::parse(args_of(&c).into_iter().map(str::to_owned));
     assert!(!parsed.may_hand_off());
 }

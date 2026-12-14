@@ -211,6 +211,10 @@ fn cloud_drive(folder: &str) -> String {
 impl PdfCraftApp {
     /// File ▸ Pin folder to Home…: choose a folder whose newest PDFs Home lists.
     pub fn pin_folder_dialog(&mut self) {
+        if self.read_only_settings {
+            self.notify_tr("Pinned folders can only be changed in the primary PdfCraft window.");
+            return;
+        }
         let dialog = rfd::AsyncFileDialog::new().set_title(tl!("Pin a folder to Home").to_string());
         self.ask_one(crate::pickers::Ask::Folder(dialog), None, |app, dir| {
             app.pin_folder(&dir.to_string_lossy());
@@ -220,6 +224,10 @@ impl PdfCraftApp {
     /// Pin `folder` (an absolute path) to Home. Returns false, after telling the user, when it
     /// can't be pinned. Pinning a folder again changes nothing.
     pub fn pin_folder(&mut self, folder: &str) -> bool {
+        if self.read_only_settings {
+            self.notify_tr("Pinned folders can only be changed in the primary PdfCraft window.");
+            return false;
+        }
         let Some(folder) = clean(folder) else {
             self.notify_tr("Choose a folder on this computer to pin");
             return false;
@@ -241,6 +249,10 @@ impl PdfCraftApp {
 
     /// Remove `folder` from Home. Its files are not touched.
     pub fn unpin_folder(&mut self, folder: &str) {
+        if self.read_only_settings {
+            self.notify_tr("Pinned folders can only be changed in the primary PdfCraft window.");
+            return;
+        }
         self.pinned.folders.retain(|f| f != folder);
         self.pinned.listings.retain(|l| l.folder != folder);
         self.pinned.expanded.retain(|f| f != folder);
@@ -539,5 +551,22 @@ mod tests {
         let l = list(&missing.to_string_lossy());
         assert!(l.unavailable);
         assert!(l.files.is_empty());
+    }
+
+    #[test]
+    fn read_only_secondary_window_blocks_pinning_and_unpinning_folders() {
+        let mut app = PdfCraftApp::new();
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        assert!(app.pin_folder(&dir));
+        assert_eq!(app.pinned.folders.len(), 1);
+        app.read_only_settings = true;
+        app.toast = None;
+        assert!(!app.pin_folder("/tmp"));
+        assert!(app.toast.is_some());
+        assert_eq!(app.pinned.folders.len(), 1);
+        app.toast = None;
+        app.unpin_folder(&dir);
+        assert!(app.toast.is_some());
+        assert_eq!(app.pinned.folders.len(), 1);
     }
 }
