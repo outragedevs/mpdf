@@ -391,6 +391,23 @@ impl Session {
         }
     }
 
+    /// Mark a document opened from a one-shot `--handoff` bundle: restores its path suggestion and,
+    /// when `dirty` is true, marks it dirty and immediately due for autosave in the new window
+    /// (because the one-shot handoff bundle was deleted on read).
+    pub fn mark_handed_off(&mut self, id: DocId, path: Option<String>, dirty: bool) {
+        if let Some(d) = self.docs.iter_mut().find(|d| d.id == id) {
+            d.path = path;
+            if dirty {
+                d.dirty = true;
+                if let Some(e) = d.editor.as_mut() {
+                    e.unsaved_file = true;
+                }
+                d.generation += 1;
+                d.snapshot_generation = d.generation.wrapping_sub(1);
+            }
+        }
+    }
+
     /// The certificates trusted for signing.
     pub fn trusted_certificates(&self) -> &[pdfcraft_sign::Certificate] {
         &self.trust.certs

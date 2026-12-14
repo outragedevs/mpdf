@@ -1142,6 +1142,15 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("Couldn't open a new window: {e}", "Ein neues Fenster konnte nicht geöffnet werden: {e}"),
     ("Save the document first to open it in a new window.", "Speichere das Dokument zuerst, um es in einem neuen Fenster zu öffnen."),
     (
+        "Save the encrypted document first to open it in a new window.",
+        "Speichere das verschlüsselte Dokument zuerst, um es in einem neuen Fenster zu öffnen.",
+    ),
+    (
+        "Finish or discard the current text edit before opening in a new window.",
+        "Schließe die aktuelle Textbearbeitung ab oder verwirf sie, bevor du das Dokument in einem neuen Fenster öffnest.",
+    ),
+    ("Couldn't open the handed-off document: {e}", "Übergebenes Dokument konnte nicht geöffnet werden: {e}"),
+    (
         "This secondary window uses read-only settings. Change preferences in the primary PdfCraft window.",
         "Dieses zusätzliche Fenster nutzt schreibgeschützte Einstellungen. Ändere Einstellungen im ersten PdfCraft-Fenster.",
     ),

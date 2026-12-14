@@ -17,6 +17,9 @@ const MAX_COORD: f32 = 100_000.0;
 pub struct NewWindowRequest {
     /// Optional file path on disk to open in the new window.
     pub path: Option<String>,
+    /// Optional one-shot handoff bundle name in the private recovery folder (`--handoff <name>`)
+    /// for opening an unsaved or pathless non-encrypted tab in a new window.
+    pub handoff: Option<String>,
     /// Optional 1-based page number (`--page N`).
     pub page: Option<usize>,
     /// Optional zoom percentage (`--zoom Z`, 8–6400).
@@ -63,10 +66,16 @@ pub fn build_args(request: &NewWindowRequest) -> Vec<OsString> {
         args.push(OsString::from("--open-ack"));
         args.push(OsString::from(ack));
     }
+    if let Some(handoff) = request.handoff.as_deref().filter(|h| crate::RecoveryStore::is_handoff_name(h)) {
+        args.push(OsString::from("--handoff"));
+        args.push(OsString::from(handoff));
+    }
     if let Some(js) = request.javascript {
         args.push(OsString::from(if js { "--javascript=on" } else { "--javascript=off" }));
     }
-    if let Some(path) = request.path.as_deref().filter(|p| !p.is_empty()) {
+    if request.handoff.is_none()
+        && let Some(path) = request.path.as_deref().filter(|p| !p.is_empty())
+    {
         // End option parsing so a filename starting with `--` is never read as a flag.
         args.push(OsString::from("--"));
         args.push(absolute_path(path));
@@ -132,6 +141,7 @@ mod tests {
     fn request_carries_position_page_zoom_and_path_after_double_dash() {
         let req = NewWindowRequest {
             path: Some("/tmp/--weird report.pdf".into()),
+            handoff: None,
             page: Some(5),
             zoom_percent: Some(150),
             position: Some(egui::pos2(-1920.4, 84.6)),
@@ -150,12 +160,21 @@ mod tests {
         let phys = NewWindowRequest { position: Some(egui::pos2(2200.0, 150.0)), position_physical: true, ..Default::default() };
         let expected_flag = if cfg!(target_os = "macos") { "--window-pos" } else { "--window-pos-px" };
         assert_eq!(strings(build_args(&phys)), ["--new-window", expected_flag, "2200,150"]);
+
+        let handoff = NewWindowRequest {
+            handoff: Some("handoff-1-2-3".into()),
+            open_ack: Some("open-ack-1-2-3.txt".into()),
+            page: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(strings(build_args(&handoff)), ["--new-window", "--page", "2", "--open-ack", "open-ack-1-2-3.txt", "--handoff", "handoff-1-2-3"]);
     }
 
     #[test]
     fn invalid_values_are_omitted_safely() {
         let req = NewWindowRequest {
             path: Some(String::new()),
+            handoff: Some("../escape".into()),
             page: Some(0),
             zoom_percent: Some(99_999),
             position: Some(egui::pos2(f32::NAN, 10.0)),

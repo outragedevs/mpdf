@@ -7,15 +7,19 @@ const PENDING_WINDOW_MOVE_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// Gentle poll cadence while waiting for a child window's open confirmation.
 const PENDING_WINDOW_MOVE_POLL: std::time::Duration = std::time::Duration::from_millis(120);
 
-/// A source tab waiting for a newly spawned child window to confirm that the file opened before
-/// closing it here (so a missing file, read error, replaced file on disk, active Save As dialog,
-/// or cancelled password prompt never loses work).
+/// A source tab waiting for a newly spawned child window to confirm that the document opened
+/// before closing it here (so a missing file, read error, replaced file on disk, active Save As
+/// dialog, parent edit during launch, or cancelled password prompt never loses work).
 pub(crate) struct PendingWindowMove {
     tab_key: u64,
     doc_id: DocId,
-    expected_path: String,
+    expected_path: Option<String>,
     expected_generation: u64,
     expected_fingerprint: String,
+    /// When set, the document was transferred via a one-shot `--handoff <name>` bundle and the
+    /// source tab may be closed without a Save prompt once the child confirms opening those exact
+    /// bytes (and is cleaned up if the child fails, times out, or this window exits early).
+    handoff_name: Option<String>,
     ack_name: String,
     store: crate::RecoveryStore,
     started: std::time::Instant,
@@ -224,8 +228,7 @@ impl crate::PdfCraftApp {
 
     /// Poll child windows that are opening tabs moved from this window; close a source tab only
     /// after its child confirms the exact same document bytes opened, no Save As / modal dialog is
-    /// in flight, and the tab still holds the exact same clean document (same path, generation and
-    /// bytes, no unsaved work).
+    /// in flight, and no new edits or typing occurred in this window since the launch.
     pub(crate) fn poll_pending_window_moves(&mut self, ctx: &egui::Context) {
         if self.pending_window_moves.is_empty() {
             return;
@@ -239,10 +242,18 @@ impl crate::PdfCraftApp {
                     crate::OpenAckState::Opened(fp) => {
                         pending.confirmed = Some(fp);
                     }
-                    crate::OpenAckState::Failed => return false,
+                    crate::OpenAckState::Failed => {
+                        if let Some(handoff) = &pending.handoff_name {
+                            pending.store.remove_handoff(handoff);
+                        }
+                        return false;
+                    }
                     crate::OpenAckState::Pending => {
                         if pending.started.elapsed() >= PENDING_WINDOW_MOVE_TIMEOUT {
                             pending.store.remove_open_ack(&pending.ack_name);
+                            if let Some(handoff) = &pending.handoff_name {
+                                pending.store.remove_handoff(handoff);
+                            }
                             return false;
                         }
                         still_pending = true;
@@ -263,22 +274,29 @@ impl crate::PdfCraftApp {
                     pending.expected_path.clone(),
                     pending.expected_generation,
                     pending.expected_fingerprint.clone(),
+                    pending.handoff_name.is_some(),
                     confirmed_fp,
                 ));
             }
             false
         });
-        for (tab_key, doc_id, expected_path, expected_generation, expected_fingerprint, confirmed_fp) in to_close {
+        for (tab_key, doc_id, expected_path, expected_generation, expected_fingerprint, via_handoff, confirmed_fp) in to_close {
+            let doc_matches = self.session.get(doc_id).is_some_and(|d| {
+                d.path.as_deref().filter(|p| !p.is_empty()) == expected_path.as_deref()
+                    && d.edit_generation() == expected_generation
+                    && (via_handoff || crate::RecoveryStore::content_fingerprint(&d.bytes) == expected_fingerprint)
+            });
+            let work_unchanged = if via_handoff {
+                !self.views.iter().enumerate().any(|(i, v)| v.id == doc_id && self.has_unsaved_typing(i))
+            } else {
+                !self.document_has_unsaved_work(doc_id)
+            };
             if self.views.len() > 1
                 && confirmed_fp.as_deref() == Some(expected_fingerprint.as_str())
                 && let Some(index) = self.tab_with_key(tab_key)
                 && self.views.get(index).is_some_and(|v| v.id == doc_id)
-                && self.session.get(doc_id).is_some_and(|d| {
-                    d.path.as_deref() == Some(expected_path.as_str())
-                        && d.edit_generation() == expected_generation
-                        && crate::RecoveryStore::content_fingerprint(&d.bytes) == expected_fingerprint
-                })
-                && !self.document_has_unsaved_work(doc_id)
+                && doc_matches
+                && work_unchanged
                 && self.texts_lost_with(index).is_empty()
             {
                 self.close_tab(index);
@@ -289,27 +307,51 @@ impl crate::PdfCraftApp {
         }
     }
 
-    /// Remove any unconsumed open-confirmation markers when this window exits.
+    /// Remove any unconsumed open-confirmation markers and handoff bundles when this window exits.
     pub(crate) fn cleanup_pending_window_moves(&mut self) {
         for pending in self.pending_window_moves.drain(..) {
             if pending.confirmed.is_none() {
                 pending.store.remove_open_ack(&pending.ack_name);
+                if let Some(handoff) = &pending.handoff_name {
+                    pending.store.remove_handoff(handoff);
+                }
             }
         }
     }
 
-    /// Open tab `index` in a new window, returning an actionable error string on refusal or
-    /// launch failure (used by both the UI action and the UI control channel).
-    /// Whether tab `index` can currently be opened in a new window (matches the exact gate used
-    /// by [`Self::open_tab_in_new_window_result`], so drag tear-off hints stay in sync).
-    pub(crate) fn tab_can_open_in_new_window(&self, index: usize) -> bool {
-        let Some(id) = self.views.get(index).map(|v| v.id) else {
-            return false;
-        };
-        let has_path = self.session.get(id).and_then(|d| d.path.as_deref()).is_some_and(|p| !p.is_empty());
-        has_path && !self.document_has_unsaved_work(id) && self.texts_lost_with(index).is_empty()
+    /// If tab `index` cannot currently be opened in a new window, returns the English UI message
+    /// explaining why (used by both [`Self::open_tab_in_new_window_result`] and the drag tear-off
+    /// badge so hints and enforcement always match).
+    pub(crate) fn tab_detach_block_reason(&self, index: usize) -> Option<&'static str> {
+        let id = self.views.get(index).map(|v| v.id)?;
+        let doc = self.session.get(id)?;
+        let has_path = doc.path.as_deref().is_some_and(|p| !p.is_empty());
+        let has_unsaved = self.document_has_unsaved_work(id);
+        let has_loose_texts = !self.texts_lost_with(index).is_empty();
+        // Clean saved file on disk: always allowed directly via its path (even if encrypted or
+        // without a recovery folder).
+        if has_path && !has_unsaved && !has_loose_texts {
+            return None;
+        }
+        // Encrypted unsaved/pathless documents are never handed off across processes so passwords
+        // and plaintext never leave this process.
+        if doc.info.encrypted {
+            return Some("Save the encrypted document first to open it in a new window.");
+        }
+        // Loose comment/reply drafts or blocked/pending edits cannot be serialized into the PDF yet.
+        let blocked_typing = self.views.iter().any(|v| v.id == id && (v.pending_edit.is_some() || v.content.blocked().is_some()));
+        if has_loose_texts || blocked_typing {
+            return Some("Finish or discard the current text edit before opening in a new window.");
+        }
+        // Non-encrypted unsaved/pathless documents transfer through the private recovery folder.
+        if self.recovery.is_none() && self.restart_store.is_none() {
+            return Some("Save the document first to open it in a new window.");
+        }
+        None
     }
 
+    /// Open tab `index` in a new window, returning an actionable error string on refusal or
+    /// launch failure (used by both the UI action and the UI control channel).
     pub(crate) fn open_tab_in_new_window_result(&mut self, index: usize, position: Option<egui::Pos2>) -> Result<(), String> {
         let Some(view) = self.views.get(index) else {
             return Err("tab no longer exists".into());
@@ -321,24 +363,100 @@ impl crate::PdfCraftApp {
             (view.fit == crate::canvas::Fit::None && view.zoom.is_finite() && view.zoom > 0.0)
                 .then(|| (view.zoom * 100.0).round().clamp(8.0, 6400.0) as u32),
         );
-        let Some((path, expected_generation, expected_fingerprint)) = self.session.get(id).and_then(|d| {
-            d.path.clone().filter(|p| !p.is_empty()).map(|p| (p, d.edit_generation(), crate::RecoveryStore::content_fingerprint(&d.bytes)))
-        }) else {
+        if let Some(reason) = self.tab_detach_block_reason(index) {
+            return Err(reason.into());
+        }
+        // Commit any active form/text typing into the document before deciding whether it is clean
+        // or needs a one-shot handoff bundle, so typed text travels with the tab.
+        if !self.commit_typing_in(id) {
+            return Err("Finish or discard the current text edit before opening in a new window.".into());
+        }
+        let Some(index) = self.tab_with_key(tab_key) else {
+            return Err("tab no longer exists".into());
+        };
+        if let Some(reason) = self.tab_detach_block_reason(index) {
+            return Err(reason.into());
+        }
+        let Some(doc) = self.session.get(id) else {
+            return Err("tab no longer exists".into());
+        };
+        let clean_path = doc.path.clone().filter(|p| !p.is_empty());
+        let needs_handoff = clean_path.is_none() || self.document_has_unsaved_work(id);
+
+        if !needs_handoff {
+            let Some(path) = clean_path else {
+                return Err("Save the document first to open it in a new window.".into());
+            };
+            let expected_generation = doc.edit_generation();
+            let expected_fingerprint = crate::RecoveryStore::content_fingerprint(&doc.bytes);
+            let ack_store = (self.views.len() > 1).then(|| self.recovery.clone().or_else(|| self.restart_store.clone())).flatten();
+            let ack_name = ack_store.as_ref().and_then(|store| match store.create_open_ack() {
+                Ok(name) => Some(name),
+                Err(e) => {
+                    log::warn!("couldn't create open confirmation marker: {e}");
+                    None
+                }
+            });
+            let request = crate::new_window::NewWindowRequest {
+                path: Some(path.clone()),
+                handoff: None,
+                page: Some(page),
+                zoom_percent,
+                position,
+                position_physical: position.is_some() && !cfg!(target_os = "macos"),
+                open_ack: ack_name.clone(),
+                javascript: Some(self.session.javascript()),
+            };
+            if let Err(e) = self.launch_new_window(&request) {
+                if let (Some(store), Some(name)) = (ack_store, ack_name) {
+                    store.remove_open_ack(&name);
+                }
+                return Err(e);
+            }
+            if let (Some(store), Some(name)) = (ack_store, ack_name) {
+                self.pending_window_moves.push(PendingWindowMove {
+                    tab_key,
+                    doc_id: id,
+                    expected_path: Some(path),
+                    expected_generation,
+                    expected_fingerprint,
+                    handoff_name: None,
+                    ack_name: name,
+                    store,
+                    started: std::time::Instant::now(),
+                    confirmed: None,
+                });
+                if let Some(ctx) = &self.ctx {
+                    ctx.request_repaint_after(PENDING_WINDOW_MOVE_POLL);
+                }
+            }
+            return Ok(());
+        }
+
+        // Unsaved or pathless non-encrypted document: stage a private one-shot handoff bundle.
+        if doc.info.encrypted {
+            return Err("Save the encrypted document first to open it in a new window.".into());
+        }
+        let Some(store) = self.recovery.clone().or_else(|| self.restart_store.clone()) else {
             return Err("Save the document first to open it in a new window.".into());
         };
-        if self.document_has_unsaved_work(id) || !self.texts_lost_with(index).is_empty() {
-            return Err("Save the document first to open it in a new window.".into());
-        }
-        let ack_store = (self.views.len() > 1).then(|| self.recovery.clone().or_else(|| self.restart_store.clone())).flatten();
-        let ack_name = ack_store.as_ref().and_then(|store| match store.create_open_ack() {
-            Ok(name) => Some(name),
-            Err(e) => {
-                log::warn!("couldn't create open confirmation marker: {e}");
-                None
-            }
-        });
+        let meta = crate::HandoffMeta { name: doc.name.clone(), path: clean_path.clone(), dirty: doc.dirty };
+        let expected_generation = doc.edit_generation();
+        let bytes = self.session.save_bytes(id).map_err(|e| e.to_string())?;
+        let expected_fingerprint = crate::RecoveryStore::content_fingerprint(&bytes);
+        let handoff_name = store.write_handoff(&meta, &bytes).map_err(|e| format!("couldn't prepare document handoff: {e}"))?;
+        let ack_name = (self.views.len() > 1)
+            .then(|| match store.create_open_ack() {
+                Ok(name) => Some(name),
+                Err(e) => {
+                    log::warn!("couldn't create open confirmation marker: {e}");
+                    None
+                }
+            })
+            .flatten();
         let request = crate::new_window::NewWindowRequest {
-            path: Some(path.clone()),
+            path: None,
+            handoff: Some(handoff_name.clone()),
             page: Some(page),
             zoom_percent,
             position,
@@ -347,19 +465,21 @@ impl crate::PdfCraftApp {
             javascript: Some(self.session.javascript()),
         };
         if let Err(e) = self.launch_new_window(&request) {
-            if let (Some(store), Some(name)) = (ack_store, ack_name) {
-                store.remove_open_ack(&name);
+            store.remove_handoff(&handoff_name);
+            if let Some(ack) = ack_name {
+                store.remove_open_ack(&ack);
             }
             return Err(e);
         }
-        if let (Some(store), Some(name)) = (ack_store, ack_name) {
+        if let Some(ack) = ack_name {
             self.pending_window_moves.push(PendingWindowMove {
                 tab_key,
                 doc_id: id,
-                expected_path: path,
+                expected_path: clean_path,
                 expected_generation,
                 expected_fingerprint,
-                ack_name: name,
+                handoff_name: Some(handoff_name),
+                ack_name: ack,
                 store,
                 started: std::time::Instant::now(),
                 confirmed: None,
@@ -371,17 +491,26 @@ impl crate::PdfCraftApp {
         Ok(())
     }
 
-    /// Open tab `index` in a new window at optional `position` (logical screen points).
-    /// When other tabs remain in this window and a recovery store is available to confirm the
-    /// child opened the exact same file bytes, the source tab stays open until the child confirms
-    /// success (and any active Save As / modal finishes) and is then closed automatically. When it
-    /// is the only tab (or no confirmation channel exists), this window keeps its view open.
-    /// Returns `true` when the new window was launched.
+    /// Open tab `index` in a new window at optional `position` (physical desktop pixels on Windows
+    /// and X11; logical screen points on macOS). When other tabs remain in this window and a
+    /// recovery store is available to confirm the child opened the exact same document bytes, the
+    /// source tab stays open until the child confirms success (and any active Save As / modal
+    /// finishes) and is then closed automatically. When it is the only tab (or no confirmation
+    /// channel exists), this window keeps its view open. Returns `true` when the new window was
+    /// launched.
     pub fn open_tab_in_new_window(&mut self, index: usize, position: Option<egui::Pos2>) -> bool {
         match self.open_tab_in_new_window_result(index, position) {
             Ok(()) => true,
             Err(e) if e == "Save the document first to open it in a new window." => {
                 self.notify_tr("Save the document first to open it in a new window.");
+                false
+            }
+            Err(e) if e == "Save the encrypted document first to open it in a new window." => {
+                self.notify_tr("Save the encrypted document first to open it in a new window.");
+                false
+            }
+            Err(e) if e == "Finish or discard the current text edit before opening in a new window." => {
+                self.notify_tr("Finish or discard the current text edit before opening in a new window.");
                 false
             }
             Err(e) if e == "New windows are not available here" => {
@@ -840,6 +969,122 @@ mod tests {
         assert_eq!(app.views.len(), 3);
         assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some("Couldn't open a new window: spawn failed"));
     }
+
+    #[test]
+    fn unsaved_and_pathless_handoff_transfers_edits_protects_encrypted_and_cleans_up_failures() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("pdfcraft-handoff-unit-{}-{nonce}", std::process::id()));
+        let store = crate::RecoveryStore::new(&dir);
+        let launched = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&launched);
+        let fail_next = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_flag = std::sync::Arc::clone(&fail_next);
+
+        let mut parent = crate::PdfCraftApp::new();
+        parent.enable_recovery(store.clone());
+        parent.new_window_launcher = Some(std::sync::Arc::new(move |req| {
+            if fail_flag.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err("spawn failed".into());
+            }
+            sink.lock().unwrap().push(req.clone());
+            Ok(())
+        }));
+
+        let base_pdf = pdfcraft_engine::Session::new().create_blank(595.0, 842.0, 2).unwrap();
+        parent.open_bytes("draft.pdf", Some("/tmp/draft.pdf".into()), base_pdf.to_vec()).unwrap();
+        parent.open_bytes("stay.pdf", Some("/tmp/stay.pdf".into()), base_pdf.to_vec()).unwrap();
+        // Edit `draft.pdf` to add a 3rd page so it is dirty.
+        let draft_id = parent.views[0].id;
+        parent.session.apply(draft_id, pdfcraft_engine::Edit::InsertBlankPage { at: 2, width: 595.0, height: 842.0 }).unwrap();
+        assert!(parent.session.get(draft_id).unwrap().dirty);
+        parent.views[0].go_to_page(2);
+        parent.views[0].set_zoom(1.25);
+
+        // 1. Hand off dirty document to a new window and open it in a simulated child app.
+        assert!(parent.open_tab_in_new_window(0, None));
+        assert_eq!(parent.views.len(), 2, "dirty source tab waits for child confirmation before closing");
+        let req = launched.lock().unwrap().remove(0);
+        assert!(req.path.is_none());
+        let handoff_name = req.handoff.clone().expect("dirty doc uses --handoff");
+        let ack_name = req.open_ack.clone().expect("multi-tab move creates --open-ack");
+
+        let mut child = crate::PdfCraftApp::new();
+        child.enable_recovery(store.clone());
+        child.set_open_ack(store.clone(), ack_name);
+        let child_opts = vec![("page".into(), "3".into()), ("zoom".into(), "125".into())];
+        child.open_handoff_with_launch_options(&handoff_name, None, child_opts).unwrap();
+        assert_eq!(child.views.len(), 1);
+        let child_id = child.views[0].id;
+        let child_doc = child.session.get(child_id).unwrap();
+        assert_eq!(child_doc.info.pages.len(), 3, "edited 3rd page transferred");
+        assert!(child_doc.dirty, "child tab stays dirty");
+        assert_eq!(child_doc.path.as_deref(), Some("/tmp/draft.pdf"));
+        assert!(child.recovered_paths.contains(&child_id), "sidecar path stays gated by Save As (#3923)");
+        assert_eq!(child.views[0].current, 2);
+
+        // Once child confirmed with the exact fingerprint, parent closes the dirty tab without a
+        // Save prompt.
+        let ctx = egui::Context::default();
+        parent.poll_pending_window_moves(&ctx);
+        assert_eq!(parent.views.len(), 1, "dirty source tab closed cleanly after child confirmed");
+        assert!(parent.close_request.is_none(), "no save prompt shown on confirmed handoff");
+        assert_eq!(parent.session.get(parent.views[0].id).unwrap().name, "stay.pdf");
+
+        // 2. If the user edits the source tab while handoff is still pending, parent keeps it open.
+        parent.open_bytes("untitled.pdf", None, base_pdf.to_vec()).unwrap();
+        let untitled_id = parent.views[1].id;
+        assert!(parent.open_tab_in_new_window(1, None));
+        let req2 = launched.lock().unwrap().remove(0);
+        let handoff2 = req2.handoff.unwrap();
+        let ack2 = req2.open_ack.unwrap();
+        // Edit in parent BEFORE child confirmation is polled.
+        parent.session.apply(untitled_id, pdfcraft_engine::Edit::InsertBlankPage { at: 0, width: 300.0, height: 400.0 }).unwrap();
+        let mut child2 = crate::PdfCraftApp::new();
+        child2.enable_recovery(store.clone());
+        child2.set_open_ack(store.clone(), ack2);
+        child2.open_handoff_with_launch_options(&handoff2, None, Vec::new()).unwrap();
+        parent.poll_pending_window_moves(&ctx);
+        assert_eq!(parent.views.len(), 2, "source tab edited mid-handoff is never closed");
+
+        // 3. Failed child open removes the handoff bundle and preserves the source tab.
+        assert!(parent.open_tab_in_new_window(1, None));
+        let req3 = launched.lock().unwrap().remove(0);
+        let handoff3 = req3.handoff.unwrap();
+        let ack3 = req3.open_ack.unwrap();
+        store.write_open_ack(&ack3, false);
+        parent.poll_pending_window_moves(&ctx);
+        assert_eq!(parent.views.len(), 2, "failed child open keeps dirty source tab");
+        assert!(store.take_handoff(&handoff3).is_err(), "failed move cleans up handoff bundle");
+
+        // 4. Spawn error immediately removes the handoff bundle and keeps the source tab.
+        fail_next.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!parent.open_tab_in_new_window(1, None));
+        assert_eq!(parent.views.len(), 2);
+        let leftover = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("handoff-")).count();
+        assert_eq!(leftover, 0, "spawn failure leaves zero handoff files behind");
+
+        // 5. Encrypted unsaved document is refused, and tampered encrypted handoff bundles are
+        //    rejected on the child side too.
+        parent.open_bytes("secret.pdf", None, base_pdf.to_vec()).unwrap();
+        let secret_id = parent.views[2].id;
+        parent
+            .session
+            .apply(secret_id, pdfcraft_engine::Edit::Protect(pdfcraft_engine::Protection { open_password: Some("pw".into()), ..Default::default() }))
+            .unwrap();
+        assert!(!parent.open_tab_in_new_window(2, None));
+        assert_eq!(parent.toast.as_ref().map(|t| t.0.as_str()), Some("Save the encrypted document first to open it in a new window."));
+        let enc_bytes = parent.session.save_bytes(secret_id).unwrap();
+        let tampered = store.write_handoff(&crate::HandoffMeta { name: "secret.pdf".into(), path: None, dirty: true }, &enc_bytes).unwrap();
+        let tampered_ack = store.create_open_ack().unwrap();
+        let mut child_enc = crate::PdfCraftApp::new();
+        child_enc.enable_recovery(store.clone());
+        child_enc.set_open_ack(store.clone(), tampered_ack.clone());
+        assert!(child_enc.open_handoff_with_launch_options(&tampered, None, Vec::new()).is_err());
+        assert!(child_enc.password_prompt.is_none());
+        assert_eq!(store.poll_open_ack(&tampered_ack), crate::OpenAckState::Failed);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -888,8 +1133,14 @@ mod ui_tests {
             app.enable_recovery(store.clone());
             app.new_window_launcher = Some(std::sync::Arc::new(move |req| {
                 sink.lock().unwrap().push(req.clone());
+                let fp = if let Some(handoff) = &req.handoff {
+                    let (_, bytes) = ack_store.take_handoff(handoff).unwrap();
+                    crate::RecoveryStore::content_fingerprint(&bytes)
+                } else {
+                    form_fp.clone()
+                };
                 if let Some(ack) = &req.open_ack {
-                    ack_store.write_open_ack_with_fingerprint(ack, true, Some(&form_fp));
+                    ack_store.write_open_ack_with_fingerprint(ack, true, Some(&fp));
                 }
                 Ok(())
             }));
@@ -1035,8 +1286,14 @@ mod ui_tests {
             app.enable_recovery(store.clone());
             app.new_window_launcher = Some(std::sync::Arc::new(move |req| {
                 sink.lock().unwrap().push(req.clone());
+                let fp = if let Some(handoff) = &req.handoff {
+                    let (_, bytes) = ack_store.take_handoff(handoff).unwrap();
+                    crate::RecoveryStore::content_fingerprint(&bytes)
+                } else {
+                    form_fp.clone()
+                };
                 if let Some(ack) = &req.open_ack {
-                    ack_store.write_open_ack_with_fingerprint(ack, true, Some(&form_fp));
+                    ack_store.write_open_ack_with_fingerprint(ack, true, Some(&fp));
                 }
                 Ok(())
             }));
@@ -1116,8 +1373,8 @@ mod ui_tests {
         assert_eq!(h.state().views.len(), 1, "source tab closed after child confirmed open");
         assert_eq!(h.state().session.get(h.state().views[0].id).unwrap().name, "second.pdf");
 
-        // 3. Dragging an unsaved/pathless tab outside shows the save-first hint BEFORE release
-        //    and leaves the tab open on drop.
+        // 3. Dragging a non-encrypted unsaved/pathless tab outside shows "Open in new window"
+        //    and hands it off via `--handoff`, closing the source tab once the child confirms.
         h.state_mut().open_bytes("unsaved.pdf", None, include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap();
         h.run_steps(3);
         let unsaved_pos = h.get_by_role_and_label(egui::accesskit::Role::Tab, "unsaved.pdf").rect().center();
@@ -1127,13 +1384,41 @@ mod ui_tests {
         h.run_steps(1);
         h.hover_at(outside);
         h.run_steps(2);
+        assert!(h.query_by_label("Open in new window").is_some(), "non-encrypted unsaved tab is detachable via handoff");
+        h.event(Event::PointerButton { pos: outside, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.run_steps(4);
+        assert_eq!(launched.lock().unwrap().len(), 2, "non-encrypted unsaved tab launches via --handoff");
+        assert!(launched.lock().unwrap()[1].handoff.is_some());
+        assert_eq!(h.state().views.len(), 1, "unsaved source tab closed after child confirmed handoff");
+
+        // 3b. Dragging an ENCRYPTED unsaved tab outside shows the encrypted save-first hint
+        //     BEFORE release and leaves the tab open on drop.
+        h.state_mut().open_bytes("secret.pdf", None, include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap();
+        let secret_id = h.state().views[1].id;
+        h.state_mut()
+            .session
+            .apply(secret_id, pdfcraft_engine::Edit::Protect(pdfcraft_engine::Protection { open_password: Some("pw".into()), ..Default::default() }))
+            .unwrap();
+        h.run_steps(3);
+        let secret_pos = h
+            .get_all_by_role(egui::accesskit::Role::Tab)
+            .find(|n| n.accesskit_node().label().is_some_and(|l| l.contains("secret.pdf")))
+            .expect("secret.pdf tab visible")
+            .rect()
+            .center();
+        h.hover_at(secret_pos);
+        h.run_steps(1);
+        h.event(Event::PointerButton { pos: secret_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+        h.hover_at(outside);
+        h.run_steps(2);
         assert!(
-            h.query_by_label("Save the document first to open it in a new window.").is_some(),
-            "unsaved tab shows save-first hint before release"
+            h.query_by_label("Save the encrypted document first to open it in a new window.").is_some(),
+            "encrypted unsaved tab shows encrypted save-first hint before release"
         );
         h.event(Event::PointerButton { pos: outside, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
         h.run_steps(3);
-        assert_eq!(launched.lock().unwrap().len(), 1, "unsaved tab does not launch a new window");
+        assert_eq!(launched.lock().unwrap().len(), 2, "encrypted unsaved tab does not launch a new window");
         assert_eq!(h.state().views.len(), 2);
         h.state_mut().close_tab(1);
         h.run_steps(2);
@@ -1149,7 +1434,7 @@ mod ui_tests {
         assert!(h.query_by_label("Open in new window").is_none(), "single tab shows no tear-off badge");
         h.event(Event::PointerButton { pos: outside, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
         h.run_steps(3);
-        assert_eq!(launched.lock().unwrap().len(), 1, "single tab does not launch a new window");
+        assert_eq!(launched.lock().unwrap().len(), 2, "single tab does not launch a new window");
         assert_eq!(h.state().views.len(), 1);
 
         drop(h);

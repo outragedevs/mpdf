@@ -346,6 +346,24 @@ const OPEN_ACK_START: &str = "open-ack-";
 const OPEN_ACK_END: &str = ".txt";
 const MAX_OPEN_ACK_BYTES: u64 = 128;
 
+const HANDOFF_START: &str = "handoff-";
+const HANDOFF_BIN_END: &str = ".bin";
+const HANDOFF_META_END: &str = ".meta";
+const MAX_HANDOFF_NAME_LEN: usize = 96;
+
+/// Metadata written alongside the working PDF bytes when handing off an unsaved or pathless
+/// non-encrypted tab to a newly spawned window (`--handoff <name>`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HandoffMeta {
+    /// Display title for the tab (original filename or untitled name).
+    pub name: String,
+    /// Original file path on disk, if any. Always treated as a Save-As suggestion until confirmed
+    /// (`recovered_paths`, #3923), so an untrusted sidecar can never overwrite an arbitrary file.
+    pub path: Option<String>,
+    /// Whether the handed-off document had unsaved edits.
+    pub dirty: bool,
+}
+
 /// Status of a one-shot open confirmation between a parent window and a newly spawned child.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpenAckState {
@@ -518,6 +536,92 @@ impl RecoveryStore {
         let path = self.dir.join(name);
         if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
             let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// Whether `name` is a valid plain handoff bundle identifier created by [`Self::write_handoff`].
+    /// Disallows path separators, dots and traversal sequences so `--handoff` never touches files
+    /// outside the private recovery folder.
+    pub fn is_handoff_name(name: &str) -> bool {
+        name.len() <= MAX_HANDOFF_NAME_LEN
+            && name.strip_prefix(HANDOFF_START).is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    }
+
+    /// Stage a one-shot handoff bundle (`<name>.bin` + `<name>.meta`) in the private recovery
+    /// folder for a newly spawned window. Uses `.bin`/`.meta` (not `.pdf`/`.json`) so crash
+    /// recovery listing and cleanup never mistake an in-flight handoff for a crashed autosave.
+    pub fn write_handoff(&self, meta: &HandoffMeta, bytes: &[u8]) -> std::io::Result<String> {
+        self.create_dir()?;
+        let name = format!("{HANDOFF_START}{}-{}-{}", now_secs(), std::process::id(), CLAIMS.fetch_add(1, Ordering::Relaxed));
+        let bin_path = self.dir.join(format!("{name}{HANDOFF_BIN_END}"));
+        let meta_path = self.dir.join(format!("{name}{HANDOFF_META_END}"));
+        crate::editing::write_atomically(&bin_path.to_string_lossy(), bytes)?;
+        let json = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
+        if let Err(e) = crate::editing::write_atomically(&meta_path.to_string_lossy(), &json) {
+            let _ = std::fs::remove_file(&bin_path);
+            return Err(e);
+        }
+        Ok(name)
+    }
+
+    /// Consume a one-shot handoff bundle created by [`Self::write_handoff`], verifying both files
+    /// are regular files (no symlinks/FIFOs, #3923) with bounded reads and removing them on read.
+    pub fn take_handoff(&self, name: &str) -> std::io::Result<(HandoffMeta, Vec<u8>)> {
+        use std::io::Read;
+        if !Self::is_handoff_name(name) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid handoff bundle name"));
+        }
+        let bin_path = self.dir.join(format!("{name}{HANDOFF_BIN_END}"));
+        let meta_path = self.dir.join(format!("{name}{HANDOFF_META_END}"));
+        let meta_stat = std::fs::symlink_metadata(&meta_path);
+        let bin_stat = std::fs::symlink_metadata(&bin_path);
+        let meta_is_file = meta_stat.as_ref().is_ok_and(|m| m.is_file());
+        let bin_is_file = bin_stat.as_ref().is_ok_and(|m| m.is_file());
+        let result = (|| {
+            let meta_stat = meta_stat?;
+            let bin_stat = bin_stat?;
+            if !meta_stat.is_file() || !bin_stat.is_file() {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "handoff entry is not a regular file"));
+            }
+            if meta_stat.len() > MAX_META_BYTES {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "handoff metadata is too large"));
+            }
+            let mut meta_bytes = Vec::new();
+            File::open(&meta_path)?.take(MAX_META_BYTES.saturating_add(1)).read_to_end(&mut meta_bytes)?;
+            if meta_bytes.len() as u64 > MAX_META_BYTES {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "handoff metadata grew while it was read"));
+            }
+            let meta: HandoffMeta = serde_json::from_slice(&meta_bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            if meta.name.trim().is_empty() {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "handoff metadata has an empty document name"));
+            }
+            let bin_len = bin_stat.len();
+            let mut bytes = Vec::new();
+            File::open(&bin_path)?.take(bin_len.saturating_add(1)).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > bin_len {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "handoff document grew while it was read"));
+            }
+            Ok((meta, bytes))
+        })();
+        if meta_is_file {
+            let _ = std::fs::remove_file(&meta_path);
+        }
+        if bin_is_file {
+            let _ = std::fs::remove_file(&bin_path);
+        }
+        result
+    }
+
+    /// Remove an unconsumed handoff bundle (on spawn failure, child open failure, timeout or exit).
+    pub fn remove_handoff(&self, name: &str) {
+        if !Self::is_handoff_name(name) {
+            return;
+        }
+        for end in [HANDOFF_META_END, HANDOFF_BIN_END] {
+            let path = self.dir.join(format!("{name}{end}"));
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+                let _ = std::fs::remove_file(&path);
+            }
         }
     }
 }
@@ -974,6 +1078,16 @@ impl PdfCraftApp {
     /// gives the usual message.
     pub fn take_restart_files(&self, name: &str) -> Vec<String> {
         self.recovery.as_ref().map(|store| store.take_restart_files(name)).unwrap_or_default()
+    }
+
+    /// Consume a one-shot `--handoff` bundle from this app's recovery store.
+    pub fn take_handoff(&self, name: &str) -> std::io::Result<(HandoffMeta, Vec<u8>)> {
+        let store = self
+            .recovery
+            .as_ref()
+            .or(self.restart_store.as_ref())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "recovery folder is unavailable"))?;
+        store.take_handoff(name)
     }
 
     /// Drop a document's recovery entry (it was saved, discarded or closed).
@@ -1843,5 +1957,38 @@ mod async_autosave_tests {
         let flushed = writer.flush();
         assert!(flushed.completed && flushed.failures.is_empty());
         assert_eq!(store.read("second").unwrap(), b"%PDF-1.7-2");
+    }
+
+    #[test]
+    fn handoff_bundle_round_trips_once_stays_out_of_recovery_list_and_rejects_bad_names() {
+        let dir = TestDir::new();
+        let store = RecoveryStore::new(dir.path().join("recovery"));
+        let meta = HandoffMeta { name: "Draft.pdf".into(), path: Some("/tmp/Draft.pdf".into()), dirty: true };
+        let payload = b"%PDF-1.7\n%handoff-payload\n".to_vec();
+
+        let name = store.write_handoff(&meta, &payload).unwrap();
+        assert!(RecoveryStore::is_handoff_name(&name));
+        // Must never appear as a crash-recovery snapshot or be swept by clear().
+        assert!(store.list().is_empty(), "handoff bundle is invisible to crash recovery list");
+        store.clear();
+        assert_eq!(store.take_handoff(&name).unwrap(), (meta.clone(), payload.clone()));
+        // One-shot consumption removes both files.
+        assert!(store.take_handoff(&name).is_err(), "handoff bundle can only be consumed once");
+
+        // Invalid / traversal names are rejected without touching unrelated files.
+        std::fs::write(dir.path().join("handoff-outside.bin"), b"keep").unwrap();
+        std::fs::write(dir.path().join("handoff-outside.meta"), b"keep").unwrap();
+        for bad in ["../handoff-outside", "handoff-", "other-123", "handoff-1.bin", "handoff-a/b"] {
+            assert!(!RecoveryStore::is_handoff_name(bad), "expected invalid: {bad}");
+            assert!(store.take_handoff(bad).is_err());
+            store.remove_handoff(bad);
+        }
+        assert!(dir.path().join("handoff-outside.bin").exists());
+        assert!(dir.path().join("handoff-outside.meta").exists());
+
+        // remove_handoff cleans up unconsumed bundles.
+        let orphan = store.write_handoff(&meta, &payload).unwrap();
+        store.remove_handoff(&orphan);
+        assert!(store.take_handoff(&orphan).is_err());
     }
 }

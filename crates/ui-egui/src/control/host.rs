@@ -314,10 +314,28 @@ mod tests {
         assert_eq!(app.views.len(), 1);
         assert_eq!(app.session.get(app.views[0].id).unwrap().name, "a.pdf");
 
-        // Pathless / unsaved tab returns an actionable error through ui.command.
+        // Non-encrypted pathless tab hands off cleanly through ui.command when recovery is enabled.
         app.open_bytes("unsaved.pdf", None, pdf.to_vec()).unwrap();
-        let err = app.command("file.open_in_new_window").expect_err("pathless tab must return an error");
-        assert!(err.contains("Save the document first"), "{err}");
+        let handoff = app.command("file.open_in_new_window").expect("pathless non-encrypted tab hands off");
+        assert_eq!(handoff["ran"], "file.open_in_new_window");
+        let handoff_req = launched2.lock().unwrap().remove(0);
+        assert!(handoff_req.path.is_none());
+        let handoff_name = handoff_req.handoff.expect("stages --handoff bundle");
+        let handoff_ack = handoff_req.open_ack.expect("creates open-ack for handoff");
+        let (_, handoff_bytes) = store.take_handoff(&handoff_name).expect("consumes handoff bundle");
+        let handoff_fp = crate::RecoveryStore::content_fingerprint(&handoff_bytes);
+        store.write_open_ack_with_fingerprint(&handoff_ack, true, Some(&handoff_fp));
+        app.poll_pending_window_moves(&egui::Context::default());
+        assert_eq!(app.views.len(), 1);
+
+        // Encrypted unsaved tab still returns an actionable error through ui.command.
+        app.open_bytes("secret.pdf", None, pdf.to_vec()).unwrap();
+        let secret_id = app.views[1].id;
+        app.session
+            .apply(secret_id, pdfcraft_engine::Edit::Protect(pdfcraft_engine::Protection { open_password: Some("pw".into()), ..Default::default() }))
+            .unwrap();
+        let err = app.command("file.open_in_new_window").expect_err("encrypted unsaved tab must return an error");
+        assert!(err.contains("Save the encrypted document first"), "{err}");
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }

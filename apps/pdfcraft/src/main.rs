@@ -255,6 +255,7 @@ fn main() -> eframe::Result {
         window_pos,
         window_pos_physical,
         open_ack,
+        handoff,
         javascript,
         two_paged,
         ..
@@ -330,6 +331,7 @@ fn main() -> eframe::Result {
         window_pos,
         window_pos_physical,
         open_ack,
+        handoff,
         javascript,
         integrated,
         two_paged,
@@ -940,6 +942,8 @@ struct Launch {
     window_pos_physical: bool,
     /// `--open-ack <name>`: one-shot open confirmation marker in the recovery folder.
     open_ack: Option<String>,
+    /// `--handoff <name>`: one-shot unsaved/pathless tab handoff bundle in the recovery folder.
+    handoff: Option<String>,
     /// `--javascript=on|off`: explicit JavaScript switch forwarded from a parent window.
     javascript: Option<bool>,
     integrated: bool,
@@ -1188,6 +1192,7 @@ fn app_creator<'a>(
         #[cfg(target_os = "macos")]
             window_pos_physical: _,
         open_ack,
+        handoff,
         javascript,
         integrated,
         two_paged,
@@ -1300,19 +1305,20 @@ fn app_creator<'a>(
                 &[("folder", &w.folder.display().to_string()), ("error", &w.error)],
             );
         }
-        let defer_layout = two_paged && !files.is_empty() && !create_images;
-        // A deliberate `--new-window` starts clean rather than duplicating every tab from the
-        // previous session (a wgpu restart still uses `--restart-files` and keeps its tabs).
-        // Keep the previously saved session intact so closing a standalone `--new-window` never
-        // overwrites the user's saved tab list with an empty session.
-        let reopen_session = !secondary_window;
+        let defer_layout = two_paged && (!files.is_empty() || handoff.is_some()) && !create_images;
+        // A deliberate `--new-window` (or `--handoff`) starts clean rather than duplicating every
+        // tab from the previous session (a wgpu restart still uses `--restart-files`).
+        let reopen_session = !secondary_window && handoff.is_none();
         if !reopen_session {
             app.preserve_last_session = true;
         }
         // The saved documents a restart on wgpu left to open (`relaunch_command`): opened as
         // files named on the command line are, before them.
         let restarted = restart_files.map(|list| app.take_restart_files(&list)).unwrap_or_default();
-        if create_images {
+        if let Some(handoff_name) = handoff {
+            startup::open_files(&mut app, &restarted, two_paged);
+            startup::open_handoff_with_options(&mut app, &cc.egui_ctx, &handoff_name, two_paged, &options, defer_layout);
+        } else if create_images {
             startup::open_files(&mut app, &restarted, false);
             if let Err(e) = app.begin_image_import_paths(&files) {
                 app.notify(e);

@@ -440,10 +440,14 @@ fn tab_menu(app: &PdfCraftApp, ui: &mut egui::Ui, index: usize, action: &mut Opt
 }
 
 /// Draw a floating badge clamped inside the nearest edge of `window` while a dragged tab is
-/// armed to detach into a new window (or explain before release if it must be saved first).
-fn paint_tear_off_hint(ui: &egui::Ui, window: Rect, pos: egui::Pos2, can_detach: bool) {
+/// armed to detach into a new window (or explain before release if it cannot detach yet).
+fn paint_tear_off_hint(ui: &egui::Ui, window: Rect, pos: egui::Pos2, block_reason: Option<&'static str>) {
     let t = Tokens::get(ui.ctx());
-    let label = if can_detach { tl!("Open in new window") } else { tl!("Save the document first to open it in a new window.") };
+    let can_detach = block_reason.is_none();
+    let label = match block_reason {
+        None => tl!("Open in new window"),
+        Some(reason) => tl!(reason),
+    };
     let font = theme::medium(12.5);
     let text_w = widgets::text_width(ui, label, &font);
     let badge_size = vec2(text_w + 42.0, 32.0);
@@ -660,7 +664,7 @@ fn tab_drag(app: &mut PdfCraftApp, ui: &egui::Ui, slots: &[(usize, Rect)], strip
         TabDrop::NewWindow => {
             if !released {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                paint_tear_off_hint(ui, content, pos, app.tab_can_open_in_new_window(from));
+                paint_tear_off_hint(ui, content, pos, app.tab_detach_block_reason(from));
             } else if !busy {
                 let drop_pos = crate::drag_pointer::drop_window_position(ui.ctx(), pos, app.ui_scale, app.system_text_scale, app.monitor_at.as_ref());
                 app.open_tab_in_new_window(from, drop_pos);

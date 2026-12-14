@@ -75,7 +75,7 @@ pub use editing::download_mime_type;
 pub const MIN_WINDOW_SIZE: [f32; 2] = [480.0, 520.0];
 pub use editing::{CloseRequest, SaveTarget};
 pub use files::{ExtractDraft, FilePurpose, FileRequest, RotateDraft, SplitDraft, SplitMode, SplitPlan};
-pub use recovery::{AUTOSAVE_SECS, OpenAckState, RecoveryMeta, RecoveryStore};
+pub use recovery::{AUTOSAVE_SECS, HandoffMeta, OpenAckState, RecoveryMeta, RecoveryStore};
 use theme::{ThemeKind, ThemePreference};
 
 mod app;

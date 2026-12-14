@@ -1273,6 +1273,77 @@ impl PdfCraftApp {
         self.open_path_request(path, then, display_override, launch_options, open_ack)
     }
 
+    /// Consume a one-shot `--handoff <name>` bundle staged by a parent window for an unsaved or
+    /// pathless non-encrypted tab, restoring its title, dirty state and Save-As path suggestion
+    /// (`recovered_paths`, #3923), applying launch view options (`--page`, `--zoom`, …), and
+    /// settling `--open-ack` with the handed-off bytes' content fingerprint.
+    pub fn open_handoff_with_launch_options(
+        &mut self,
+        name: &str,
+        display_override: Option<(canvas::PageLayout, bool)>,
+        launch_options: Vec<(String, String)>,
+    ) -> Result<(), String> {
+        let open_ack = self.startup_open_ack.take();
+        let (meta, bytes) = match self.take_handoff(name) {
+            Ok(bundle) => bundle,
+            Err(e) => {
+                let msg = e.to_string();
+                if let Some((store, ack)) = open_ack {
+                    store.write_open_ack(&ack, false);
+                }
+                self.notify_fmt("Couldn't open the handed-off document: {e}", &[("e", &msg)]);
+                return Err(msg);
+            }
+        };
+        let fingerprint = RecoveryStore::content_fingerprint(&bytes);
+        self.startup_superseded = true;
+        self.apply_status_captions(i18n::Lang::from_pref(&self.language));
+        let before = self.views.len();
+        if let Err(e) = self.try_open(&meta.name, None, std::sync::Arc::new(bytes), None, true) {
+            if let Some((store, ack)) = open_ack {
+                store.write_open_ack(&ack, false);
+            }
+            self.notify_fmt("Couldn't open the handed-off document: {e}", &[("e", &e)]);
+            return Err(e);
+        }
+        // Defense in depth: never accept an encrypted PDF via a handoff bundle (neither password-
+        // prompted nor blank-password encrypted), so passwords never cross process boundaries.
+        let encrypted_or_missing = self.password_prompt.is_some()
+            || self.views.len() <= before
+            || self.views.last().and_then(|v| self.session.get(v.id)).is_none_or(|d| d.info.encrypted);
+        if encrypted_or_missing {
+            if self.password_prompt.is_some() {
+                self.password_prompt = None;
+            }
+            if self.views.len() > before {
+                self.close_tab(self.views.len() - 1);
+            }
+            if let Some((store, ack)) = open_ack {
+                store.write_open_ack(&ack, false);
+            }
+            let msg = "encrypted documents cannot be handed off".to_string();
+            self.notify_fmt("Couldn't open the handed-off document: {e}", &[("e", &msg)]);
+            return Err(msg);
+        }
+        let view_idx = self.views.len() - 1;
+        let id = self.views[view_idx].id;
+        let suggested_path = meta.path.filter(|p| !p.is_empty());
+        self.session.mark_handed_off(id, suggested_path.clone(), meta.dirty);
+        if suggested_path.is_some() {
+            self.recovered_paths.insert(id);
+        }
+        if let Some((layout, continuous)) = display_override
+            && let Some(view) = self.views.get_mut(view_idx)
+        {
+            view.set_display(layout, continuous);
+        }
+        self.run_or_defer_doc_then(id, launch_options, None);
+        if let Some((store, ack)) = open_ack {
+            store.write_open_ack_with_fingerprint(&ack, true, Some(&fingerprint));
+        }
+        Ok(())
+    }
+
     /// Whether a CLI view option targets the active document rather than app-wide settings.
     pub fn is_document_option(key: &str) -> bool {
         matches!(
