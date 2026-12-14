@@ -280,36 +280,47 @@ impl crate::PdfCraftApp {
         if self.pending_handoff_stages.is_empty() && self.pending_window_moves.is_empty() {
             return;
         }
+        let defer_close = self.pickers.pending()
+            || self.modal_open()
+            || self.close_request.is_some()
+            || self.fixed_pdf_job.is_some()
+            || self.optimize_run.is_some()
+            || self.scan_clean_run.is_some();
         let mut ready_stages = Vec::new();
         let mut stage_errors = Vec::new();
         let mut still_pending = false;
-        self.pending_handoff_stages.retain(|stage| match stage.receiver.try_recv() {
-            Ok(Ok(staged)) => {
-                ready_stages.push(staged);
-                false
-            }
-            Ok(Err(err)) => {
-                stage_errors.push(err);
-                false
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
+        if defer_close {
+            if !self.pending_handoff_stages.is_empty() {
                 still_pending = true;
-                true
             }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                stage_errors.push("document handoff worker stopped unexpectedly".into());
-                false
-            }
-        });
-        for err in stage_errors {
-            self.notify_fmt("Couldn't open a new window: {e}", &[("e", &err)]);
-        }
-        for staged in ready_stages {
-            if let Err(err) = self.finish_staged_handoff(staged) {
+        } else {
+            self.pending_handoff_stages.retain(|stage| match stage.receiver.try_recv() {
+                Ok(Ok(staged)) => {
+                    ready_stages.push(staged);
+                    false
+                }
+                Ok(Err(err)) => {
+                    stage_errors.push(err);
+                    false
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    still_pending = true;
+                    true
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    stage_errors.push("document handoff worker stopped unexpectedly".into());
+                    false
+                }
+            });
+            for err in stage_errors {
                 self.notify_fmt("Couldn't open a new window: {e}", &[("e", &err)]);
             }
+            for staged in ready_stages {
+                if let Err(err) = self.finish_staged_handoff(staged) {
+                    self.notify_fmt("Couldn't open a new window: {e}", &[("e", &err)]);
+                }
+            }
         }
-        let defer_close = self.pickers.pending() || self.modal_open() || self.fixed_pdf_job.is_some();
         let mut to_close = Vec::new();
         self.pending_window_moves.retain_mut(|pending| {
             if pending.confirmed.is_none() {
@@ -1758,7 +1769,80 @@ mod tests {
         assert!(cancel_launched.lock().unwrap().is_empty(), "stale pre-edit handoff is never launched");
         assert!(!cancel_store.has_handoff(&stale_handoff), "stale handoff bundle cleaned up");
 
-        // 2. `ui.command("file.open_in_new_window")` (`open_tab_in_new_window_sync`) returns real
+        // 1c. A ready staged handoff waits while a Save Changes prompt (`close_request`) is open
+        //     and is discarded without launching if the user chooses "Don't save" (`close_tab`).
+        let gen_now = cancel_app.session.get(doc_id2).unwrap().edit_generation();
+        let held_handoff = cancel_store
+            .write_handoff(
+                &crate::HandoffMeta {
+                    name: "redacted.pdf".into(),
+                    path: None,
+                    dirty: true,
+                    placed_signature: false,
+                    redactions: crate::Redactions::default(),
+                    instance: cancel_store.instance(),
+                },
+                base_pdf,
+            )
+            .unwrap();
+        let held_ack = cancel_store.create_open_ack().unwrap();
+        let (tx3, rx3) = std::sync::mpsc::channel();
+        tx3.send(Ok(StagedHandoff {
+            tab_key: tab_key2,
+            doc_id: doc_id2,
+            expected_path: None,
+            expected_generation: gen_now,
+            expected_fingerprint: crate::RecoveryStore::content_fingerprint(base_pdf),
+            close_source_tab: false,
+            handoff_name: held_handoff.clone(),
+            ack_name: Some(held_ack),
+            store: cancel_store.clone(),
+            request: crate::new_window::NewWindowRequest { handoff: Some(held_handoff.clone()), ..Default::default() },
+            armed: true,
+        }))
+        .unwrap();
+        cancel_app.pending_handoff_stages.push(PendingHandoffStage {
+            tab_key: tab_key2,
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            receiver: rx3,
+        });
+        cancel_app.close_request = Some(crate::CloseRequest::Tab(doc_id2));
+        cancel_app.poll_pending_window_moves(&egui::Context::default());
+        assert!(cancel_launched.lock().unwrap().is_empty(), "staged handoff pauses while Save Changes prompt is open");
+        assert!(cancel_store.has_handoff(&held_handoff));
+        cancel_app.close_request = None;
+        cancel_app.close_tab(0);
+        cancel_app.poll_pending_window_moves(&egui::Context::default());
+        assert!(cancel_launched.lock().unwrap().is_empty(), "discarding via Don't save prevents launch");
+        assert!(!cancel_store.has_handoff(&held_handoff), "discarded handoff bundle cleaned up");
+
+        // 2. Saving a handed-off draft to its suggested path refuses when the saved original is
+        //    also open in another tab (sidecar path is not treated as `own`).
+        let orig_path = dir.join("shared-orig.pdf");
+        std::fs::write(&orig_path, base_pdf).unwrap();
+        let mut two_tab = crate::PdfCraftApp::new();
+        two_tab.enable_recovery(cancel_store.clone());
+        let draft_handoff = cancel_store
+            .write_handoff(
+                &crate::HandoffMeta {
+                    name: "shared-orig.pdf".into(),
+                    path: Some(orig_path.to_string_lossy().into_owned()),
+                    dirty: true,
+                    placed_signature: false,
+                    redactions: crate::Redactions::default(),
+                    instance: cancel_store.instance(),
+                },
+                base_pdf,
+            )
+            .unwrap();
+        two_tab.open_handoff_with_launch_options(&draft_handoff, None, Vec::new()).unwrap();
+        two_tab.open_bytes("shared-orig.pdf", Some(orig_path.to_string_lossy().into_owned()), base_pdf.to_vec()).unwrap();
+        assert_eq!(two_tab.views.len(), 2, "original file opens beside handed-off draft");
+        two_tab.active = Some(0);
+        two_tab.save_override = Some(orig_path.to_string_lossy().into_owned());
+        assert!(!two_tab.save_active(crate::SaveTarget::As), "saving handed-off draft refuses to overwrite path owned by another open tab");
+
+        // 3. `ui.command("file.open_in_new_window")` (`open_tab_in_new_window_sync`) returns real
         //    launch errors synchronously even when `ctx` is live and `!run_inline`.
         let mut live_app = crate::PdfCraftApp::new();
         live_app.enable_recovery(cancel_store.clone());

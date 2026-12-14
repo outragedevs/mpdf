@@ -124,7 +124,12 @@ impl PdfCraftApp {
     /// `pending_overwrite` behind [`Dialog::OverwriteChanged`](crate::Dialog::OverwriteChanged).
     /// Returns `true` if written now.
     fn save_doc_to_then(&mut self, id: pdfcraft_engine::DocId, dest: &str, target: SaveTarget, after: Box<dyn FnOnce(&mut Self) + Send>) -> bool {
-        let own = self.session.get(id).and_then(|d| d.path.as_deref()).is_some_and(|p| crate::same_file(p, dest));
+        // A path that came only from a recovery/handoff sidecar (`recovered_paths`, #3923) is a
+        // Save-As suggestion, not this document's own established file: if the user opened the
+        // saved original beside this draft, `other_document_saving_at` must still refuse to
+        // overwrite that tab's file.
+        let own =
+            !self.recovered_paths.contains(&id) && self.session.get(id).and_then(|d| d.path.as_deref()).is_some_and(|p| crate::same_file(p, dest));
         // Guard: a place another tab's document saves to is not written from this one. That tab
         // holds its own version and saves it there in place: the two would replace each other's
         // file, and whatever was to follow this save (a rename, closing the tab) would go on from
