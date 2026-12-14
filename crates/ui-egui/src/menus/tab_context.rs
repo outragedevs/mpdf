@@ -163,10 +163,12 @@ impl crate::PdfCraftApp {
         if let Some(json) = promoted.saved_json {
             self.restore(&json);
         }
-        // Keep an explicit `--javascript=on|off` launch override active even if the closing
-        // primary window saved a different value in `app.ron`.
-        if let Some(js) = self.javascript_override {
-            self.session.set_javascript(js);
+        // Keep an explicit `--javascript=off` launch override active even if the closing primary
+        // window saved `true`, but never let an inherited `on` override a newer saved `false`.
+        if self.javascript_override == Some(false) {
+            self.session.set_javascript(false);
+        } else if self.javascript_override == Some(true) {
+            self.javascript_override = None;
         }
         // Merge files opened locally while this window was read-only onto the front of `recent`.
         if !local_recent.is_empty() && self.recent_limit > 0 {
@@ -938,5 +940,33 @@ mod ui_tests {
 
         app.execute("file.clear_recent");
         assert!(app.recent.is_empty());
+
+        // Conversely, an inherited `--javascript=on` must never re-enable JavaScript when the
+        // closing primary window saved `false`, and deleted signature/initials (`null`) are cleared.
+        let mut child = crate::PdfCraftApp::new();
+        child.read_only_settings = true;
+        child.javascript_override = Some(true);
+        child.session.set_javascript(true);
+        child.signature = Some(crate::fill_sign::SavedSig::Typed("Alice".into()));
+        child.initials = Some(crate::fill_sign::SavedSig::Typed("A".into()));
+        child.settings_promoter = Some(std::sync::Arc::new(|| {
+            Some(crate::PromotedSettings {
+                saved_json: Some(
+                    serde_json::json!({
+                        "javascript": false,
+                        "signature": null,
+                        "signature_text": null,
+                        "signature_image": null,
+                        "initials": null
+                    })
+                    .to_string(),
+                ),
+                writer: std::sync::Arc::new(|_| Ok(())),
+            })
+        }));
+        assert!(child.try_promote_settings());
+        assert!(!child.session.javascript(), "inherited --javascript=on must not override saved false");
+        assert!(child.signature.is_none(), "deleted signature is cleared on promotion");
+        assert!(child.initials.is_none(), "deleted initials are cleared on promotion");
     }
 }

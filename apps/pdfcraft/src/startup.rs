@@ -838,6 +838,26 @@ mod tests {
         assert_eq!(app.views.len(), 1);
         assert_eq!(app.views[0].current, 1, "page 2 applied to earlier pending CLI file once unlocked");
 
+        // `good.pdf encrypted.pdf missing.pdf --page 2`: cancelling the middle password prompt
+        // preserves the fallback to `good.pdf` so `--page 2` still applies when `missing.pdf` fails.
+        let good = encrypted.with_extension("good.pdf");
+        std::fs::write(&good, &*two_page).unwrap();
+        let mut app = PdfCraftApp::new();
+        let good_str = good.to_str().unwrap().to_string();
+        let enc_str = encrypted.to_str().unwrap().to_string();
+        let missing = encrypted.with_extension("missing.pdf").to_string_lossy().into_owned();
+        let opts = vec![("page".into(), "2".into())];
+        open_files_with_options(&mut app, &egui::Context::default(), &[good_str, enc_str, missing], false, None, &opts, false);
+        assert_eq!(app.views.len(), 1, "good.pdf opened before password prompt");
+        app.submit_password(None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while app.views[0].current != 1 && std::time::Instant::now() < deadline {
+            app.poll_pending_opens();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(app.views[0].current, 1, "page 2 still falls back to good.pdf after cancelling locked.pdf");
+        std::fs::remove_file(good).unwrap();
+
         std::fs::remove_file(encrypted).unwrap();
     }
 

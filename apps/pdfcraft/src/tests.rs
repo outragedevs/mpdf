@@ -1122,10 +1122,13 @@ fn explicit_window_pos_isolates_eframe_storage_and_write_app_json_preserves_wind
     assert_eq!(updated.get("window").map(String::as_str), Some("(fullscreen:true)"));
     assert_eq!(updated.get("pdfcraft").map(String::as_str), Some(r#"{"javascript":false}"#));
 
-    // Corrupt `app.ron` is refused rather than overwritten.
+    // Corrupt `app.ron` is refused rather than overwritten, and direct reads report Unreadable
+    // (failing closed on JavaScript instead of pretending no settings file exists).
     std::fs::write(&app_ron, "not valid ron {{{").unwrap();
     assert!(super::write_app_json(&app_ron, r#"{"javascript":true}"#).is_err());
     assert_eq!(std::fs::read_to_string(&app_ron).unwrap(), "not valid ron {{{");
+    assert_eq!(super::saved_app_json_from(&app_ron), super::SavedAppJson::Unreadable);
+    assert_eq!(super::saved_app_json_from(&dir.join("absent.ron")), super::SavedAppJson::Missing);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

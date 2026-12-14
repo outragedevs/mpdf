@@ -557,19 +557,32 @@ impl PdfCraftApp {
 
     /// Saved signatures, stamps, actions and trusted certificates.
     fn restore_signature_prefs(&mut self, v: &serde_json::Value) {
+        let mut restored_sig = None;
         if let Ok(s) = serde_json::from_value::<Vec<Vec<[f32; 2]>>>(v["signature"].clone())
             && s.iter().all(|st| st.iter().all(|p| p.iter().all(|x| x.is_finite())))
         {
-            self.signature = Some(fill_sign::SavedSig::Drawn(s));
+            restored_sig = Some(fill_sign::SavedSig::Drawn(s));
         }
         if let Some(t) = v["signature_text"].as_str().filter(|t| !t.trim().is_empty()) {
-            self.signature = Some(fill_sign::SavedSig::Typed(t.to_string()));
+            restored_sig = Some(fill_sign::SavedSig::Typed(t.to_string()));
         }
         if let Ok(s @ fill_sign::SavedSig::Image(_)) = serde_json::from_value::<fill_sign::SavedSig>(v["signature_image"].clone()) {
-            self.signature = Some(s);
+            restored_sig = Some(s);
+        }
+        if restored_sig.is_some()
+            || (v.get("signature").is_some_and(serde_json::Value::is_null)
+                && v.get("signature_text").is_none_or(serde_json::Value::is_null)
+                && v.get("signature_image").is_none_or(serde_json::Value::is_null))
+        {
+            self.signature = restored_sig;
+            self.saved_signature_previews[0] = None;
         }
         if let Ok(i) = serde_json::from_value::<fill_sign::SavedSig>(v["initials"].clone()) {
             self.initials = Some(i);
+            self.saved_signature_previews[1] = None;
+        } else if v.get("initials").is_some_and(serde_json::Value::is_null) {
+            self.initials = None;
+            self.saved_signature_previews[1] = None;
         }
         // An unreadable choice (a damaged image) falls back to the name.
         self.sign_graphic = serde_json::from_value(v["sign_graphic"].clone()).unwrap_or_default();

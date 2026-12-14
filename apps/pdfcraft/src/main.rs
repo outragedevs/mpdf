@@ -717,27 +717,53 @@ fn start_diagnostics(logger: &logging::AppLogger, logs: Option<&std::path::Path>
 /// against unbounded reads from a corrupt or non-regular file.
 const MAX_SETTINGS_BYTES: u64 = 256 * 1024 * 1024;
 
-/// The app's saved JSON string in `app.ron`, read directly when a secondary window runs without
-/// writable eframe persistence so it still inherits theme, language, layout and stamps.
-fn saved_app_json_from(path: &std::path::Path) -> Option<String> {
-    use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
-    let mut text = String::new();
-    file.take(MAX_SETTINGS_BYTES.saturating_add(1)).read_to_string(&mut text).ok()?;
-    if text.len() as u64 > MAX_SETTINGS_BYTES {
-        return None;
-    }
-    app_json_in(&text)
+/// Outcome of reading the `"pdfcraft"` JSON entry from `app.ron` directly.
+#[derive(Debug, PartialEq, Eq)]
+enum SavedAppJson {
+    Found(String),
+    Missing,
+    Unreadable,
 }
 
-fn saved_app_json() -> Option<String> {
-    saved_app_json_from(&settings_dir()?.join("app.ron"))
+/// Read the app's saved JSON string in `app.ron`, retrying briefly if another GPU window is mid-write
+/// (eframe truncates `app.ron` in place while saving).
+fn saved_app_json_from(path: &std::path::Path) -> SavedAppJson {
+    use std::io::Read;
+    const ATTEMPTS: u32 = 4;
+    const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+    for attempt in 0..ATTEMPTS {
+        match std::fs::File::open(path) {
+            Ok(file) => {
+                let mut text = String::new();
+                if file.take(MAX_SETTINGS_BYTES.saturating_add(1)).read_to_string(&mut text).is_ok()
+                    && text.len() as u64 <= MAX_SETTINGS_BYTES
+                    && let Some(json) = app_json_in(&text)
+                {
+                    return SavedAppJson::Found(json);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SavedAppJson::Missing,
+            Err(_) => {}
+        }
+        if attempt + 1 < ATTEMPTS {
+            std::thread::sleep(RETRY_PAUSE);
+        }
+    }
+    SavedAppJson::Unreadable
+}
+
+fn saved_app_json() -> SavedAppJson {
+    let Some(dir) = settings_dir() else { return SavedAppJson::Missing };
+    saved_app_json_from(&dir.join("app.ron"))
 }
 
 /// The app's saved settings, read before eframe opens them (which is after the renderer
 /// started). `None` when there are none or they can't be read; eframe logs that itself.
 fn saved_settings() -> Option<serde_json::Value> {
-    saved_app_json().and_then(|json| serde_json::from_str(&json).ok())
+    match saved_app_json() {
+        SavedAppJson::Found(json) => serde_json::from_str(&json).ok(),
+        SavedAppJson::Missing | SavedAppJson::Unreadable => None,
+    }
 }
 
 /// The app's JSON string in the text of `app.ron`: eframe's RON map from key to string, where they
@@ -945,6 +971,74 @@ fn set_taskbar_icon(window: &winit::window::Window) {
     }
 }
 
+/// Restore persisted settings (falling back to a direct read of `app.ron` when eframe storage is
+/// isolated), apply any `--javascript=on|off` override, and wire read-only promotion / atomic
+/// settings saving as needed.
+fn configure_startup_settings(
+    app: &mut PdfCraftApp,
+    storage: Option<&dyn eframe::Storage>,
+    read_only_settings: bool,
+    window_pos: Option<egui::Pos2>,
+    javascript: Option<bool>,
+    software: bool,
+    settings_owner: std::sync::Arc<std::sync::Mutex<Option<SettingsOwnerLock>>>,
+) {
+    let mut unreadable_settings = false;
+    let stored_json = storage.and_then(|s| s.get_string("pdfcraft").or_else(|| s.get_string(LEGACY_STORAGE_KEY))).or_else(|| {
+        if !(read_only_settings || window_pos.is_some()) {
+            return None;
+        }
+        match saved_app_json() {
+            SavedAppJson::Found(json) => Some(json),
+            SavedAppJson::Missing => None,
+            SavedAppJson::Unreadable => {
+                unreadable_settings = true;
+                None
+            }
+        }
+    });
+    if let Some(json) = stored_json {
+        app.restore(&json);
+    } else if unreadable_settings && javascript.is_none() {
+        // `app.ron` exists on disk but could not be parsed (e.g. corrupt or truncated); fail
+        // closed on JavaScript so XFA opening scripts do not run when the saved choice may be off.
+        log::warn!("settings file could not be read on startup; keeping JavaScript disabled for safety");
+        app.session.set_javascript(false);
+    }
+    // Apply any explicit `--javascript=on|off` forwarded from a parent window before any
+    // startup document (including XFA forms) opens, and retain it across settings promotion.
+    app.javascript_override = javascript;
+    if let Some(js) = javascript {
+        app.session.set_javascript(js);
+    }
+    app.read_only_settings = read_only_settings;
+    if read_only_settings && let Some(dir) = settings_dir() {
+        let owner_slot = std::sync::Arc::clone(&settings_owner);
+        app.settings_promoter = Some(std::sync::Arc::new(move || {
+            let Ok(Some(lock)) = try_claim_settings_owner(&dir) else { return None };
+            *owner_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lock);
+            let app_ron = dir.join("app.ron");
+            let saved_json = match saved_app_json_from(&app_ron) {
+                SavedAppJson::Found(json) => Some(json),
+                SavedAppJson::Missing | SavedAppJson::Unreadable => None,
+            };
+            let writer: pdfcraft_ui_egui::SettingsWriter =
+                std::sync::Arc::new(move |json| write_app_json(&app_ron, json).map_err(|e| format!("{}: {e}", app_ron.display())));
+            Some(pdfcraft_ui_egui::PromotedSettings { saved_json, writer })
+        }));
+    }
+    if !software {
+        if !read_only_settings
+            && window_pos.is_some()
+            && let Some(app_ron) = settings_dir().map(|d| d.join("app.ron"))
+        {
+            app.settings_writer =
+                Some(std::sync::Arc::new(move |json| write_app_json(&app_ron, json).map_err(|e| format!("{}: {e}", app_ron.display()))));
+        }
+        app.initial_window_pos = window_pos;
+    }
+}
+
 /// Build the [`eframe::AppCreator`] closure that initializes [`PdfCraftApp`] once the window and renderer are ready.
 fn app_creator<'a>(
     launch: Launch,
@@ -997,42 +1091,7 @@ fn app_creator<'a>(
         }
         // The system's reopen-windows choice (macOS) starts the preference; a saved choice replaces it.
         app.reopen_last_session = reopen::system_default();
-        if let Some(json) = cc
-            .storage
-            .and_then(|s| s.get_string("pdfcraft").or_else(|| s.get_string(LEGACY_STORAGE_KEY)))
-            .or_else(|| (read_only_settings || window_pos.is_some()).then(saved_app_json).flatten())
-        {
-            app.restore(&json);
-        }
-        // Apply any explicit `--javascript=on|off` forwarded from a parent window before any
-        // startup document (including XFA forms) opens, and retain it across settings promotion.
-        app.javascript_override = javascript;
-        if let Some(js) = javascript {
-            app.session.set_javascript(js);
-        }
-        app.read_only_settings = read_only_settings;
-        if read_only_settings && let Some(dir) = settings_dir() {
-            let owner_slot = std::sync::Arc::clone(&settings_owner);
-            app.settings_promoter = Some(std::sync::Arc::new(move || {
-                let Ok(Some(lock)) = try_claim_settings_owner(&dir) else { return None };
-                *owner_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lock);
-                let app_ron = dir.join("app.ron");
-                let saved_json = saved_app_json_from(&app_ron);
-                let writer: pdfcraft_ui_egui::SettingsWriter =
-                    std::sync::Arc::new(move |json| write_app_json(&app_ron, json).map_err(|e| format!("{}: {e}", app_ron.display())));
-                Some(pdfcraft_ui_egui::PromotedSettings { saved_json, writer })
-            }));
-        }
-        if software.is_none() {
-            if !read_only_settings
-                && window_pos.is_some()
-                && let Some(app_ron) = settings_dir().map(|d| d.join("app.ron"))
-            {
-                app.settings_writer =
-                    Some(std::sync::Arc::new(move |json| write_app_json(&app_ron, json).map_err(|e| format!("{}: {e}", app_ron.display()))));
-            }
-            app.initial_window_pos = window_pos;
-        }
+        configure_startup_settings(&mut app, cc.storage, read_only_settings, window_pos, javascript, software.is_some(), settings_owner);
         app.window_state = pdfcraft_ui_egui::window_state::WindowState::started_with(cc.storage);
         app.integrated_titlebar = integrated;
         // Windows' Animation effects setting, which Preferences ▸ Animation effects follows unless

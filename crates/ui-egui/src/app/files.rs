@@ -320,9 +320,10 @@ impl PdfCraftApp {
     /// apply all view and UI options to that tab; otherwise apply only non-document UI options
     /// (such as `--dialog preferences` or `--home on`) without altering restored session tabs.
     pub fn apply_failed_launch_options(&mut self, options: &[(String, String)]) {
+        // An earlier open with no launch options of its own (e.g. cancelling a password prompt
+        // before the final CLI file runs) must not discard the fallback target owned by the
+        // request that carries the launch options.
         if options.is_empty() {
-            self.launch_fallback_doc = None;
-            self.launch_fallback_pending = false;
             return;
         }
         if self.launch_fallback_pending && self.attach_fallback_launch_options(options.to_vec()) {
