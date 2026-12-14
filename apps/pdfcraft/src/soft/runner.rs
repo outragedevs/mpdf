@@ -90,6 +90,9 @@ const MEMORY_KEY: &str = "egui";
 /// offers, so pages are cut into tiles the same way as on a GPU.
 const MAX_TEXTURE_SIDE: usize = 16384;
 
+/// Host hook run once the software runner's winit window exists, before the app is created.
+pub(crate) type WindowCreatedCallback<'a> = Box<dyn FnOnce(&Arc<Window>) + 'a>;
+
 /// What the window is made from.
 pub(crate) struct Setup<'a> {
     pub viewport: ViewportBuilder,
@@ -106,7 +109,7 @@ pub(crate) struct Setup<'a> {
     pub max_fps: Option<u32>,
     pub app_creator: eframe::AppCreator<'a>,
     /// Called with the window before the app is created (the taskbar icon and monitor DPI hook).
-    pub window_created: Box<dyn FnOnce(&Arc<Window>) + 'a>,
+    pub window_created: WindowCreatedCallback<'a>,
     /// The fault the painter has on purpose, to try the fallback and the recovery.
     pub fault: Fault,
     /// Whether the session was shown remotely when `frame_interval` was chosen: the value later

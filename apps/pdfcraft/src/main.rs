@@ -548,6 +548,11 @@ fn renderer_choice(value: Option<&str>) -> RendererChoice {
     }
 }
 
+/// What [`run_in_software`] returns when the window was lost and must relaunch on wgpu:
+/// `(reason, restart_files_name, javascript_override)`.
+#[cfg(windows)]
+type SoftwareRelaunch = (String, Option<String>, Option<bool>);
+
 /// Run the window with the CPU painter, on an event loop that eframe's wgpu path takes over when
 /// the painter can't start on the window (Windows allows one event loop per process). OpenGL is
 /// not tried after that. `Some` when the window was lost and the program should start again on
@@ -559,7 +564,7 @@ fn run_in_software(
     instance: Option<&single_instance::Server>,
     machine: &machine::Machine,
     settings_owner: std::sync::Arc<std::sync::Mutex<Option<SettingsOwnerLock>>>,
-) -> eframe::Result<Option<(String, Option<String>, Option<bool>)>> {
+) -> eframe::Result<Option<SoftwareRelaunch>> {
     use winit::platform::run_on_demand::EventLoopExtRunOnDemand as _;
     let name = pdfcraft_ui_egui::i18n::product_name();
     let mut event_loop = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build()?;

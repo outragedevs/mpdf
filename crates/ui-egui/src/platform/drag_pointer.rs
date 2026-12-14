@@ -116,6 +116,7 @@ pub(crate) fn step_lost_tab_drag(
     raw: &mut egui::RawInput,
     state: &mut TabDragRecovery,
     any_touches: bool,
+    window: egui::Rect,
     last_pos: Option<egui::Pos2>,
     button_down: impl FnOnce() -> Option<bool>,
     system_pos: impl FnOnce() -> Option<egui::Pos2>,
@@ -133,14 +134,14 @@ pub(crate) fn step_lost_tab_drag(
             egui::Event::PointerGone => {
                 state.pointer_gone = true;
             }
-            egui::Event::PointerMoved(_) => {
+            egui::Event::PointerMoved(pos) if window.is_positive() && window.contains(*pos) => {
                 state.pointer_gone = false;
             }
             egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. } => {
                 has_release = true;
                 state.pointer_gone = false;
             }
-            egui::Event::PointerButton { .. } => {
+            egui::Event::PointerButton { pos, .. } if window.is_positive() && window.contains(*pos) => {
                 state.pointer_gone = false;
             }
             _ => {}
@@ -174,8 +175,9 @@ pub(crate) fn finish_lost_tab_drag(ctx: &egui::Context, raw: &mut egui::RawInput
         return;
     }
     let any_touches = ctx.input(|i| i.any_touches());
+    let window = ctx.content_rect();
     let last_pos = ctx.pointer_latest_pos();
-    let synthesized = step_lost_tab_drag(raw, &mut state, any_touches, last_pos, primary_button_down, || in_window(ctx));
+    let synthesized = step_lost_tab_drag(raw, &mut state, any_touches, window, last_pos, primary_button_down, || in_window(ctx));
     ctx.data_mut(|d| {
         if synthesized {
             d.remove::<TabDragRecovery>(tab_drag_recovery_id());
@@ -408,22 +410,26 @@ mod tests {
 
     #[test]
     fn lost_tab_drag_release_only_fires_for_physical_mouse_after_cursor_left() {
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
         let outside = egui::pos2(1500.0, 200.0);
 
         // 1. Physical mouse drag: before CursorLeft (PointerGone), never synthesize even if
         //    button_down reports false.
         let mut mouse = TabDragRecovery { active_places: 1, mouse_held: true, pointer_gone: false };
         let mut raw_inside = egui::RawInput::default();
-        assert!(!step_lost_tab_drag(&mut raw_inside, &mut mouse, false, Some(egui::pos2(100.0, 20.0)), || Some(false), || Some(outside)));
+        assert!(!step_lost_tab_drag(&mut raw_inside, &mut mouse, false, window, Some(egui::pos2(100.0, 20.0)), || Some(false), || Some(outside)));
         assert!(raw_inside.events.is_empty());
 
-        // 2. After PointerGone, button up synthesizes PointerMoved + Primary release at cursor.
-        let mut raw_gone = egui::RawInput { events: vec![egui::Event::PointerGone], ..Default::default() };
-        assert!(step_lost_tab_drag(&mut raw_gone, &mut mouse, false, Some(egui::pos2(100.0, 20.0)), || Some(false), || Some(outside)));
+        // 2. After PointerGone — even if Windows delivers a trailing PointerMoved outside the
+        //    window — button up still synthesizes PointerMoved + Primary release at cursor.
+        let mut raw_gone =
+            egui::RawInput { events: vec![egui::Event::PointerGone, egui::Event::PointerMoved(egui::pos2(1400.0, 200.0))], ..Default::default() };
+        assert!(step_lost_tab_drag(&mut raw_gone, &mut mouse, false, window, Some(egui::pos2(100.0, 20.0)), || Some(false), || Some(outside)));
         assert_eq!(
             raw_gone.events,
             vec![
                 egui::Event::PointerGone,
+                egui::Event::PointerMoved(egui::pos2(1400.0, 200.0)),
                 egui::Event::PointerMoved(outside),
                 egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
             ]
@@ -433,7 +439,7 @@ mod tests {
         //    even after PointerGone when the physical mouse button is up.
         let mut touch = TabDragRecovery { active_places: 1, mouse_held: false, pointer_gone: false };
         let mut raw_touch = egui::RawInput { events: vec![egui::Event::PointerGone], ..Default::default() };
-        assert!(!step_lost_tab_drag(&mut raw_touch, &mut touch, true, Some(outside), || Some(false), || Some(outside)));
+        assert!(!step_lost_tab_drag(&mut raw_touch, &mut touch, true, window, Some(outside), || Some(false), || Some(outside)));
         assert_eq!(raw_touch.events, vec![egui::Event::PointerGone]);
 
         let mut mouse_then_touch = TabDragRecovery { active_places: 1, mouse_held: true, pointer_gone: true };
@@ -447,13 +453,13 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert!(!step_lost_tab_drag(&mut raw_touch_event, &mut mouse_then_touch, false, Some(outside), || Some(false), || Some(outside)));
+        assert!(!step_lost_tab_drag(&mut raw_touch_event, &mut mouse_then_touch, false, window, Some(outside), || Some(false), || Some(outside)));
         assert!(!mouse_then_touch.mouse_held, "touch input disarms physical-mouse fallback");
 
-        // 4. Re-entering the window (PointerMoved after PointerGone) clears pointer_gone.
+        // 4. Re-entering the window (PointerMoved inside `window` after PointerGone) clears pointer_gone.
         let mut reentered = TabDragRecovery { active_places: 1, mouse_held: true, pointer_gone: true };
         let mut raw_back = egui::RawInput { events: vec![egui::Event::PointerMoved(egui::pos2(50.0, 50.0))], ..Default::default() };
-        assert!(!step_lost_tab_drag(&mut raw_back, &mut reentered, false, Some(outside), || Some(false), || Some(outside)));
+        assert!(!step_lost_tab_drag(&mut raw_back, &mut reentered, false, window, Some(outside), || Some(false), || Some(outside)));
         assert!(!reentered.pointer_gone);
     }
 }

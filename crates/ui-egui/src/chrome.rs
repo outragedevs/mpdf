@@ -462,6 +462,25 @@ fn paint_tear_off_hint(ui: &egui::Ui, window: Rect, pos: egui::Pos2, can_detach:
     );
 }
 
+/// Position of the primary pointer button release in this frame, if one occurred.
+///
+/// Reading the release event directly both distinguishes a genuine drop (mouse-up, touch end, or
+/// synthetic lost-release recovery) from a cancelled `drag_stopped()` (e.g. Escape consumed by an
+/// active tool before `tab_drag` runs) and keeps a later `PointerMoved` in the same frame from
+/// overriding where the user actually released the button.
+fn primary_release_pos(ctx: &egui::Context) -> Option<egui::Pos2> {
+    ctx.input(|i| {
+        i.events.iter().rev().find_map(|event| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. }
+                if pos.x.is_finite() && pos.y.is_finite() =>
+            {
+                Some(*pos)
+            }
+            _ => None,
+        })
+    })
+}
+
 /// A tab of `place`'s strip (its tabs `slots`) being dragged (`dragged`: its index, and whether it
 /// was let go this frame). It moves the tab along the strip (#1537): a line marks the gap it will
 /// land in, and letting go drops it there. Over the right half of a page area that isn't split, or
@@ -501,14 +520,14 @@ fn tab_drag(
     if cancelled {
         return None;
     }
-    // Prefer egui's live interaction pointer (exact in captured drags and headless tests); fall
-    // back to the OS cursor query when the pointer has left the window (`PointerGone`), then to
-    // the last known pointer position.
-    let pos = ui
-        .ctx()
-        .input(|i| i.pointer.interact_pos())
-        .or_else(|| crate::drag_pointer::in_window(ui.ctx()))
-        .or_else(|| ui.ctx().pointer_latest_pos())?;
+    // On drop, commit only when an actual (or synthesized) primary release occurred and use that
+    // release event's coordinates so neither a cancelled `drag_stopped()` (e.g. Escape consumed by
+    // an active tool) nor a post-release `PointerMoved` in the same frame can trigger a tear-off.
+    let pos = if released {
+        primary_release_pos(ui.ctx())?
+    } else {
+        ui.ctx().input(|i| i.pointer.interact_pos()).or_else(|| crate::drag_pointer::in_window(ui.ctx())).or_else(|| ui.ctx().pointer_latest_pos())?
+    };
     let window = ui.ctx().content_rect();
     // While dragging outside the window (including inside the edge deadzone), keep polling at
     // ~30 fps so out-of-window cursor moves and lost releases after `CursorLeft` are seen promptly.
