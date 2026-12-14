@@ -188,12 +188,23 @@ impl PdfCraftApp {
 
     fn run_file_command(&mut self, id: &str, active: Option<usize>) -> Option<bool> {
         match id {
+            "file.new_window" => {
+                self.open_new_window(crate::new_window::NewWindowRequest::default());
+            }
+            "file.open_in_new_window" => {
+                if let Some(i) = active {
+                    self.open_tab_in_new_window(i, None);
+                }
+            }
             "file.open" => self.open_dialog(),
             "file.open_recent" => match self.recent.first().map(|r| r.path.clone()) {
                 // The palette runs commands without a submenu: open the most recent file.
                 Some(p) => self.open_recent(&p),
                 None => self.notify_tr("No recent files"),
             },
+            "file.clear_recent" if self.read_only_settings => {
+                self.notify_tr("Recent files can only be cleared in the primary PdfCraft window.");
+            }
             "file.clear_recent" if self.recent.is_empty() => self.notify_tr("No recent files"),
             "file.clear_recent" => self.recent.clear(),
             "file.pin_folder" => self.pin_folder_dialog(),
@@ -712,6 +723,9 @@ impl PdfCraftApp {
                     "Click on the page to add a {tool}, or drag to set its size",
                     &[("tool", &crate::i18n::in_sentence(tl!(tool.label())))],
                 );
+            }
+            "sign.fill.signature.remove" | "sign.fill.initials.remove" if self.read_only_settings => {
+                self.notify_tr("Saved signatures can only be changed in the primary PdfCraft window.");
             }
             "sign.fill.signature.remove" => self.signature = None,
             "sign.fill.initials.remove" => self.initials = None,

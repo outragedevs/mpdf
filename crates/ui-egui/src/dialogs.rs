@@ -1405,6 +1405,14 @@ fn dialog_print(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> 
 /// `Dialog::Signature` content. Returns `false` when it has its own buttons and no footer is wanted.
 fn dialog_signature(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> bool {
     let t = Tokens::get(ui.ctx());
+    if app.read_only_settings {
+        ui.label(
+            egui::RichText::new(tl!("This secondary window uses read-only settings. A signature created here is for this window only."))
+                .small()
+                .color(t.text_muted),
+        );
+        ui.add_space(6.0);
+    }
     let (go, cancel, browse) =
         crate::fill_sign::signature_pad(ui, &t, &mut app.signature_draft, &mut app.signature_preview, &mut app.signature_photo);
     req.apply = go;
@@ -1430,9 +1438,24 @@ fn dialog_signature(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending)
 
 /// `Dialog::Preferences` content. Returns `false` when it has its own buttons and no footer is wanted.
 fn dialog_preferences(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> bool {
+    app.try_promote_settings();
     ui.set_width(610.0);
     let t = Tokens::get(ui.ctx());
     preferences::preferences_header(ui, &t);
+    if app.read_only_settings {
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(tl!("This secondary window uses read-only settings. Change preferences in the primary PdfCraft window."))
+                .small()
+                .color(t.text_muted),
+        );
+        ui.add_space(4.0);
+        let mut js = app.session.javascript();
+        if ui.add(widgets::checkbox(&mut js, tl!("Enable Acrobat JavaScript (this window only)"))).changed() {
+            app.session.set_javascript(js);
+            app.javascript_override = if js { None } else { Some(false) };
+        }
+    }
     ui.add_space(10.0);
     // The settings outgrow a short window: scroll them rather than run off the screen.
     // The OK row stays below the scroll, in reach however far the settings are scrolled.
@@ -1443,7 +1466,9 @@ fn dialog_preferences(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pendin
     // (which only applies when the settings overflow it) opens the dialog at full size.
     // A scrollbar of its own: the floating one lies over the right edge of the theme
     // cards and other full-width rows (#3557).
-    preferences_scroll(ui, max, |ui| preferences::preferences_body(ui, app, &t));
+    preferences_scroll(ui, max, |ui| {
+        ui.add_enabled_ui(!app.read_only_settings, |ui| preferences::preferences_body(ui, app, &t));
+    });
     req.close = preferences::preferences_buttons(ui);
     false
 }

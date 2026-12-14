@@ -75,7 +75,7 @@ pub use editing::download_mime_type;
 pub const MIN_WINDOW_SIZE: [f32; 2] = [480.0, 520.0];
 pub use editing::{CloseRequest, SaveTarget};
 pub use files::{ExtractDraft, FilePurpose, FileRequest, RotateDraft, SplitDraft, SplitMode, SplitPlan};
-pub use recovery::{AUTOSAVE_SECS, RecoveryMeta, RecoveryStore};
+pub use recovery::{AUTOSAVE_SECS, OpenAckState, RecoveryMeta, RecoveryStore};
 use theme::{ThemeKind, ThemePreference};
 
 mod app;
@@ -140,6 +140,7 @@ pub use platform::file_watch;
 #[cfg(target_os = "macos")]
 use platform::macos_association;
 pub use platform::motion;
+pub use platform::new_window;
 use platform::open_worker;
 pub use platform::perf;
 use platform::pickers;
@@ -247,6 +248,7 @@ struct PendingOpen {
     then: Option<&'static str>,
     display_override: Option<(canvas::PageLayout, bool)>,
     launch_options: Vec<(String, String)>,
+    open_ack: Option<(RecoveryStore, String)>,
     /// A reply taken from `receiver` and kept back for later (a password prompt waiting for an
     /// earlier file's password retry).
     ready: Option<open_worker::ResultKind>,
@@ -259,6 +261,7 @@ struct DeferredOpen {
     then: Option<&'static str>,
     display_override: Option<(canvas::PageLayout, bool)>,
     launch_options: Vec<(String, String)>,
+    open_ack: Option<(RecoveryStore, String)>,
 }
 
 struct PendingDocThen {
@@ -306,6 +309,24 @@ impl Redactions {
         self.undone_after_save > 0 || self.saved_cut_off
     }
 }
+
+/// Writer invoked by `PdfCraftApp::save` when eframe's own `FileStorage` is isolated from `app.ron`
+/// (e.g. `--window-pos` skips restoring window geometry, or a secondary window promoted itself to
+/// settings owner after the primary closed).
+pub type SettingsWriter = std::sync::Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
+/// Result returned when a read-only secondary window acquires `settings.lock` after the previous
+/// primary window exits.
+pub struct PromotedSettings {
+    /// Latest `"pdfcraft"` JSON read from `app.ron`, applied before enabling writes so changes
+    /// saved by the previous primary window are never clobbered.
+    pub saved_json: Option<String>,
+    /// Writer persisting `"pdfcraft"` into `app.ron` (preserving `"window"` / `"egui"`).
+    pub writer: SettingsWriter,
+}
+
+/// Callback invoked by a read-only secondary window to probe and claim `settings.lock`.
+pub type SettingsPromoter = std::sync::Arc<dyn Fn() -> Option<PromotedSettings> + Send + Sync>;
 
 pub struct PdfCraftApp {
     /// Split view (`panes`); which pane shows each tab is its view's.
@@ -486,6 +507,9 @@ pub struct PdfCraftApp {
     /// The files open when PdfCraft last closed, read from the settings for
     /// [`PdfCraftApp::reopen_last_files`].
     pub last_session: last_session::LastSession,
+    /// When started as a standalone `--new-window` that intentionally skipped restoring the
+    /// previous session, keep `last_session` intact when persisting instead of overwriting it.
+    pub preserve_last_session: bool,
     /// Quitting closes unsaved tabs one by one: what was open when the quit began.
     quit_session: Option<last_session::LastSession>,
     /// Preferences: reload a document when its file changes on disk (#431).
@@ -572,6 +596,40 @@ pub struct PdfCraftApp {
     pub failed_inbox: FailedInbox,
     /// Requests from the operating system, polled every frame (macOS Apple events).
     pub os_events: Option<OsEventsFn>,
+    /// Spawns a new independent window (the desktop app sets it; tests inject a mock).
+    pub new_window_launcher: Option<new_window::NewWindowLauncher>,
+    /// Secondary windows (`--new-window`) inherit settings on startup without writing back over
+    /// the primary window's `app.ron` or session list.
+    pub read_only_settings: bool,
+    /// Optional writer used when `eframe`'s storage path is isolated (e.g. `--window-pos` skips
+    /// restoring persisted window geometry) while this window still owns `app.ron`.
+    pub settings_writer: Option<SettingsWriter>,
+    /// Optional promoter allowing a read-only secondary window to acquire `settings.lock` and
+    /// reload the latest `app.ron` once the primary window closes.
+    pub settings_promoter: Option<SettingsPromoter>,
+    /// Last time this read-only window checked whether `settings.lock` became free.
+    last_settings_probe: Option<std::time::Instant>,
+    /// Last document opened earlier in this startup's CLI file list, used as fallback target for
+    /// view options (`--page`, `--zoom`, …) when the final CLI file fails to open.
+    pub launch_fallback_doc: Option<DocId>,
+    /// Whether an earlier file in this startup's CLI file list is still pending (password prompt
+    /// or background worker) and may become the fallback target if the final CLI file fails.
+    pub launch_fallback_pending: bool,
+    /// Explicit `--javascript=on|off` passed at launch, preserved across settings promotion so
+    /// reloading `app.ron` from an exiting primary window never silently re-enables scripts.
+    pub javascript_override: Option<bool>,
+    /// Files opened locally in this window while it was read-only, merged onto `recent` if this
+    /// window later promotes to settings owner so they are not lost when `app.ron` is reloaded.
+    pub(crate) local_recent_opens: Vec<RecentFile>,
+    /// Explicit starting window position (`--window-pos`) to apply once on the first frame for
+    /// backends whose persisted window geometry may otherwise override `ViewportBuilder::position`.
+    pub initial_window_pos: Option<egui::Pos2>,
+    /// Tabs moved to a newly spawned window, waiting for that child process to confirm the file
+    /// opened before closing the source tab here.
+    pub(crate) pending_window_moves: Vec<tab_context::PendingWindowMove>,
+    /// One-shot confirmation marker (`--open-ack`) waiting to be attached to this child window's
+    /// startup target document open request.
+    pub(crate) startup_open_ack: Option<(RecoveryStore, String)>,
     /// A pending "save changes?" question (closing a dirty tab or quitting).
     pub close_request: Option<CloseRequest>,
     /// The button of the "save changes?" question the keyboard has chosen; Save when it opens.

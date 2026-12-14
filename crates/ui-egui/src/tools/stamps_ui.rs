@@ -251,7 +251,10 @@ pub(crate) fn palette_section(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Toke
                 }
             }
             resp.context_menu(|ui| {
-                if ui.button(tl!("Delete stamp")).clicked() {
+                let delete = ui
+                    .add_enabled(!app.read_only_settings, egui::Button::new(tl!("Delete stamp")))
+                    .on_disabled_hover_text(tl!("Custom stamps can only be changed in the primary PdfCraft window."));
+                if delete.clicked() {
                     remove = Some(i);
                     ui.close();
                 }
@@ -261,12 +264,19 @@ pub(crate) fn palette_section(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Toke
     if notice {
         app.notify_tr(UNAVAILABLE_STAMP);
     }
-    if let Some(i) = remove {
+    if let Some(i) = remove
+        && !app.read_only_settings
+    {
         app.custom_stamps.remove(i);
         app.quick_tool = QuickTool::Select;
     }
     ui.add_space(4.0);
-    if widgets::pill_button(ui, tl!("Create custom stamp…"), false).on_hover_text(tl!("From a PDF page or an image")).clicked() {
+    let create = ui.add_enabled_ui(!app.read_only_settings, |ui| widgets::pill_button(ui, tl!("Create custom stamp…"), false)).inner;
+    if create
+        .on_hover_text(tl!("From a PDF page or an image"))
+        .on_disabled_hover_text(tl!("Custom stamps can only be changed in the primary PdfCraft window."))
+        .clicked()
+    {
         app.pick_stamp_file();
     }
 }
@@ -274,6 +284,10 @@ pub(crate) fn palette_section(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Toke
 impl PdfCraftApp {
     /// Create ▸ choose a PDF or an image for a new custom stamp.
     pub(crate) fn pick_stamp_file(&mut self) {
+        if self.read_only_settings {
+            self.notify_tr("Custom stamps can only be changed in the primary PdfCraft window.");
+            return;
+        }
         let read = |app: &mut Self, path: std::path::PathBuf| match std::fs::read(&path) {
             Ok(bytes) => {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -295,6 +309,10 @@ impl PdfCraftApp {
 
     /// Open the Create Custom Stamp dialog for a file.
     pub fn start_custom_stamp(&mut self, file: String, bytes: Vec<u8>) {
+        if self.read_only_settings {
+            self.notify_tr("Custom stamps can only be changed in the primary PdfCraft window.");
+            return;
+        }
         if bytes.len() > MAX_STAMP_BYTES {
             self.notify_fmt("{file} is too large for a stamp (at most {n} MB)", &[("file", &file), ("n", &(MAX_STAMP_BYTES >> 20).to_string())]);
             return;
@@ -311,6 +329,11 @@ impl PdfCraftApp {
 
     /// Save the dialog's stamp in the library and choose it.
     pub(crate) fn save_custom_stamp(&mut self) {
+        if self.read_only_settings {
+            self.stamp_draft = Default::default();
+            self.notify_tr("Custom stamps can only be changed in the primary PdfCraft window.");
+            return;
+        }
         let d = std::mem::take(&mut self.stamp_draft);
         let line = d.dynamic.then(|| d.line.trim().to_string()).filter(|l| !l.is_empty());
         let mut stamp = CustomStamp {
@@ -379,5 +402,13 @@ mod tests {
         app.stamp_draft = StampDraft { file: "a.png".into(), data: Arc::new(b"\x89PNG\r\n\x1a\n".to_vec()), ..StampDraft::default() };
         app.save_custom_stamp();
         assert!(app.custom_stamps[0].is_classified() && !app.custom_stamps[0].unavailable());
+
+        // Read-only secondary windows block adding custom stamps and inform the user instead of
+        // silently discarding them on exit.
+        app.read_only_settings = true;
+        app.start_custom_stamp("b.png".into(), b"\x89PNG\r\n\x1a\n".to_vec());
+        assert!(app.dialog.is_none());
+        assert_eq!(app.custom_stamps.len(), 1);
+        assert!(app.toast.is_some());
     }
 }

@@ -69,7 +69,7 @@ fn machine_remote_no_gpu() -> super::machine::Machine {
 #[test]
 fn a_relaunch_forces_wgpu_and_never_restarts_again() {
     use std::path::Path;
-    let c = super::relaunch_command(Path::new("mpdf.exe"), None, None);
+    let c = super::relaunch_command(Path::new("mpdf.exe"), None, None, false, None);
     assert_eq!(env_of(&c, "PDFCRAFT_RENDERER"), Some("wgpu"));
     assert!(!super::draws_in_software(super::renderer_choice(Some("wgpu")), &machine_remote_no_gpu()));
 }
@@ -80,11 +80,19 @@ fn a_relaunch_forces_wgpu_and_never_restarts_again() {
 fn a_relaunch_runs_this_program_with_the_rest_of_its_environment() {
     use std::path::Path;
     let exe = Path::new(r"C:\Program Files\mPDF\mpdf.exe");
-    let c = super::relaunch_command(exe, None, None);
+    let c = super::relaunch_command(exe, None, None, false, None);
     assert_eq!(c.get_program(), exe.as_os_str());
-    assert_eq!(args_of(&c), ["--new-window"]);
+    assert_eq!(args_of(&c), ["--new-window", "--relaunch-primary"]);
     assert_eq!(c.get_envs().count(), 1);
     assert_eq!(c.get_current_dir(), None, "the working folder is inherited too");
+    // A restarting secondary window omits `--relaunch-primary` even with a restart list and
+    // preserves an explicit `--javascript=off` flag so disabled scripts never re-enable.
+    let sec = super::relaunch_command(exe, Some("open-after-restart-1-2-3.list"), None, true, Some(false));
+    assert_eq!(args_of(&sec), ["--new-window", "--javascript=off", "--restart-files", "open-after-restart-1-2-3.list"]);
+    let parsed_primary = super::startup::Arguments::parse(args_of(&c).into_iter().map(str::to_owned));
+    assert!(parsed_primary.new_window && parsed_primary.relaunch_primary);
+    let parsed_secondary = super::startup::Arguments::parse(args_of(&sec).into_iter().map(str::to_owned));
+    assert!(parsed_secondary.new_window && !parsed_secondary.relaunch_primary && parsed_secondary.javascript == Some(false));
 }
 
 /// Launched with `--control`, the relaunch keeps the control channel on, at the same file: the
@@ -93,8 +101,8 @@ fn a_relaunch_runs_this_program_with_the_rest_of_its_environment() {
 fn a_relaunch_keeps_the_control_channel_asked_for() {
     use std::path::Path;
     let file = r"C:\Users\me\.pdfcraft-control.json";
-    let c = super::relaunch_command(Path::new("mpdf.exe"), None, Some(file));
-    assert_eq!(args_of(&c), ["--new-window", "--control", file]);
+    let c = super::relaunch_command(Path::new("mpdf.exe"), None, Some(file), false, None);
+    assert_eq!(args_of(&c), ["--new-window", "--relaunch-primary", "--control", file]);
     let parsed = super::startup::Arguments::parse(args_of(&c).into_iter().map(str::to_owned));
     assert_eq!(parsed.control_file.as_deref(), Some(file));
     assert!(parsed.files.is_empty(), "no file is handed over");
@@ -107,8 +115,8 @@ fn a_relaunch_names_the_list_of_files_to_open() {
     use std::path::Path;
     let list = "open-after-restart-1-2-3.list";
     let file = r"C:\Users\me\.pdfcraft-control.json";
-    let c = super::relaunch_command(Path::new("mpdf.exe"), Some(list), Some(file));
-    assert_eq!(args_of(&c), ["--new-window", "--restart-files", list, "--control", file]);
+    let c = super::relaunch_command(Path::new("mpdf.exe"), Some(list), Some(file), false, None);
+    assert_eq!(args_of(&c), ["--new-window", "--relaunch-primary", "--restart-files", list, "--control", file]);
     let parsed = super::startup::Arguments::parse(args_of(&c).into_iter().map(str::to_owned));
     assert_eq!(parsed.restart_files.as_deref(), Some(list));
     assert_eq!(parsed.control_file.as_deref(), Some(file));
@@ -138,7 +146,7 @@ fn a_failed_relaunch_removes_its_list_and_says_what_comes_back() {
 #[test]
 fn a_relaunch_never_hands_off_to_a_running_mpdf() {
     use std::path::Path;
-    let c = super::relaunch_command(Path::new("mpdf.exe"), None, None);
+    let c = super::relaunch_command(Path::new("mpdf.exe"), None, None, false, None);
     let parsed = super::startup::Arguments::parse(args_of(&c).into_iter().map(str::to_owned));
     assert!(!parsed.may_hand_off());
 }
@@ -302,8 +310,37 @@ fn opengl_is_the_fallback_unless_a_renderer_was_chosen() {
     assert!(!retry_with_gl(RendererChoice::Wgpu, false));
     assert!(!retry_with_gl(RendererChoice::Gl, false));
     // Each run states its renderer rather than relying on eframe's default.
-    assert_eq!(native_options(false, eframe::Renderer::Wgpu, true, eframe::egui_wgpu::PartialRepaint::Off).renderer, eframe::Renderer::Wgpu);
-    assert_eq!(native_options(false, eframe::Renderer::Glow, true, eframe::egui_wgpu::PartialRepaint::Off).renderer, eframe::Renderer::Glow);
+    assert_eq!(
+        native_options(false, eframe::Renderer::Wgpu, true, eframe::egui_wgpu::PartialRepaint::Off, None, false).renderer,
+        eframe::Renderer::Wgpu
+    );
+    assert_eq!(
+        native_options(false, eframe::Renderer::Glow, true, eframe::egui_wgpu::PartialRepaint::Off, None, false).renderer,
+        eframe::Renderer::Glow
+    );
+    let secondary = native_options(false, eframe::Renderer::Wgpu, true, eframe::egui_wgpu::PartialRepaint::Off, Some(egui::pos2(120.0, 80.0)), true);
+    assert!(
+        secondary
+            .persistence_path
+            .as_ref()
+            .is_some_and(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("secondary-window-"))),
+        "secondary windows must use an isolated persistence_path so eframe never falls back to app.ron: {:?}",
+        secondary.persistence_path
+    );
+    assert!(!secondary.persist_window);
+    assert_eq!(secondary.viewport.position, Some(egui::pos2(120.0, 80.0)));
+
+    let lock_dir = std::env::temp_dir().join(format!("pdfcraft-settings-owner-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&lock_dir);
+    let first = super::try_claim_settings_owner(&lock_dir).unwrap();
+    assert!(first.is_some(), "sole window (including --new-window) claims settings ownership");
+    let second = super::try_claim_settings_owner(&lock_dir).unwrap();
+    assert!(second.is_none(), "second concurrent window stays read-only");
+    drop(first);
+    let third = super::try_claim_settings_owner(&lock_dir).unwrap();
+    assert!(third.is_some(), "ownership becomes available again once the first window exits");
+    drop(third);
+    let _ = std::fs::remove_dir_all(&lock_dir);
 }
 
 #[test]
@@ -313,7 +350,7 @@ fn the_window_and_windows_taskbar_icons_load_from_the_bundled_png() {
     assert_eq!(icon.rgba.len(), (icon.width as usize) * (icon.height as usize) * 4);
     #[cfg(not(target_os = "windows"))]
     assert_eq!(
-        super::native_options(false, eframe::Renderer::Glow, true, eframe::egui_wgpu::PartialRepaint::Off).viewport.icon.as_deref(),
+        super::native_options(false, eframe::Renderer::Glow, true, eframe::egui_wgpu::PartialRepaint::Off, None, false).viewport.icon.as_deref(),
         Some(&icon)
     );
     #[cfg(target_os = "windows")]
@@ -321,7 +358,7 @@ fn the_window_and_windows_taskbar_icons_load_from_the_bundled_png() {
         // None would load eframe's default icon; only the explicit empty sentinel prevents
         // its first-frame setter from overwriting our full-resolution ICON_BIG.
         for renderer in [eframe::Renderer::Glow, eframe::Renderer::Wgpu] {
-            let viewport = super::native_options(false, renderer, true, eframe::egui_wgpu::PartialRepaint::Off).viewport;
+            let viewport = super::native_options(false, renderer, true, eframe::egui_wgpu::PartialRepaint::Off, None, false).viewport;
             assert_eq!(viewport.icon.as_deref(), Some(&egui::IconData::default()));
         }
         assert_eq!((icon.width, icon.height), (256, 256));
@@ -420,14 +457,14 @@ fn the_software_flag_is_read_from_settings_as_eframe_writes_them() {
 fn a_software_start_turns_dithering_off_at_the_next_start() {
     use pdfcraft_ui_egui::effects::ReducedEffects;
     for renderer in [eframe::Renderer::Wgpu, eframe::Renderer::Glow] {
-        assert!(!super::native_options(false, renderer, false, eframe::egui_wgpu::PartialRepaint::Off).dithering, "{renderer:?}");
-        assert!(super::native_options(false, renderer, true, eframe::egui_wgpu::PartialRepaint::Off).dithering, "{renderer:?}");
+        assert!(!super::native_options(false, renderer, false, eframe::egui_wgpu::PartialRepaint::Off, None, false).dithering, "{renderer:?}");
+        assert!(super::native_options(false, renderer, true, eframe::egui_wgpu::PartialRepaint::Off, None, false).dithering, "{renderer:?}");
     }
     use eframe::egui_wgpu::PartialRepaint;
     assert_eq!(super::partial_repaint(ReducedEffects::Auto), PartialRepaint::SoftwareAdapters, "egui checks the adapter");
     assert_eq!(super::partial_repaint(ReducedEffects::On), PartialRepaint::Always);
     assert_eq!(super::partial_repaint(ReducedEffects::Off), PartialRepaint::Off);
-    let native = super::native_options(false, eframe::Renderer::Wgpu, false, PartialRepaint::SoftwareAdapters);
+    let native = super::native_options(false, eframe::Renderer::Wgpu, false, PartialRepaint::SoftwareAdapters, None, false);
     assert_eq!(native.wgpu_options.partial_repaint, PartialRepaint::SoftwareAdapters);
     assert_eq!(super::reduced_effects_choice(Some("1")), ReducedEffects::On);
     assert_eq!(super::reduced_effects_choice(Some("0")), ReducedEffects::Off);
@@ -598,7 +635,7 @@ fn a_gpu_error_while_a_window_is_set_up_is_returned_not_a_panic() {
     // than the device allows.
     use eframe::wgpu;
     let _gpu = gpu();
-    let native = super::native_options(false, eframe::Renderer::Wgpu, true, eframe::egui_wgpu::PartialRepaint::Off);
+    let native = super::native_options(false, eframe::Renderer::Wgpu, true, eframe::egui_wgpu::PartialRepaint::Off, None, false);
     let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &native.wgpu_options.wgpu_setup else { panic!("default setup creates its own instance") };
     let instance = pollster::block_on(native.wgpu_options.wgpu_setup.new_instance());
     let options = wgpu::RequestAdapterOptions { power_preference: setup.power_preference, ..Default::default() };
@@ -659,7 +696,7 @@ fn vendor_provenance_egui_wgpu_catch_errors_identity() {
 fn pipeline_creation_error_is_returned_and_device_remains_usable() {
     use eframe::{egui_wgpu, wgpu};
     let _gpu = gpu();
-    let mut native = super::native_options(false, eframe::Renderer::Wgpu, true, eframe::egui_wgpu::PartialRepaint::Off);
+    let mut native = super::native_options(false, eframe::Renderer::Wgpu, true, eframe::egui_wgpu::PartialRepaint::Off, None, false);
     let egui_wgpu::WgpuSetup::CreateNew(setup) = &native.wgpu_options.wgpu_setup else { panic!("default setup creates its own instance") };
     let instance = pollster::block_on(native.wgpu_options.wgpu_setup.new_instance());
     let options = wgpu::RequestAdapterOptions { power_preference: setup.power_preference, ..Default::default() };
@@ -693,7 +730,7 @@ fn pipeline_creation_error_is_returned_and_device_remains_usable() {
 fn a_cpu_adapter_gets_textures_filtered_by_hand() {
     use eframe::{egui_wgpu, wgpu};
     let _gpu = gpu();
-    let mut native = super::native_options(false, eframe::Renderer::Wgpu, false, egui_wgpu::PartialRepaint::Off);
+    let mut native = super::native_options(false, eframe::Renderer::Wgpu, false, egui_wgpu::PartialRepaint::Off, None, false);
     let egui_wgpu::WgpuSetup::CreateNew(setup) = &native.wgpu_options.wgpu_setup else { panic!("default setup creates its own instance") };
     let device_descriptor = setup.device_descriptor.clone();
     let instance = pollster::block_on(native.wgpu_options.wgpu_setup.new_instance());
@@ -1060,4 +1097,38 @@ fn start_up_and_the_panic_hook_never_use_eprintln() {
         "`eprintln!` panics on a broken standard error pipe; use `log::warn!` or `write_fmt` on `stderr()` and ignore the error:\n{}",
         offenders.join("\n")
     );
+}
+
+#[test]
+fn explicit_window_pos_isolates_eframe_storage_and_write_app_json_preserves_window_key() {
+    let isolated =
+        super::native_options(false, eframe::Renderer::Wgpu, true, eframe::egui_wgpu::PartialRepaint::Off, Some(egui::pos2(120.0, 80.0)), false);
+    assert!(!isolated.persist_window);
+    assert!(
+        isolated.persistence_path.as_deref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("secondary-window-")),
+        "explicit --window-pos isolates eframe storage so saved fullscreen/geometry is not restored: {:?}",
+        isolated.persistence_path
+    );
+
+    let dir = scratch();
+    let app_ron = dir.join("app.ron");
+    let mut initial = std::collections::HashMap::new();
+    initial.insert("window".to_owned(), "(fullscreen:true)".to_owned());
+    initial.insert("pdfcraft".to_owned(), r#"{"javascript":true}"#.to_owned());
+    std::fs::write(&app_ron, ron::to_string(&initial).unwrap()).unwrap();
+
+    super::write_app_json(&app_ron, r#"{"javascript":false}"#).unwrap();
+    let updated: std::collections::HashMap<String, String> = ron::from_str(&std::fs::read_to_string(&app_ron).unwrap()).unwrap();
+    assert_eq!(updated.get("window").map(String::as_str), Some("(fullscreen:true)"));
+    assert_eq!(updated.get("pdfcraft").map(String::as_str), Some(r#"{"javascript":false}"#));
+
+    // Corrupt `app.ron` is refused rather than overwritten, and direct reads report Unreadable
+    // (failing closed on JavaScript instead of pretending no settings file exists).
+    std::fs::write(&app_ron, "not valid ron {{{").unwrap();
+    assert!(super::write_app_json(&app_ron, r#"{"javascript":true}"#).is_err());
+    assert_eq!(std::fs::read_to_string(&app_ron).unwrap(), "not valid ron {{{");
+    assert_eq!(super::saved_app_json_from(&app_ron), super::SavedAppJson::Unreadable);
+    assert_eq!(super::saved_app_json_from(&dir.join("absent.ron")), super::SavedAppJson::Missing);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

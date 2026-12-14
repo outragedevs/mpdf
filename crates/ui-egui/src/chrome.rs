@@ -412,6 +412,10 @@ fn tab_menu(app: &PdfCraftApp, ui: &mut egui::Ui, index: usize, action: &mut Opt
         *action = Some(Action::Split { tab, down: true });
         ui.close();
     }
+    if ui.button(tl!("Open in new window")).clicked() {
+        *action = Some(Action::OpenInNewWindow(tab));
+        ui.close();
+    }
     ui.separator();
     let reveal = app.session.get(id).is_some_and(|d| d.path.is_some());
     let label = if cfg!(target_os = "macos") { tl!("Reveal in Finder") } else { tl!("Reveal in File Explorer") };

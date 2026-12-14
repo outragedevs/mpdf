@@ -189,6 +189,25 @@ impl Host for crate::PdfCraftApp {
         if !self.command_enabled(spec) {
             return Err(format!("{id} is disabled right now"));
         }
+        if id == "file.new_window" {
+            self.launch_new_window(&crate::new_window::NewWindowRequest::default())?;
+            return Ok(json!({ "ran": id }));
+        }
+        if id == "file.open_in_new_window" {
+            let index = self.active.ok_or_else(|| "Open a document first".to_string())?;
+            self.open_tab_in_new_window_result(index, None)?;
+            return Ok(json!({ "ran": id }));
+        }
+        if self.read_only_settings {
+            match id {
+                "file.clear_recent" => return Err("Recent files can only be cleared in the primary window.".into()),
+                "file.pin_folder" => return Err("Pinned folders can only be changed in the primary window.".into()),
+                "sign.fill.signature.remove" | "sign.fill.initials.remove" => {
+                    return Err("Saved signatures can only be changed in the primary window.".into());
+                }
+                _ => {}
+            }
+        }
         self.execute(id);
         Ok(json!({ "ran": id }))
     }
@@ -232,6 +251,77 @@ mod tests {
         assert_eq!(app.capture_epoch(), before);
     }
 
+    #[test]
+    fn ui_command_exposes_and_runs_file_new_window() {
+        let launched = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&launched);
+        let mut app = crate::PdfCraftApp::new();
+        app.new_window_launcher = Some(std::sync::Arc::new(move |req| {
+            sink.lock().unwrap().push(req.clone());
+            Ok(())
+        }));
+        let commands = app.commands();
+        let listed =
+            commands["commands"].as_array().unwrap().iter().find(|c| c["id"] == "file.new_window").expect("ui.commands lists file.new_window");
+        assert_eq!(listed["enabled"], true);
+        let reply = app.command("file.new_window").expect("ui.command runs file.new_window");
+        assert_eq!(reply["ran"], "file.new_window");
+        assert_eq!(
+            launched.lock().unwrap().as_slice(),
+            &[crate::new_window::NewWindowRequest { javascript: Some(app.session.javascript()), ..Default::default() }]
+        );
+
+        // Failure propagates to the automation caller instead of claiming success.
+        app.new_window_launcher = Some(std::sync::Arc::new(|_| Err("spawn denied".into())));
+        let err = app.command("file.new_window").expect_err("failed launch must return an error");
+        assert!(err.contains("spawn denied"), "{err}");
+
+        app.new_window_launcher = None;
+        let unavailable = app.command("file.new_window").expect_err("missing launcher must return an error");
+        assert!(unavailable.contains("not available"), "{unavailable}");
+
+        // Commands blocked in read-only secondary windows return an actionable error over `ui.command`.
+        app.read_only_settings = true;
+        app.recent.push(crate::RecentFile { name: "r.pdf".into(), path: "/tmp/r.pdf".into(), pages: 1, size: 10 });
+        assert!(app.command("file.clear_recent").is_err(), "blocked clear_recent returns an error");
+        assert!(app.command("file.pin_folder").is_err(), "blocked pin_folder returns an error");
+        app.read_only_settings = false;
+
+        // `file.open_in_new_window` moves the active tab through the control channel with
+        // child-open confirmation and surfaces errors for unsaved documents.
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("pdfcraft-ui-cmd-move-{}-{nonce}", std::process::id()));
+        let store = crate::RecoveryStore::new(&dir);
+        let pdf = pdfcraft_engine::Session::new().create_blank(595.0, 842.0, 2).unwrap();
+        let fp = crate::RecoveryStore::content_fingerprint(&pdf);
+        app.enable_recovery(store.clone());
+        let launched2 = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink2 = std::sync::Arc::clone(&launched2);
+        app.new_window_launcher = Some(std::sync::Arc::new(move |req| {
+            sink2.lock().unwrap().push(req.clone());
+            Ok(())
+        }));
+        app.open_bytes("a.pdf", Some("/tmp/a.pdf".into()), pdf.to_vec()).unwrap();
+        app.open_bytes("b.pdf", Some("/tmp/b.pdf".into()), pdf.to_vec()).unwrap();
+        assert_eq!(app.active, Some(1));
+        let moved = app.command("file.open_in_new_window").expect("moves active saved tab");
+        assert_eq!(moved["ran"], "file.open_in_new_window");
+        let req = launched2.lock().unwrap().remove(0);
+        assert_eq!(req.path.as_deref(), Some("/tmp/b.pdf"));
+        let ack = req.open_ack.expect("creates open-ack");
+        store.write_open_ack_with_fingerprint(&ack, true, Some(&fp));
+        app.poll_pending_window_moves(&egui::Context::default());
+        assert_eq!(app.views.len(), 1);
+        assert_eq!(app.session.get(app.views[0].id).unwrap().name, "a.pdf");
+
+        // Pathless / unsaved tab returns an actionable error through ui.command.
+        app.open_bytes("unsaved.pdf", None, pdf.to_vec()).unwrap();
+        let err = app.command("file.open_in_new_window").expect_err("pathless tab must return an error");
+        assert!(err.contains("Save the document first"), "{err}");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Every dialog or prompt that holds the window is named in `ui.state`, so a measuring agent
     /// whose wheel steps went to one can tell; the full-screen question too, which does not
     /// count as modal. A script's question needs a running script and is left to the shared list
@@ -258,6 +348,7 @@ mod tests {
                         after_open: None,
                         display_override: None,
                         launch_options: Vec::new(),
+                        open_ack: None,
                     })
                 },
                 "Password required",

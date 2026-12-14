@@ -1135,6 +1135,45 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ),
     ("Not enough memory to create the non-editable PDF.", "Nicht genügend Arbeitsspeicher zum Erstellen des nicht bearbeitbaren PDFs."),
     ("Could not generate a secure random password.", "Es konnte kein sicheres zufälliges Passwort erzeugt werden."),
+    // Multi-window support (`new_window.rs`, `tab_context.rs`).
+    ("New window", "Neues Fenster"),
+    ("Open in new window", "In neuem Fenster öffnen"),
+    ("New windows are not available here", "Neue Fenster sind hier nicht verfügbar"),
+    ("Couldn't open a new window: {e}", "Ein neues Fenster konnte nicht geöffnet werden: {e}"),
+    ("Save the document first to open it in a new window.", "Speichere das Dokument zuerst, um es in einem neuen Fenster zu öffnen."),
+    (
+        "This secondary window uses read-only settings. Change preferences in the primary PdfCraft window.",
+        "Dieses zusätzliche Fenster nutzt schreibgeschützte Einstellungen. Ändere Einstellungen im ersten PdfCraft-Fenster.",
+    ),
+    ("Custom stamps can only be changed in the primary PdfCraft window.", "Eigene Stempel können nur im ersten PdfCraft-Fenster geändert werden."),
+    (
+        "Pinned folders can only be changed in the primary PdfCraft window.",
+        "Angeheftete Ordner können nur im ersten PdfCraft-Fenster geändert werden.",
+    ),
+    ("Digital IDs can only be changed in the primary PdfCraft window.", "Digitale IDs können nur im ersten PdfCraft-Fenster geändert werden."),
+    ("Custom actions can only be changed in the primary PdfCraft window.", "Eigene Aktionen können nur im ersten PdfCraft-Fenster geändert werden."),
+    (
+        "Recent files can only be cleared in the primary PdfCraft window.",
+        "Zuletzt geöffnete Dateien können nur im ersten PdfCraft-Fenster gelöscht werden.",
+    ),
+    (
+        "Trusted certificates can only be changed in the primary PdfCraft window.",
+        "Vertrauenswürdige Zertifikate können nur im ersten PdfCraft-Fenster geändert werden.",
+    ),
+    (
+        "Saved signatures can only be changed in the primary PdfCraft window.",
+        "Gespeicherte Unterschriften können nur im ersten PdfCraft-Fenster geändert werden.",
+    ),
+    (
+        "This secondary window uses read-only settings. A signature created here is for this window only.",
+        "Dieses zusätzliche Fenster nutzt schreibgeschützte Einstellungen. Eine hier erstellte Unterschrift gilt nur für dieses Fenster.",
+    ),
+    ("Enable Acrobat JavaScript (this window only)", "Acrobat JavaScript aktivieren (nur in diesem Fenster)"),
+    (
+        "Settings couldn't be locked ({e}); preferences are read-only in this window.",
+        "Einstellungen konnten nicht gesperrt werden ({e}); Einstellungen sind in diesem Fenster schreibgeschützt.",
+    ),
+    ("Couldn't save settings: {e}", "Einstellungen konnten nicht gespeichert werden: {e}"),
 ];
 
 /// This fork's German for plural wordings ([`trn`]) no catalog has as a plural: the English

@@ -16,8 +16,12 @@
 #[derive(Clone, Debug)]
 enum State {
     Requested(String),
-    /// The name of the list of saved documents to open, when one was written.
-    Ready(Option<String>),
+    /// The name of the list of saved documents to open (when one was written) and the live
+    /// JavaScript switch so the relaunched process never re-enables disabled scripts.
+    Ready {
+        list: Option<String>,
+        javascript: bool,
+    },
     Refused(String),
 }
 
@@ -32,7 +36,7 @@ fn state(ctx: &egui::Context) -> Option<State> {
 /// Ask the app to get ready for a restart, for `reason` (logged). A second request while one
 /// stands, or after the app got ready, changes nothing; after a refusal it asks again.
 pub fn request(ctx: &egui::Context, reason: &str) {
-    if matches!(state(ctx), Some(State::Requested(_) | State::Ready(_))) {
+    if matches!(state(ctx), Some(State::Requested(_) | State::Ready { .. })) {
         return;
     }
     ctx.data_mut(|d| d.insert_temp(id(), State::Requested(reason.to_owned())));
@@ -42,14 +46,22 @@ pub fn request(ctx: &egui::Context, reason: &str) {
 /// Whether the app answered [`request`]: it kept its unsaved work for the next process and
 /// closed its window.
 pub fn ready(ctx: &egui::Context) -> bool {
-    matches!(state(ctx), Some(State::Ready(_)))
+    matches!(state(ctx), Some(State::Ready { .. }))
 }
 
 /// Once [`ready`], the name of the list of saved documents the next process is to open
 /// (`RecoveryStore::take_restart_files`); `None` when there were none, or it couldn't be written.
 pub fn files_to_open(ctx: &egui::Context) -> Option<String> {
     match state(ctx) {
-        Some(State::Ready(list)) => list,
+        Some(State::Ready { list, .. }) => list,
+        _ => None,
+    }
+}
+
+/// Once [`ready`], the session's live JavaScript switch at the moment of restart.
+pub fn javascript(ctx: &egui::Context) -> Option<bool> {
+    match state(ctx) {
+        Some(State::Ready { javascript, .. }) => Some(javascript),
         _ => None,
     }
 }
@@ -82,10 +94,10 @@ pub(crate) fn pending(ctx: &egui::Context) -> Option<String> {
     }
 }
 
-/// Record the app's answer, with the name of the list of saved documents to open; [`ready`] says
-/// so from now on.
-pub(crate) fn answer(ctx: &egui::Context, list: Option<String>) {
-    ctx.data_mut(|d| d.insert_temp(id(), State::Ready(list)));
+/// Record the app's answer, with the name of the list of saved documents to open and the live
+/// JavaScript switch; [`ready`] says so from now on.
+pub(crate) fn answer(ctx: &egui::Context, list: Option<String>, javascript: bool) {
+    ctx.data_mut(|d| d.insert_temp(id(), State::Ready { list, javascript }));
 }
 
 /// Refuse the request: [`refused`] says why until the next request.
@@ -114,11 +126,12 @@ mod tests {
         request(&ctx, "second");
         assert_eq!(pending(&ctx).as_deref(), Some("first"), "the first reason stands");
         assert_eq!(files_to_open(&ctx), None, "not answered");
-        answer(&ctx, Some("list".into()));
+        answer(&ctx, Some("list".into()), false);
         request(&ctx, "third");
         assert_eq!(pending(&ctx), None);
         assert!(ready(&ctx));
         assert_eq!(files_to_open(&ctx).as_deref(), Some("list"));
+        assert_eq!(javascript(&ctx), Some(false));
     }
 
     #[test]
@@ -143,7 +156,7 @@ mod tests {
         assert!(!ready(&ctx));
         assert_eq!(refused(&ctx), None);
         request(&ctx, "second");
-        answer(&ctx, None);
+        answer(&ctx, None, true);
         assert!(!withdraw(&ctx), "an answer stays");
         assert!(ready(&ctx));
     }

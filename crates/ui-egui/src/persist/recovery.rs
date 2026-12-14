@@ -342,6 +342,22 @@ const RESTART_FILES_END: &str = ".list";
 /// longer is not one of ours.
 const MAX_RESTART_FILES_BYTES: u64 = 1 << 20;
 
+const OPEN_ACK_START: &str = "open-ack-";
+const OPEN_ACK_END: &str = ".txt";
+const MAX_OPEN_ACK_BYTES: u64 = 128;
+
+/// Status of a one-shot open confirmation between a parent window and a newly spawned child.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenAckState {
+    /// The child has not yet confirmed whether the file opened.
+    Pending,
+    /// The child opened the file successfully (with the content fingerprint of the bytes it read);
+    /// the ack file has been removed.
+    Opened(Option<String>),
+    /// The child failed or cancelled opening; the ack file has been removed.
+    Failed,
+}
+
 /// Whether `name` is one [`RecoveryStore::write_restart_files`] could have given: a plain file name
 /// in the recovery folder, so a name from the command line never reads or removes another file.
 fn is_restart_list_name(name: &str) -> bool {
@@ -396,6 +412,113 @@ impl RecoveryStore {
             log::warn!("the files to open after a restart couldn't be read: {e}");
             Vec::new()
         })
+    }
+
+    /// Whether `name` is a valid plain filename created by [`Self::create_open_ack`].
+    pub fn is_open_ack_name(name: &str) -> bool {
+        name.strip_prefix(OPEN_ACK_START)
+            .and_then(|rest| rest.strip_suffix(OPEN_ACK_END))
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    }
+
+    /// Create a one-shot confirmation marker in the private recovery folder for a child window
+    /// that is about to open a tab moved from this window.
+    pub fn create_open_ack(&self) -> std::io::Result<String> {
+        self.create_dir()?;
+        let id = format!("{}-{}-{}", now_secs(), std::process::id(), CLAIMS.fetch_add(1, Ordering::Relaxed));
+        let name = format!("{OPEN_ACK_START}{id}{OPEN_ACK_END}");
+        let path = self.dir.join(&name);
+        crate::editing::write_atomically(&path.to_string_lossy(), b"pending")?;
+        Ok(name)
+    }
+
+    /// Deterministic 192-bit content fingerprint (`len` + two independent 64-bit hashes) so a
+    /// parent window can confirm a newly spawned child opened the exact same PDF bytes before
+    /// closing the source tab.
+    pub fn content_fingerprint(bytes: &[u8]) -> String {
+        let mut h1: u64 = 0xcbf29ce484222325;
+        let mut h2: u64 = 0x84222325cbf29ce4;
+        for &b in bytes {
+            h1 ^= u64::from(b);
+            h1 = h1.wrapping_mul(0x100000001b3);
+            h2 = h2.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(u64::from(b) ^ 0xa5);
+        }
+        format!("{:x}-{h1:016x}-{h2:016x}", bytes.len())
+    }
+
+    /// Record whether the child window opened its document (`ok`) in the one-shot marker `name`,
+    /// optionally including the [`Self::content_fingerprint`] of the opened bytes.
+    pub fn write_open_ack(&self, name: &str, ok: bool) {
+        self.write_open_ack_with_fingerprint(name, ok, None);
+    }
+
+    /// Variant of [`Self::write_open_ack`] carrying the content fingerprint of the opened bytes.
+    pub fn write_open_ack_with_fingerprint(&self, name: &str, ok: bool, fingerprint: Option<&str>) {
+        if !Self::is_open_ack_name(name) {
+            return;
+        }
+        let path = self.dir.join(name);
+        // Only update an existing regular marker file created by the parent.
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { return };
+        if !meta.is_file() {
+            return;
+        }
+        let payload = if ok {
+            match fingerprint.filter(|fp| !fp.is_empty() && fp.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')) {
+                Some(fp) => format!("ok:{fp}"),
+                None => "ok".to_owned(),
+            }
+        } else {
+            "err".to_owned()
+        };
+        if let Err(e) = crate::editing::write_atomically(&path.to_string_lossy(), payload.as_bytes()) {
+            log::warn!("couldn't write open confirmation {name}: {e}");
+        }
+    }
+
+    /// Poll a one-shot confirmation marker written by [`Self::write_open_ack`]. Removes the marker
+    /// once it reaches [`OpenAckState::Opened`] or [`OpenAckState::Failed`].
+    pub fn poll_open_ack(&self, name: &str) -> OpenAckState {
+        use std::io::Read;
+        if !Self::is_open_ack_name(name) {
+            return OpenAckState::Failed;
+        }
+        let path = self.dir.join(name);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return OpenAckState::Failed;
+        };
+        if !meta.is_file() || meta.len() > MAX_OPEN_ACK_BYTES {
+            let _ = std::fs::remove_file(&path);
+            return OpenAckState::Failed;
+        }
+        let mut buf = String::new();
+        let Ok(_) = File::open(&path).and_then(|f| f.take(MAX_OPEN_ACK_BYTES).read_to_string(&mut buf)) else {
+            return OpenAckState::Pending;
+        };
+        let trimmed = buf.trim();
+        if trimmed == "ok" {
+            let _ = std::fs::remove_file(&path);
+            OpenAckState::Opened(None)
+        } else if let Some(fp) = trimmed.strip_prefix("ok:") {
+            let _ = std::fs::remove_file(&path);
+            OpenAckState::Opened(Some(fp.to_owned()))
+        } else if trimmed == "pending" {
+            OpenAckState::Pending
+        } else {
+            let _ = std::fs::remove_file(&path);
+            OpenAckState::Failed
+        }
+    }
+
+    /// Remove an unconsumed confirmation marker (on spawn failure, timeout or exit).
+    pub fn remove_open_ack(&self, name: &str) {
+        if !Self::is_open_ack_name(name) {
+            return;
+        }
+        let path = self.dir.join(name);
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 

@@ -95,6 +95,24 @@ fn print_and_exit(text: &str) -> eframe::Result {
 /// The app was called PrintCraft before; settings saved then are under this key.
 const LEGACY_STORAGE_KEY: &str = "printcraft";
 
+/// Advisory lock on `settings.lock` inside `settings_dir()` so only the first running window
+/// writes back to `app.ron`. Released automatically by the OS when the process exits, or
+/// explicitly before a wgpu relaunch.
+struct SettingsOwnerLock(#[allow(dead_code)] std::fs::File);
+
+/// Try to claim write ownership of `app.ron` in `dir`. Returns `Ok(Some(lock))` when this window
+/// is the sole settings owner, `Ok(None)` when another running mPDF window already holds it, and
+/// `Err` if the directory/lock cannot be created (in which case callers fall back to writable).
+fn try_claim_settings_owner(dir: &std::path::Path) -> std::io::Result<Option<SettingsOwnerLock>> {
+    std::fs::create_dir_all(dir)?;
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("settings.lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(SettingsOwnerLock(file))),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
 /// The preferences folder (`app.ron`, docs/development.md). In portable mode
 /// it is `mPDFData` beside the executable (#157); otherwise eframe's mPDF folder. Logs and
 /// recovery stay in the data folder.
@@ -223,7 +241,23 @@ fn main() -> eframe::Result {
     }
     let may_hand_off = startup.may_hand_off();
     let action = startup.action();
-    let startup::Arguments { files, options, control_file, restart_files, create_images, combine, print, save_fixed, two_paged, .. } = startup;
+    let startup::Arguments {
+        files,
+        options,
+        control_file,
+        restart_files,
+        create_images,
+        combine,
+        print,
+        save_fixed,
+        new_window,
+        relaunch_primary,
+        window_pos,
+        open_ack,
+        javascript,
+        two_paged,
+        ..
+    } = startup;
     let integrated = cfg!(target_os = "macos");
     // Windows, Linux and the BSDs: a launch that only names files (an Outlook attachment, an
     // Explorer double-click, a file manager or `xdg-open`) hands them to the PdfCraft already
@@ -237,6 +271,26 @@ fn main() -> eframe::Result {
         single_instance::Claim::Primary(server) => Some(server),
         single_instance::Claim::Alone => None,
     };
+    // Claim write ownership of `app.ron`: a sole `--new-window` instance still owns settings and
+    // saves preferences/stamps normally; a second concurrent window sees `WouldBlock` and stays
+    // read-only until the primary window exits and releases `settings.lock`. If the lock file
+    // cannot be created or locked, fail safe into read-only mode so two windows never race on
+    // `app.ron`, and inform the user.
+    let mut read_only_settings = false;
+    let mut settings_lock_error = None;
+    let settings_owner = std::sync::Arc::new(std::sync::Mutex::new(settings_dir().and_then(|dir| match try_claim_settings_owner(&dir) {
+        Ok(Some(owner)) => Some(owner),
+        Ok(None) => {
+            read_only_settings = true;
+            None
+        }
+        Err(e) => {
+            log::warn!("couldn't claim settings lock in {}: {e}", dir.display());
+            read_only_settings = true;
+            settings_lock_error = Some(e.to_string());
+            None
+        }
+    })));
     // What the session and the adapters are, for the renderer and the diagnostics log.
     #[cfg(windows)]
     let machine = machine::probe();
@@ -268,6 +322,13 @@ fn main() -> eframe::Result {
         combine,
         print,
         save_fixed,
+        new_window,
+        relaunch_primary,
+        read_only_settings,
+        settings_lock_error,
+        window_pos,
+        open_ack,
+        javascript,
         integrated,
         two_paged,
         reduced_effects,
@@ -287,16 +348,18 @@ fn main() -> eframe::Result {
     let started = Rc::new(Cell::new(false));
     #[cfg(windows)]
     if software {
-        // The relaunch is this run going on: the control channel asked for stays on.
+        // The relaunch is this run going on: the control channel asked for stays on, and the
+        // window keeps its primary vs secondary role across the restart.
         let control = launch.control_file.clone();
-        let restart = run_in_software(launch, started, instance.as_ref(), &machine)?;
+        let secondary_window = launch.secondary_window();
+        let launch_javascript = launch.javascript;
+        let restart = run_in_software(launch, started, instance.as_ref(), &machine, std::sync::Arc::clone(&settings_owner))?;
         return match restart {
             None => Ok(()),
-            // Let go of the single-instance socket first: from now on a launch is told this
-            // window is closing, and opens its own or waits to take the socket over, as the new
-            // process does. Files a launch handed over just before, which the app didn't take
-            // any more, are not passed on: each is logged, and opens again with a double-click.
-            Some((reason, list)) => {
+            // Let go of the single-instance socket and settings lock first: from now on a launch
+            // is told this window is closing, and the relaunched primary can reclaim ownership.
+            Some((reason, list, live_javascript)) => {
+                *settings_owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 for event in instance.map(single_instance::Server::close).unwrap_or_default() {
                     match event {
                         pdfcraft_ui_egui::OsEvent::Open(files) | pdfcraft_ui_egui::OsEvent::Combine(files) => {
@@ -313,18 +376,20 @@ fn main() -> eframe::Result {
                         pdfcraft_ui_egui::OsEvent::Print(_) | pdfcraft_ui_egui::OsEvent::SaveFixed(_) | pdfcraft_ui_egui::OsEvent::Quit => {}
                     }
                 }
-                relaunch(&reason, list.as_deref(), control.as_deref())
+                relaunch(&reason, list.as_deref(), control.as_deref(), secondary_window, live_javascript.or(launch_javascript))
             }
         };
     }
+    let read_only_settings = launch.read_only_settings;
     let first = if choice == RendererChoice::Gl { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu };
     let result = eframe::run_native(
         pdfcraft_ui_egui::i18n::product_name(),
-        native_options(launch.integrated, first, launch.dithering, partial_repaint(launch.reduced_effects)),
+        native_options(launch.integrated, first, launch.dithering, partial_repaint(launch.reduced_effects), launch.window_pos, read_only_settings),
         app_creator(
             launch.clone(),
             Rc::clone(&started),
             instance.as_ref(),
+            std::sync::Arc::clone(&settings_owner),
             #[cfg(target_os = "macos")]
             &apple_events,
         ),
@@ -338,11 +403,19 @@ fn main() -> eframe::Result {
             log::error!("the GPU renderer (wgpu) didn't start: {e}. Starting with OpenGL instead; set PDFCRAFT_RENDERER=gl to skip wgpu.");
             eframe::run_native(
                 pdfcraft_ui_egui::i18n::product_name(),
-                native_options(launch.integrated, eframe::Renderer::Glow, launch.dithering, partial_repaint(launch.reduced_effects)),
+                native_options(
+                    launch.integrated,
+                    eframe::Renderer::Glow,
+                    launch.dithering,
+                    partial_repaint(launch.reduced_effects),
+                    launch.window_pos,
+                    read_only_settings,
+                ),
                 app_creator(
                     launch,
                     started,
                     instance.as_ref(),
+                    std::sync::Arc::clone(&settings_owner),
                     #[cfg(target_os = "macos")]
                     &apple_events,
                 ),
@@ -399,9 +472,21 @@ fn software_renderer_line(choice: RendererChoice, value: Option<&str>) -> String
 /// fresh port and token to the same file, owner-only, on loopback as before. It never draws on
 /// the CPU, so it never restarts again.
 #[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "the CPU painter, and so the restart, is on Windows alone"))]
-fn relaunch_command(exe: &std::path::Path, restart_files: Option<&str>, control: Option<&str>) -> std::process::Command {
+fn relaunch_command(
+    exe: &std::path::Path,
+    restart_files: Option<&str>,
+    control: Option<&str>,
+    secondary_window: bool,
+    javascript: Option<bool>,
+) -> std::process::Command {
     let mut command = std::process::Command::new(exe);
     command.arg("--new-window");
+    if !secondary_window {
+        command.arg("--relaunch-primary");
+    }
+    if let Some(js) = javascript {
+        command.arg(if js { "--javascript=on" } else { "--javascript=off" });
+    }
     if let Some(list) = restart_files {
         command.arg("--restart-files").arg(list);
     }
@@ -417,9 +502,9 @@ fn relaunch_command(exe: &std::path::Path, restart_files: Option<&str>, control:
 /// process can't be started nothing is lost: the error is logged ([`relaunch_failed`]), this
 /// process ends with it, and the next start offers them. Never tried twice.
 #[cfg(windows)]
-fn relaunch(reason: &str, restart_files: Option<&str>, control: Option<&str>) -> eframe::Result {
+fn relaunch(reason: &str, restart_files: Option<&str>, control: Option<&str>, secondary_window: bool, javascript: Option<bool>) -> eframe::Result {
     log::warn!("restarting on wgpu: {reason}");
-    match std::env::current_exe().and_then(|exe| relaunch_command(&exe, restart_files, control).spawn()) {
+    match std::env::current_exe().and_then(|exe| relaunch_command(&exe, restart_files, control, secondary_window, javascript).spawn()) {
         Ok(_) => Ok(()),
         Err(e) => {
             let store = pdfcraft_ui_egui::RecoveryStore::default_dir().map(pdfcraft_ui_egui::RecoveryStore::new);
@@ -471,20 +556,33 @@ fn run_in_software(
     started: Rc<Cell<bool>>,
     instance: Option<&single_instance::Server>,
     machine: &machine::Machine,
-) -> eframe::Result<Option<(String, Option<String>)>> {
+    settings_owner: std::sync::Arc<std::sync::Mutex<Option<SettingsOwnerLock>>>,
+) -> eframe::Result<Option<(String, Option<String>, Option<bool>)>> {
     use winit::platform::run_on_demand::EventLoopExtRunOnDemand as _;
     let name = pdfcraft_ui_egui::i18n::product_name();
     let mut event_loop = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build()?;
-    let options = || native_options(launch.integrated, eframe::Renderer::Wgpu, launch.dithering, partial_repaint(launch.reduced_effects));
-    let eframe::NativeOptions { viewport, persistence_path, clipboard_shortcuts, .. } = options();
+    let read_only_settings = launch.read_only_settings;
+    let options = || {
+        native_options(
+            launch.integrated,
+            eframe::Renderer::Wgpu,
+            launch.dithering,
+            partial_repaint(launch.reduced_effects),
+            launch.window_pos,
+            read_only_settings,
+        )
+    };
+    let eframe::NativeOptions { viewport, clipboard_shortcuts, .. } = options();
+    let settings_file = settings_dir().map(|d| d.join("app.ron"));
     let setup = soft::runner::Setup {
         viewport,
-        settings_file: persistence_path,
+        settings_file,
+        read_only_settings,
         clipboard_shortcuts,
         // Explicit PDFCRAFT_MAX_FPS wins; otherwise remote sessions pace at ~30 fps and local at 60 fps.
         frame_interval: soft::pacing::frame_interval(machine.shown_remotely(), launch.max_fps),
         max_fps: launch.max_fps,
-        app_creator: app_creator(launch.clone(), Rc::clone(&started), instance),
+        app_creator: app_creator(launch.clone(), Rc::clone(&started), instance, settings_owner),
         window_created: set_taskbar_icon,
         fault: soft::fault::Fault::from_process(),
         remote: machine.shown_remotely(),
@@ -508,7 +606,7 @@ fn run_in_software(
         }
         // The documents are kept: unsaved ones in the recovery folder, which the next start
         // offers, and the instance's lock on it is let go. `main` starts the program again.
-        Ok(soft::runner::Ended::Restart { reason, list }) => Ok(Some((reason, list))),
+        Ok(soft::runner::Ended::Restart { reason, list, javascript }) => Ok(Some((reason, list, javascript))),
     }
 }
 
@@ -620,26 +718,97 @@ fn start_diagnostics(logger: &logging::AppLogger, logs: Option<&std::path::Path>
     }
 }
 
+/// Generous upper bound for reading `app.ron` directly: large enough for a custom stamp library
+/// encoded as Base64 in JSON (multiple stamps of up to several MiB each) while still guarding
+/// against unbounded reads from a corrupt or non-regular file.
+const MAX_SETTINGS_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Outcome of reading the `"pdfcraft"` JSON entry from `app.ron` directly.
+#[derive(Debug, PartialEq, Eq)]
+enum SavedAppJson {
+    Found(String),
+    Missing,
+    Unreadable,
+}
+
+/// Read the app's saved JSON string in `app.ron`, retrying briefly if another GPU window is mid-write
+/// (eframe truncates `app.ron` in place while saving).
+fn saved_app_json_from(path: &std::path::Path) -> SavedAppJson {
+    use std::io::Read;
+    const ATTEMPTS: u32 = 4;
+    const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+    for attempt in 0..ATTEMPTS {
+        match std::fs::File::open(path) {
+            Ok(file) => {
+                let mut text = String::new();
+                if file.take(MAX_SETTINGS_BYTES.saturating_add(1)).read_to_string(&mut text).is_ok()
+                    && text.len() as u64 <= MAX_SETTINGS_BYTES
+                    && let Some(json) = app_json_in(&text)
+                {
+                    return SavedAppJson::Found(json);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SavedAppJson::Missing,
+            Err(_) => {}
+        }
+        if attempt + 1 < ATTEMPTS {
+            std::thread::sleep(RETRY_PAUSE);
+        }
+    }
+    SavedAppJson::Unreadable
+}
+
+fn saved_app_json() -> SavedAppJson {
+    let Some(dir) = settings_dir() else { return SavedAppJson::Missing };
+    saved_app_json_from(&dir.join("app.ron"))
+}
+
 /// The app's saved settings, read before eframe opens them (which is after the renderer
 /// started). `None` when there are none or they can't be read; eframe logs that itself.
 fn saved_settings() -> Option<serde_json::Value> {
-    use std::io::Read;
-    // Far more than any settings file; a larger one isn't read here (eframe still opens it).
-    const MAX_BYTES: u64 = 16 * 1024 * 1024;
-    let file = std::fs::File::open(settings_dir()?.join("app.ron")).ok()?;
-    let mut text = String::new();
-    file.take(MAX_BYTES + 1).read_to_string(&mut text).ok()?;
-    if text.len() as u64 > MAX_BYTES {
-        return None;
+    match saved_app_json() {
+        SavedAppJson::Found(json) => serde_json::from_str(&json).ok(),
+        SavedAppJson::Missing | SavedAppJson::Unreadable => None,
     }
-    settings_in(&text)
+}
+
+/// The app's JSON string in the text of `app.ron`: eframe's RON map from key to string, where they
+/// are the JSON under the app's storage key ([`PdfCraftApp::persist`]).
+fn app_json_in(app_ron: &str) -> Option<String> {
+    let entries: std::collections::HashMap<String, String> = ron::from_str(app_ron).ok()?;
+    entries.get("pdfcraft").or_else(|| entries.get(LEGACY_STORAGE_KEY)).cloned()
+}
+
+/// Update only the `"pdfcraft"` JSON entry inside `app.ron`, preserving existing `"window"` and
+/// `"egui"` keys. Used on GPU runs with `--window-pos` where eframe's own `persistence_path` is
+/// isolated so persisted window geometry/fullscreen is never restored over the requested position.
+fn write_app_json(path: &std::path::Path, json: &str) -> std::io::Result<()> {
+    use std::io::Read;
+    let mut entries: std::collections::HashMap<String, String> = match std::fs::File::open(path) {
+        Ok(file) => {
+            let mut text = String::new();
+            file.take(MAX_SETTINGS_BYTES.saturating_add(1)).read_to_string(&mut text)?;
+            if text.len() as u64 > MAX_SETTINGS_BYTES {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "settings file too large"));
+            }
+            ron::from_str(&text).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::collections::HashMap::new(),
+        Err(e) => return Err(e),
+    };
+    entries.insert("pdfcraft".to_owned(), json.to_owned());
+    let serialized = ron::ser::to_string_pretty(&entries, ron::ser::PrettyConfig::default()).map_err(std::io::Error::other)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    pdfcraft_platform::staging::write_atomically(path, serialized.as_bytes(), pdfcraft_platform::staging::StagingName::TagThenSuffix)
 }
 
 /// The app's settings in the text of `app.ron`: eframe's RON map from key to string, where they
 /// are the JSON under the app's storage key ([`PdfCraftApp::persist`]).
+#[cfg(test)]
 fn settings_in(app_ron: &str) -> Option<serde_json::Value> {
-    let entries: std::collections::HashMap<String, String> = ron::from_str(app_ron).ok()?;
-    serde_json::from_str(entries.get("pdfcraft").or_else(|| entries.get(LEGACY_STORAGE_KEY))?).ok()
+    serde_json::from_str(&app_json_in(app_ron)?).ok()
 }
 
 /// Whether a failed run should be retried with OpenGL: only when wgpu was tried first by choice of
@@ -654,12 +823,17 @@ fn native_options(
     renderer: eframe::Renderer,
     dithering: bool,
     partial_repaint: eframe::egui_wgpu::PartialRepaint,
+    window_pos: Option<egui::Pos2>,
+    secondary_window: bool,
 ) -> eframe::NativeOptions {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(pdfcraft_ui_egui::i18n::product_name())
         .with_inner_size(pdfcraft_ui_egui::window_state::DEFAULT_SIZE)
         .with_min_inner_size(pdfcraft_ui_egui::MIN_WINDOW_SIZE)
         .with_drag_and_drop(true);
+    if let Some(pos) = window_pos {
+        viewport = viewport.with_position(pos);
+    }
     // eframe replaces ICON_BIG with a system-sized icon on its first active frame.
     // An explicitly empty icon disables that setter (None selects eframe's default).
     // Windows installs both sizes directly through winit in app_creator instead.
@@ -676,9 +850,20 @@ fn native_options(
     if integrated {
         viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
     }
-    let persistence_path = settings_dir().map(|d| d.join("app.ron"));
+    // Isolate eframe's `FileStorage` whenever this window must not overwrite `app.ron`
+    // (`read_only_settings`) OR whenever `--window-pos` is explicit: eframe reads `"window"` from
+    // `persistence_path` unconditionally (even with `persist_window: false`) and would otherwise
+    // restore fullscreen/maximized/geometry over `--window-pos`. Passing `None` would fall back to
+    // the default `mPDF/app.ron`, so point eframe at a non-existent per-process path while keeping
+    // `FileStorage.dirty == false` (so eframe never creates it on disk).
+    let isolate_storage = secondary_window || window_pos.is_some();
+    let persistence_path = if isolate_storage {
+        Some(settings_dir().unwrap_or_else(std::env::temp_dir).join(format!("secondary-window-{}.ron", std::process::id())))
+    } else {
+        settings_dir().map(|d| d.join("app.ron"))
+    };
     // Set explicitly, so the renderer never depends on which one eframe defaults to.
-    let mut native = eframe::NativeOptions { viewport, persistence_path, renderer, ..Default::default() };
+    let mut native = eframe::NativeOptions { viewport, persistence_path, persist_window: !isolate_storage, renderer, ..Default::default() };
     // mPDF draws its interface with embedded faces only; eframe's provider would read every
     // installed face, including proprietary ones, into every UI pass.
     native.system_font_fallback = false;
@@ -707,6 +892,22 @@ struct Launch {
     print: bool,
     /// `--save-fixed`: open the files and show the Save as non-editable PDF dialog.
     save_fixed: bool,
+    /// `--new-window`: open a standalone window without duplicating the last session's tabs.
+    new_window: bool,
+    /// `--relaunch-primary`: internal flag preserving the primary role across a wgpu restart.
+    relaunch_primary: bool,
+    /// Another mPDF instance currently owns `settings.lock` (or locking failed), so this window
+    /// inherits `app.ron` read-only and never overwrites it.
+    read_only_settings: bool,
+    /// Error encountered while claiming `settings.lock`, surfaced to the user on startup.
+    settings_lock_error: Option<String>,
+    /// `--window-pos X,Y`: explicit starting position (physical desktop pixels on Windows, logical
+    /// screen points on macOS and Linux).
+    window_pos: Option<egui::Pos2>,
+    /// `--open-ack <name>`: one-shot open confirmation marker in the recovery folder.
+    open_ack: Option<String>,
+    /// `--javascript=on|off`: explicit JavaScript switch forwarded from a parent window.
+    javascript: Option<bool>,
     integrated: bool,
     two_paged: bool,
     /// `PDFCRAFT_REDUCED_EFFECTS`.
@@ -727,6 +928,15 @@ struct Launch {
     /// The diagnostics line saying why the CPU painter draws ([`software_renderer_line`]), or
     /// `None` when it doesn't ([`draws_in_software`]).
     software: Option<String>,
+}
+
+impl Launch {
+    /// Whether this run is a secondary window (`--new-window` that is not a primary window
+    /// restarting on wgpu): reads settings on startup without overwriting `app.ron` or duplicating
+    /// the last session's tabs.
+    fn secondary_window(&self) -> bool {
+        self.new_window && !self.relaunch_primary
+    }
 }
 
 /// Decode `png` as a [`winit::window::Icon`] for the Windows taskbar and Alt+Tab (`ICON_BIG`).
@@ -770,13 +980,83 @@ fn set_taskbar_icon(window: &winit::window::Window) {
     }
 }
 
+/// Restore persisted settings (falling back to a direct read of `app.ron` when eframe storage is
+/// isolated), apply any `--javascript=on|off` override, and wire read-only promotion / atomic
+/// settings saving as needed.
+fn configure_startup_settings(
+    app: &mut PdfCraftApp,
+    storage: Option<&dyn eframe::Storage>,
+    read_only_settings: bool,
+    window_pos: Option<egui::Pos2>,
+    javascript: Option<bool>,
+    software: bool,
+    settings_owner: std::sync::Arc<std::sync::Mutex<Option<SettingsOwnerLock>>>,
+) {
+    let mut unreadable_settings = false;
+    let stored_json = storage.and_then(|s| s.get_string("pdfcraft").or_else(|| s.get_string(LEGACY_STORAGE_KEY))).or_else(|| {
+        if !(read_only_settings || window_pos.is_some()) {
+            return None;
+        }
+        match saved_app_json() {
+            SavedAppJson::Found(json) => Some(json),
+            SavedAppJson::Missing => None,
+            SavedAppJson::Unreadable => {
+                unreadable_settings = true;
+                None
+            }
+        }
+    });
+    if let Some(json) = stored_json {
+        app.restore(&json);
+    } else if unreadable_settings && javascript.is_none() {
+        // `app.ron` exists on disk but could not be parsed (e.g. corrupt or truncated); fail
+        // closed on JavaScript so XFA opening scripts do not run when the saved choice may be off.
+        log::warn!("settings file could not be read on startup; keeping JavaScript disabled for safety");
+        app.session.set_javascript(false);
+    }
+    // Apply any explicit `--javascript=on|off` forwarded from a parent window before any
+    // startup document (including XFA forms) opens, and retain it across settings promotion.
+    app.javascript_override = javascript;
+    if let Some(js) = javascript {
+        app.session.set_javascript(js);
+    }
+    app.read_only_settings = read_only_settings;
+    if read_only_settings && let Some(dir) = settings_dir() {
+        let owner_slot = std::sync::Arc::clone(&settings_owner);
+        app.settings_promoter = Some(std::sync::Arc::new(move || {
+            let Ok(Some(lock)) = try_claim_settings_owner(&dir) else { return None };
+            *owner_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lock);
+            let app_ron = dir.join("app.ron");
+            let saved_json = match saved_app_json_from(&app_ron) {
+                SavedAppJson::Found(json) => Some(json),
+                SavedAppJson::Missing | SavedAppJson::Unreadable => None,
+            };
+            let writer: pdfcraft_ui_egui::SettingsWriter =
+                std::sync::Arc::new(move |json| write_app_json(&app_ron, json).map_err(|e| format!("{}: {e}", app_ron.display())));
+            Some(pdfcraft_ui_egui::PromotedSettings { saved_json, writer })
+        }));
+    }
+    if !software {
+        if !read_only_settings
+            && window_pos.is_some()
+            && let Some(app_ron) = settings_dir().map(|d| d.join("app.ron"))
+        {
+            app.settings_writer =
+                Some(std::sync::Arc::new(move |json| write_app_json(&app_ron, json).map_err(|e| format!("{}: {e}", app_ron.display()))));
+        }
+        app.initial_window_pos = window_pos;
+    }
+}
+
 /// Build the [`eframe::AppCreator`] closure that initializes [`PdfCraftApp`] once the window and renderer are ready.
 fn app_creator<'a>(
     launch: Launch,
     started: Rc<Cell<bool>>,
     instance: Option<&'a single_instance::Server>,
+    settings_owner: std::sync::Arc<std::sync::Mutex<Option<SettingsOwnerLock>>>,
     #[cfg(target_os = "macos")] apple_events: &'a apple_events::AppleEvents,
 ) -> eframe::AppCreator<'a> {
+    let secondary_window = launch.secondary_window();
     let Launch {
         files,
         options,
@@ -786,6 +1066,13 @@ fn app_creator<'a>(
         combine,
         print,
         save_fixed,
+        new_window: _,
+        relaunch_primary: _,
+        read_only_settings,
+        settings_lock_error,
+        window_pos,
+        open_ack,
+        javascript,
         integrated,
         two_paged,
         reduced_effects,
@@ -814,8 +1101,9 @@ fn app_creator<'a>(
         }
         // The system's reopen-windows choice (macOS) starts the preference; a saved choice replaces it.
         app.reopen_last_session = reopen::system_default();
-        if let Some(json) = cc.storage.and_then(|s| s.get_string("pdfcraft").or_else(|| s.get_string(LEGACY_STORAGE_KEY))) {
-            app.restore(&json);
+        configure_startup_settings(&mut app, cc.storage, read_only_settings, window_pos, javascript, software.is_some(), settings_owner);
+        if let Some(err) = settings_lock_error {
+            app.notify_fmt("Settings couldn't be locked ({e}); preferences are read-only in this window.", &[("e", &err)]);
         }
         app.window_state = pdfcraft_ui_egui::window_state::WindowState::started_with(cc.storage);
         app.integrated_titlebar = integrated;
@@ -825,11 +1113,35 @@ fn app_creator<'a>(
         {
             if let Some(window) = cc.winit_window() {
                 set_taskbar_icon(window);
+                if software.is_none()
+                    && let Some(pos) = window_pos
+                {
+                    let monitors: Vec<startup::MonitorInfo> = window
+                        .available_monitors()
+                        .map(|m| {
+                            let origin = m.position();
+                            let size = m.size();
+                            startup::MonitorInfo {
+                                origin_px: (origin.x, origin.y),
+                                size_px: (size.width, size.height),
+                                scale: f64::from(cc.egui_ctx.zoom_factor()) * m.scale_factor(),
+                            }
+                        })
+                        .collect();
+                    let (_, phys) = startup::place_on_monitors(pos, &monitors);
+                    window.set_fullscreen(None);
+                    window.set_maximized(false);
+                    if let Some((px, py)) = phys {
+                        window.set_outer_position(winit::dpi::PhysicalPosition::new(px, py));
+                        app.initial_window_pos = None;
+                    }
+                }
             }
             app.motion.source = Some(motion::source());
         }
         app.printer_source = Some(pdfcraft_ui_egui::system_printers());
         app.two_sided_source = Some(pdfcraft_ui_egui::system_two_sided());
+        app.new_window_launcher = Some(pdfcraft_ui_egui::new_window::system_launcher());
         app.os_key_store_ids = cfg!(any(target_os = "macos", target_os = "windows"));
         #[cfg(target_os = "macos")]
         {
@@ -850,7 +1162,11 @@ fn app_creator<'a>(
         }
         // Autosave unsaved changes; offer to recover documents a crashed session left behind.
         if let Some(dir) = pdfcraft_ui_egui::RecoveryStore::default_dir() {
-            app.enable_recovery(pdfcraft_ui_egui::RecoveryStore::new(dir));
+            let store = pdfcraft_ui_egui::RecoveryStore::new(dir);
+            if let Some(ack) = open_ack {
+                app.set_open_ack(store.clone(), ack);
+            }
+            app.enable_recovery(store);
         }
         if let Some(state) = &cc.wgpu_render_state {
             let adapter = state.adapter.get_info();
@@ -887,6 +1203,14 @@ fn app_creator<'a>(
             );
         }
         let defer_layout = two_paged && !files.is_empty() && !create_images;
+        // A deliberate `--new-window` starts clean rather than duplicating every tab from the
+        // previous session (a wgpu restart still uses `--restart-files` and keeps its tabs).
+        // Keep the previously saved session intact so closing a standalone `--new-window` never
+        // overwrites the user's saved tab list with an empty session.
+        let reopen_session = !secondary_window;
+        if !reopen_session {
+            app.preserve_last_session = true;
+        }
         // The saved documents a restart on wgpu left to open (`relaunch_command`): opened as
         // files named on the command line are, before them.
         let restarted = restart_files.map(|list| app.take_restart_files(&list)).unwrap_or_default();
@@ -897,7 +1221,9 @@ fn app_creator<'a>(
             }
             startup::apply_options(&mut app, &options, defer_layout);
         } else if combine {
-            app.reopen_last_files(&restarted);
+            if reopen_session {
+                app.reopen_last_files(&restarted);
+            }
             startup::open_files(&mut app, &restarted, false);
             app.combine_paths(&files);
             startup::apply_options(&mut app, &options, defer_layout);
@@ -905,7 +1231,9 @@ fn app_creator<'a>(
             // With the preference on, last session's files come back first; files named on
             // the command line open after them, in front (#442).
             let skip: Vec<String> = restarted.iter().chain(files.iter()).cloned().collect();
-            app.reopen_last_files(&skip);
+            if reopen_session {
+                app.reopen_last_files(&skip);
+            }
             startup::open_files(&mut app, &restarted, two_paged);
             let then = if print {
                 Some("print.dialog")
@@ -915,6 +1243,11 @@ fn app_creator<'a>(
                 None
             };
             startup::open_files_with_options(&mut app, &cc.egui_ctx, &files, two_paged, then, &options, defer_layout);
+        }
+        // If `--open-ack` was passed without a target file that claimed it, settle it as failed
+        // immediately instead of making the parent wait until timeout.
+        if app.startup_open_ack_pending() {
+            app.fail_unfinished_open_acks();
         }
         Ok(Box::new(app))
     })

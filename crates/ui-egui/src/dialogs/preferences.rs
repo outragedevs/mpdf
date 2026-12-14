@@ -84,7 +84,7 @@ pub fn segmented_pill_choice_a11y_query<T: PartialEq + Copy>(
 
                     let resp = theme::hand(resp);
                     let key_select = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter));
-                    if (resp.clicked() || key_select) && *current != value {
+                    if ui.is_enabled() && (resp.clicked() || key_select) && *current != value {
                         *current = value;
                         changed = true;
                     }
@@ -898,6 +898,7 @@ fn card_fill_and_sign(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, ctx:
 fn card_javascript(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, ctx: &mut PrefSearchContext) {
     let mut on = app.session.javascript();
     if ctx.checkbox(ui, &mut on, tl!("Enable Acrobat JavaScript"), t).changed() {
+        app.javascript_override = None;
         app.session.set_javascript(on);
     }
     ctx.label_secondary(

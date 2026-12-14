@@ -370,11 +370,16 @@ pub struct PasswordPrompt {
     pub(crate) display_override: Option<(canvas::PageLayout, bool)>,
     /// Launch-time document options (`--page`, `--zoom`, `--layout`, …), applied after unlock.
     pub(crate) launch_options: Vec<(String, String)>,
+    /// One-shot open confirmation marker bound to this specific document open request.
+    pub(crate) open_ack: Option<(crate::RecoveryStore, String)>,
 }
 
 impl Drop for PasswordPrompt {
     fn drop(&mut self) {
         zeroize::Zeroize::zeroize(&mut self.input);
+        // Any prompt discarded without transferring or settling its open-ack marks it failed so
+        // the launching window never waits until timeout.
+        crate::tab_context::complete_ack(self.open_ack.take(), false);
     }
 }
 
@@ -419,7 +424,7 @@ pub const RECENT_FILES_DEFAULT: usize = 12;
 /// The most Preferences can ask to keep.
 pub const RECENT_FILES_MAX: usize = 50;
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct RecentFile {
     pub name: String,
     pub path: String,

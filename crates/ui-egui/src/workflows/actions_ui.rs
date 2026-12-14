@@ -323,15 +323,17 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool
     let selected_custom = app.wizard.selected.as_ref().and_then(|n| app.custom_actions.iter().position(|a| &a.name == n));
     let mut close = false;
     ui.horizontal(|ui| {
-        if ui.button(tl!("New Action…")).clicked() {
+        let can_edit = !app.read_only_settings;
+        let ro_tip = tl!("Custom actions can only be changed in the primary PdfCraft window.");
+        if ui.add_enabled(can_edit, egui::Button::new(tl!("New Action…"))).on_disabled_hover_text(ro_tip).clicked() {
             app.wizard.editing = Some((None, Action { name: String::new(), description: String::new(), steps: Vec::new(), builtin: false }));
         }
         if let Some(i) = selected_custom {
-            if ui.button(tl!("Edit…")).clicked() {
+            if ui.add_enabled(can_edit, egui::Button::new(tl!("Edit…"))).on_disabled_hover_text(ro_tip).clicked() {
                 let a = app.custom_actions[i].clone();
                 app.wizard.editing = Some((Some(a.name.clone()), a));
             }
-            if ui.button(tl!("Delete")).clicked() {
+            if ui.add_enabled(can_edit, egui::Button::new(tl!("Delete"))).on_disabled_hover_text(ro_tip).clicked() {
                 app.custom_actions.remove(i);
                 app.wizard.selected = None;
             }
@@ -444,7 +446,10 @@ fn edit_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool {
     if cancel {
         app.wizard.editing = None;
     }
-    if done && let Some((original, mut a)) = app.wizard.editing.take() {
+    if done
+        && !app.read_only_settings
+        && let Some((original, mut a)) = app.wizard.editing.take()
+    {
         a.name = name.clone();
         match original.and_then(|o| app.custom_actions.iter().position(|c| c.name == o)) {
             Some(i) => app.custom_actions[i] = a,

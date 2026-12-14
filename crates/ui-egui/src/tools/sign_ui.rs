@@ -138,7 +138,7 @@ pub struct SignDraft {
 impl SignDraft {
     /// Starts at Choose when there are IDs to show (even only unusable ones, so their reasons
     /// are seen), with the first usable one selected.
-    fn new(page: usize, rect: Option<[f64; 4]>, field: Option<String>, certify: Option<u8>, ids: &[DigitalIdEntry]) -> Self {
+    pub(crate) fn new(page: usize, rect: Option<[f64; 4]>, field: Option<String>, certify: Option<u8>, ids: &[DigitalIdEntry]) -> Self {
         Self {
             page,
             rect,
@@ -364,7 +364,7 @@ impl PdfCraftApp {
     }
 
     /// List OS key store signing identities (after the file-based IDs).
-    fn refresh_os_key_store_ids(&mut self) {
+    pub(crate) fn refresh_os_key_store_ids(&mut self) {
         self.digital_ids.retain(|e| !e.path.starts_with("keychain:") && !e.path.starts_with("windows:"));
         #[cfg(target_os = "macos")]
         if self.os_key_store_ids {
@@ -414,6 +414,10 @@ impl PdfCraftApp {
     /// disk. Keychain and Windows store IDs belong to the OS and are listed again on every
     /// signing, so they can't be removed here. The open dialog's selection follows the list.
     pub fn remove_digital_id(&mut self, index: usize) -> bool {
+        if self.read_only_settings {
+            self.notify_tr("Digital IDs can only be changed in the primary PdfCraft window.");
+            return false;
+        }
         if self.digital_ids.get(index).is_none_or(|e| e.path.starts_with("keychain:") || e.path.starts_with("windows:")) {
             return false;
         }
@@ -435,6 +439,9 @@ impl PdfCraftApp {
     /// Configure New Digital ID ▸ Create: a self-signed ID saved as a .p12 next to the app data
     /// (or in `export_dir_override`). Returns its list index.
     fn create_digital_id(&mut self) -> Result<usize, String> {
+        if self.read_only_settings {
+            return Err(tl!("Digital IDs can only be changed in the primary PdfCraft window.").into());
+        }
         let (path, cert) = {
             let Some(d) = self.sign_draft.as_ref().map(|d| &d.new_id) else { return Err("nothing to create".into()) };
             if d.name.trim().is_empty() {
@@ -476,6 +483,9 @@ impl PdfCraftApp {
 
     /// Configure New Digital ID ▸ Use a Digital ID from a file.
     fn import_digital_id(&mut self) -> Result<usize, String> {
+        if self.read_only_settings {
+            return Err(tl!("Digital IDs can only be changed in the primary PdfCraft window.").into());
+        }
         let (file, cert) = {
             let Some(d) = self.sign_draft.as_ref().map(|d| &d.new_id) else { return Err("nothing to import".into()) };
             let bytes = std::fs::read(&d.file).map_err(|e| format!("{}: {e}", d.file))?;
@@ -641,6 +651,10 @@ impl PdfCraftApp {
 
     /// Trust a certificate (Signatures panel ▸ Add to trusted certificates), revalidating.
     pub fn trust_certificate(&mut self, cert: Certificate) {
+        if self.read_only_settings {
+            self.notify_tr("Trusted certificates can only be changed in the primary PdfCraft window.");
+            return;
+        }
         let mut certs = self.session.trusted_certificates().to_vec();
         if !certs.iter().any(|c| c.raw == cert.raw) {
             certs.push(cert);
