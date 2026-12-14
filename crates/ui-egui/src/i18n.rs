@@ -1146,6 +1146,11 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Speichere das verschlüsselte Dokument zuerst, um es in einem neuen Fenster zu öffnen.",
     ),
     (
+        "Clear password fields or save the document first to open it in a new window.",
+        "Leere Passwortfelder oder speichere das Dokument zuerst, um es in einem neuen Fenster zu öffnen.",
+    ),
+    ("Save the document first to revert to a saved version", "Speichere das Dokument zuerst, um auf eine gespeicherte Version zurückzusetzen"),
+    (
         "Finish or discard the current text edit before opening in a new window.",
         "Schließe die aktuelle Textbearbeitung ab oder verwirf sie, bevor du das Dokument in einem neuen Fenster öffnest.",
     ),

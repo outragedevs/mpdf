@@ -284,7 +284,7 @@ struct PendingDestination {
 
 /// What Apply redactions did to a document since its last save, which decides the name Save
 /// proposes and whether it asks where.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Redactions {
     /// How many Apply redactions steps are in effect. While it is above 0, Save proposes the
     /// name with `_Redacted` ([`pdfcraft_engine::redacted_file_name`]), and while it is above

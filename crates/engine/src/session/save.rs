@@ -156,6 +156,7 @@ impl Session {
                 editor.saved = editor.cos.bytes().clone();
                 editor.saved_keys = keys;
                 editor.unsaved_file = false;
+                editor.no_revert_base = false;
                 fast_unchanged = true;
             } else {
                 let reopened = match checked_cos {
@@ -189,6 +190,7 @@ impl Session {
                 editor.saved = bytes;
                 editor.saved_keys = keys;
                 editor.unsaved_file = false;
+                editor.no_revert_base = false;
                 fast_incremental = clean_incremental;
             }
         }
@@ -261,6 +263,9 @@ impl Session {
     /// File ▸ Revert: back to the last saved version (or the file as opened). Undo history is
     /// cleared, as in Acrobat, and its scripts start afresh.
     pub fn revert(&mut self, id: DocId) -> Result<(), EditError> {
+        if self.docs.iter().find(|d| d.id == id).and_then(|d| d.editor.as_ref()).is_some_and(|e| e.no_revert_base) {
+            return Err(EditError::Reopen("the last saved version is not available to revert to".into()));
+        }
         self.invalidate_javascript(id);
         let doc = self.doc_mut(id)?;
         doc.clear_save_caches();
@@ -392,8 +397,9 @@ impl Session {
     }
 
     /// Mark a document opened from a one-shot `--handoff` bundle: restores its path suggestion and,
-    /// when `dirty` is true, marks it dirty and immediately due for autosave in the new window
-    /// (because the one-shot handoff bundle was deleted on read).
+    /// when `dirty` is true, marks it dirty, disables `File ▸ Revert` until saved (since `editor.saved`
+    /// is the handed-off snapshot rather than the last saved file on disk), and marks it immediately
+    /// due for autosave in the new window.
     pub fn mark_handed_off(&mut self, id: DocId, path: Option<String>, dirty: bool) {
         if let Some(d) = self.docs.iter_mut().find(|d| d.id == id) {
             d.path = path;
@@ -401,6 +407,7 @@ impl Session {
                 d.dirty = true;
                 if let Some(e) = d.editor.as_mut() {
                     e.unsaved_file = true;
+                    e.no_revert_base = true;
                 }
                 d.generation += 1;
                 d.snapshot_generation = d.generation.wrapping_sub(1);

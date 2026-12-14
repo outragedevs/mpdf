@@ -16,11 +16,14 @@ pub(crate) struct PendingWindowMove {
     expected_path: Option<String>,
     expected_generation: u64,
     expected_fingerprint: String,
+    /// Whether the source tab should be closed once the child confirms opening (false when this
+    /// window only has one tab or no confirmation channel could be created).
+    close_source_tab: bool,
     /// When set, the document was transferred via a one-shot `--handoff <name>` bundle and the
     /// source tab may be closed without a Save prompt once the child confirms opening those exact
     /// bytes (and is cleaned up if the child fails, times out, or this window exits early).
     handoff_name: Option<String>,
-    ack_name: String,
+    ack_name: Option<String>,
     store: crate::RecoveryStore,
     started: std::time::Instant,
     /// Once the child confirms opening, holds the reported fingerprint while waiting for any
@@ -238,27 +241,44 @@ impl crate::PdfCraftApp {
         let mut still_pending = false;
         self.pending_window_moves.retain_mut(|pending| {
             if pending.confirmed.is_none() {
-                match pending.store.poll_open_ack(&pending.ack_name) {
-                    crate::OpenAckState::Opened(fp) => {
-                        pending.confirmed = Some(fp);
-                    }
-                    crate::OpenAckState::Failed => {
-                        if let Some(handoff) = &pending.handoff_name {
-                            pending.store.remove_handoff(handoff);
+                if let Some(ack) = &pending.ack_name {
+                    match pending.store.poll_open_ack(ack) {
+                        crate::OpenAckState::Opened(fp) => {
+                            if !pending.close_source_tab {
+                                return false;
+                            }
+                            pending.confirmed = Some(fp);
                         }
-                        return false;
-                    }
-                    crate::OpenAckState::Pending => {
-                        if pending.started.elapsed() >= PENDING_WINDOW_MOVE_TIMEOUT {
-                            pending.store.remove_open_ack(&pending.ack_name);
+                        crate::OpenAckState::Failed => {
                             if let Some(handoff) = &pending.handoff_name {
                                 pending.store.remove_handoff(handoff);
                             }
                             return false;
                         }
-                        still_pending = true;
-                        return true;
+                        crate::OpenAckState::Pending => {
+                            if pending.started.elapsed() >= PENDING_WINDOW_MOVE_TIMEOUT {
+                                pending.store.remove_open_ack(ack);
+                                if let Some(handoff) = &pending.handoff_name {
+                                    pending.store.remove_handoff(handoff);
+                                }
+                                return false;
+                            }
+                            still_pending = true;
+                            return true;
+                        }
                     }
+                } else if let Some(handoff) = &pending.handoff_name {
+                    if !pending.store.has_handoff(handoff) {
+                        return false;
+                    }
+                    if pending.started.elapsed() >= PENDING_WINDOW_MOVE_TIMEOUT {
+                        pending.store.remove_handoff(handoff);
+                        return false;
+                    }
+                    still_pending = true;
+                    return true;
+                } else {
+                    return false;
                 }
             }
             if defer_close {
@@ -311,7 +331,9 @@ impl crate::PdfCraftApp {
     pub(crate) fn cleanup_pending_window_moves(&mut self) {
         for pending in self.pending_window_moves.drain(..) {
             if pending.confirmed.is_none() {
-                pending.store.remove_open_ack(&pending.ack_name);
+                if let Some(ack) = &pending.ack_name {
+                    pending.store.remove_open_ack(ack);
+                }
                 if let Some(handoff) = &pending.handoff_name {
                     pending.store.remove_handoff(handoff);
                 }
@@ -337,6 +359,11 @@ impl crate::PdfCraftApp {
         // and plaintext never leave this process.
         if doc.info.encrypted {
             return Some("Save the encrypted document first to open it in a new window.");
+        }
+        // In-memory password field values are intentionally omitted when writing bytes (#3926,
+        // #3944), so handing off and closing the source tab would silently drop them.
+        if doc.has_password_field_values() || self.views.iter().any(|v| v.id == id && v.has_typed_password(doc)) {
+            return Some("Clear password fields or save the document first to open it in a new window.");
         }
         // Loose comment/reply drafts or blocked/pending edits cannot be serialized into the PDF yet.
         let blocked_typing = self.views.iter().any(|v| v.id == id && (v.pending_edit.is_some() || v.content.blocked().is_some()));
@@ -420,8 +447,9 @@ impl crate::PdfCraftApp {
                     expected_path: Some(path),
                     expected_generation,
                     expected_fingerprint,
+                    close_source_tab: true,
                     handoff_name: None,
-                    ack_name: name,
+                    ack_name: Some(name),
                     store,
                     started: std::time::Instant::now(),
                     confirmed: None,
@@ -437,23 +465,33 @@ impl crate::PdfCraftApp {
         if doc.info.encrypted {
             return Err("Save the encrypted document first to open it in a new window.".into());
         }
+        if doc.has_password_field_values() || self.views.iter().any(|v| v.id == id && v.has_typed_password(doc)) {
+            return Err("Clear password fields or save the document first to open it in a new window.".into());
+        }
         let Some(store) = self.recovery.clone().or_else(|| self.restart_store.clone()) else {
             return Err("Save the document first to open it in a new window.".into());
         };
-        let meta = crate::HandoffMeta { name: doc.name.clone(), path: clean_path.clone(), dirty: doc.dirty };
+        let meta = crate::HandoffMeta {
+            name: doc.name.clone(),
+            path: clean_path.clone(),
+            dirty: doc.dirty,
+            placed_signature: self.placed_signatures.contains(&id),
+            redactions: self.redactions.get(&id).copied().unwrap_or_default(),
+        };
         let expected_generation = doc.edit_generation();
         let bytes = self.session.save_bytes(id).map_err(|e| e.to_string())?;
         let expected_fingerprint = crate::RecoveryStore::content_fingerprint(&bytes);
         let handoff_name = store.write_handoff(&meta, &bytes).map_err(|e| format!("couldn't prepare document handoff: {e}"))?;
-        let ack_name = (self.views.len() > 1)
-            .then(|| match store.create_open_ack() {
-                Ok(name) => Some(name),
-                Err(e) => {
-                    log::warn!("couldn't create open confirmation marker: {e}");
-                    None
-                }
-            })
-            .flatten();
+        let close_source_tab = self.views.len() > 1;
+        // Always try to create an open confirmation marker for staged handoffs (even when this
+        // window keeps its single tab) so failed or crashed child launches clean up the bundle.
+        let ack_name = match store.create_open_ack() {
+            Ok(name) => Some(name),
+            Err(e) => {
+                log::warn!("couldn't create open confirmation marker: {e}");
+                None
+            }
+        };
         let request = crate::new_window::NewWindowRequest {
             path: None,
             handoff: Some(handoff_name.clone()),
@@ -471,22 +509,21 @@ impl crate::PdfCraftApp {
             }
             return Err(e);
         }
-        if let Some(ack) = ack_name {
-            self.pending_window_moves.push(PendingWindowMove {
-                tab_key,
-                doc_id: id,
-                expected_path: clean_path,
-                expected_generation,
-                expected_fingerprint,
-                handoff_name: Some(handoff_name),
-                ack_name: ack,
-                store,
-                started: std::time::Instant::now(),
-                confirmed: None,
-            });
-            if let Some(ctx) = &self.ctx {
-                ctx.request_repaint_after(PENDING_WINDOW_MOVE_POLL);
-            }
+        self.pending_window_moves.push(PendingWindowMove {
+            tab_key,
+            doc_id: id,
+            expected_path: clean_path,
+            expected_generation,
+            expected_fingerprint,
+            close_source_tab: close_source_tab && ack_name.is_some(),
+            handoff_name: Some(handoff_name),
+            ack_name,
+            store,
+            started: std::time::Instant::now(),
+            confirmed: None,
+        });
+        if let Some(ctx) = &self.ctx {
+            ctx.request_repaint_after(PENDING_WINDOW_MOVE_POLL);
         }
         Ok(())
     }
@@ -507,6 +544,10 @@ impl crate::PdfCraftApp {
             }
             Err(e) if e == "Save the encrypted document first to open it in a new window." => {
                 self.notify_tr("Save the encrypted document first to open it in a new window.");
+                false
+            }
+            Err(e) if e == "Clear password fields or save the document first to open it in a new window." => {
+                self.notify_tr("Clear password fields or save the document first to open it in a new window.");
                 false
             }
             Err(e) if e == "Finish or discard the current text edit before opening in a new window." => {
@@ -1074,7 +1115,18 @@ mod tests {
         assert!(!parent.open_tab_in_new_window(2, None));
         assert_eq!(parent.toast.as_ref().map(|t| t.0.as_str()), Some("Save the encrypted document first to open it in a new window."));
         let enc_bytes = parent.session.save_bytes(secret_id).unwrap();
-        let tampered = store.write_handoff(&crate::HandoffMeta { name: "secret.pdf".into(), path: None, dirty: true }, &enc_bytes).unwrap();
+        let tampered = store
+            .write_handoff(
+                &crate::HandoffMeta {
+                    name: "secret.pdf".into(),
+                    path: None,
+                    dirty: true,
+                    placed_signature: false,
+                    redactions: crate::Redactions::default(),
+                },
+                &enc_bytes,
+            )
+            .unwrap();
         let tampered_ack = store.create_open_ack().unwrap();
         let mut child_enc = crate::PdfCraftApp::new();
         child_enc.enable_recovery(store.clone());
@@ -1082,6 +1134,172 @@ mod tests {
         assert!(child_enc.open_handoff_with_launch_options(&tampered, None, Vec::new()).is_err());
         assert!(child_enc.password_prompt.is_none());
         assert_eq!(store.poll_open_ack(&tampered_ack), crate::OpenAckState::Failed);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handoff_preserves_xfa_edits_disables_revert_persists_recovery_blocks_passwords_and_cleans_single_tab() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("pdfcraft-handoff-round1-{}-{nonce}", std::process::id()));
+        let store = crate::RecoveryStore::new(&dir);
+        let launched = std::sync::Arc::new(std::sync::Mutex::new(Vec::<crate::new_window::NewWindowRequest>::new()));
+        let sink = std::sync::Arc::clone(&launched);
+        let ctx = egui::Context::default();
+
+        // 1. XFA form whose `initialize` script overwrites `note` on open: user edits must survive
+        //    handoff with JavaScript enabled, and Revert stays disabled until the child saves.
+        let xdp = r##"<?xml version="1.0" encoding="UTF-8"?>
+<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/">
+<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+<subform name="form" layout="tb">
+ <pageSet><pageArea name="front"><contentArea x="0.5in" y="0.5in" w="7.5in" h="10in"/><medium short="8.5in" long="11in"/></pageArea></pageSet>
+ <subform w="7in" h="9in">
+  <field name="note" w="3in" h="0.4in"><ui><textEdit/></ui>
+   <event activity="initialize"><script contentType="application/x-javascript">this.rawValue = "InitDefault";</script></event></field>
+ </subform>
+</subform>
+</template>
+</xdp:xdp>
+"##;
+        let xfa_pdf = pdfcraft_xfa::fixtures::shell(xdp);
+        let mut parent = crate::PdfCraftApp::new();
+        parent.enable_recovery(store.clone());
+        parent.session.set_javascript(true);
+        parent.new_window_launcher = Some(std::sync::Arc::new(move |req| {
+            sink.lock().unwrap().push(req.clone());
+            Ok(())
+        }));
+        let base_pdf = include_bytes!("../../tests/data/form.pdf");
+        parent.open_bytes("keep.pdf", Some("/tmp/keep.pdf".into()), base_pdf.to_vec()).unwrap();
+        parent.open_bytes("xfa.pdf", Some("/tmp/xfa.pdf".into()), xfa_pdf).unwrap();
+        let xfa_id = parent.views[1].id;
+        let field_name = parent.session.get(xfa_id).unwrap().form.iter().find(|f| f.name.ends_with("note")).unwrap().name.clone();
+        assert_eq!(
+            parent.session.get(xfa_id).unwrap().form.iter().find(|f| f.name == field_name).unwrap().value,
+            vec!["InitDefault".to_string()],
+            "initialize script ran when parent opened the XFA form"
+        );
+        parent
+            .session
+            .apply(
+                xfa_id,
+                pdfcraft_engine::Edit::SetFieldValue { name: field_name.clone(), value: pdfcraft_engine::FieldValue::Text("UserEdit".into()) },
+            )
+            .unwrap();
+        parent.placed_signatures.insert(xfa_id);
+        parent.redactions.insert(xfa_id, crate::Redactions { applied: 1, ..Default::default() });
+        assert!(parent.open_tab_in_new_window(1, None));
+        let req = launched.lock().unwrap().remove(0);
+        let handoff = req.handoff.expect("XFA handoff staged");
+        let ack = req.open_ack.expect("open_ack created");
+
+        let mut child = crate::PdfCraftApp::new();
+        child.enable_recovery(store.clone());
+        child.session.set_javascript(true);
+        child.set_open_ack(store.clone(), ack);
+        child.open_handoff_with_launch_options(&handoff, None, Vec::new()).unwrap();
+        let child_id = child.views[0].id;
+        let child_doc = child.session.get(child_id).unwrap();
+        assert_eq!(
+            child_doc.form.iter().find(|f| f.name == field_name).unwrap().value,
+            vec!["UserEdit".to_string()],
+            "user edit in XFA form survives handoff with JS enabled"
+        );
+        assert!(child.placed_signatures.contains(&child_id), "placed_signatures survives handoff");
+        assert_eq!(child.redactions.get(&child_id).copied().unwrap_or_default().applied, 1, "redactions survive handoff");
+        assert!(child.session.autosave_snapshots().is_empty(), "child persisted its own recovery snapshot before confirming");
+        assert!(!store.has_handoff(&handoff), "handoff bundle removed after durable autosave");
+        // Even after another edit in the child, File ▸ Revert stays disabled until saved.
+        child.session.apply(child_id, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
+        let revert_spec = pdfcraft_engine::commands::command("file.revert").unwrap();
+        assert!(!child.command_enabled(revert_spec), "File ▸ Revert disabled on handed-off dirty doc until saved");
+        assert!(child.session.revert(child_id).is_err(), "Session::revert refuses handed-off dirty doc");
+        let saved_bytes = child.session.save_bytes(child_id).unwrap();
+        child.session.mark_saved(child_id, saved_bytes, Some("/tmp/xfa-saved.pdf".into())).unwrap();
+        child.session.apply(child_id, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
+        assert!(child.command_enabled(revert_spec), "File ▸ Revert re-enabled once saved");
+
+        // Parent closes its XFA tab once child confirmed the exact post-open bytes.
+        parent.poll_pending_window_moves(&ctx);
+        assert_eq!(parent.views.len(), 1, "parent closed XFA source tab after child confirmed");
+
+        // 2. If the child cannot persist a recovery snapshot for a dirty handoff (no recovery store
+        //    enabled), open_handoff fails and fails open_ack so the parent keeps its tab open.
+        parent.open_bytes("dirty.pdf", Some("/tmp/dirty.pdf".into()), base_pdf.to_vec()).unwrap();
+        let dirty_id = parent.views[1].id;
+        parent.session.apply(dirty_id, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
+        assert!(parent.open_tab_in_new_window(1, None));
+        let req2 = launched.lock().unwrap().remove(0);
+        let handoff2 = req2.handoff.unwrap();
+        let ack2 = req2.open_ack.unwrap();
+        let mut child_no_rec = crate::PdfCraftApp::new();
+        child_no_rec.restart_store = Some(store.clone());
+        child_no_rec.set_open_ack(store.clone(), ack2);
+        assert!(child_no_rec.open_handoff_with_launch_options(&handoff2, None, Vec::new()).is_err());
+        assert!(child_no_rec.views.is_empty());
+        parent.poll_pending_window_moves(&ctx);
+        assert_eq!(parent.views.len(), 2, "parent keeps source tab when child cannot persist recovery snapshot");
+        assert!(!store.has_handoff(&handoff2), "failed handoff bundle removed");
+
+        // 3. In-memory password form field values block handoff so save_bytes cannot silently drop them.
+        parent
+            .session
+            .apply(
+                dirty_id,
+                pdfcraft_engine::Edit::AddField {
+                    page: 0,
+                    rect: [72.0, 700.0, 220.0, 724.0],
+                    kind: pdfcraft_engine::NewField::Text { multiline: false },
+                    name: Some("secret_pin".into()),
+                },
+            )
+            .unwrap();
+        parent
+            .session
+            .apply(
+                dirty_id,
+                pdfcraft_engine::Edit::SetFieldProps {
+                    name: "secret_pin".into(),
+                    props: Box::new(pdfcraft_engine::FieldProps {
+                        flags: vec![(pdfcraft_engine::field_flags::PASSWORD, true)],
+                        ..Default::default()
+                    }),
+                },
+            )
+            .unwrap();
+        parent
+            .session
+            .apply(
+                dirty_id,
+                pdfcraft_engine::Edit::SetFieldValue {
+                    name: "secret_pin".into(),
+                    value: pdfcraft_engine::FieldValue::Secret(pdfcraft_engine::Secret::new("1234")),
+                },
+            )
+            .unwrap();
+        assert_eq!(parent.tab_detach_block_reason(1), Some("Clear password fields or save the document first to open it in a new window."));
+        assert!(!parent.open_tab_in_new_window(1, None));
+        assert!(launched.lock().unwrap().is_empty(), "password-filled form does not stage handoff");
+
+        // 4. Single-tab handoff is still tracked for cleanup on failure and on window exit while
+        //    keeping the sole tab open.
+        let mut solo = crate::PdfCraftApp::new();
+        solo.enable_recovery(store.clone());
+        let solo_launched = std::sync::Arc::new(std::sync::Mutex::new(Vec::<crate::new_window::NewWindowRequest>::new()));
+        let solo_sink = std::sync::Arc::clone(&solo_launched);
+        solo.new_window_launcher = Some(std::sync::Arc::new(move |req| {
+            solo_sink.lock().unwrap().push(req.clone());
+            Ok(())
+        }));
+        solo.open_bytes("solo.pdf", None, base_pdf.to_vec()).unwrap();
+        assert!(solo.open_tab_in_new_window(0, None));
+        let solo_req = solo_launched.lock().unwrap().remove(0);
+        let solo_handoff = solo_req.handoff.unwrap();
+        assert!(store.has_handoff(&solo_handoff));
+        solo.cleanup_pending_window_moves();
+        assert!(!store.has_handoff(&solo_handoff), "single-tab handoff cleaned up on parent exit");
+        assert_eq!(solo.views.len(), 1, "single tab stays open");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

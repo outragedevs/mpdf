@@ -901,7 +901,13 @@ mod tests {
         let store = pdfcraft_ui_egui::RecoveryStore::new(&dir);
         let bytes = pdfcraft_engine::Session::new().create_blank(595.0, 842.0, 3).unwrap();
         let fp = pdfcraft_ui_egui::RecoveryStore::content_fingerprint(&bytes);
-        let meta = pdfcraft_ui_egui::HandoffMeta { name: "Draft.pdf".into(), path: Some("/tmp/Draft.pdf".into()), dirty: true };
+        let meta = pdfcraft_ui_egui::HandoffMeta {
+            name: "Draft.pdf".into(),
+            path: Some("/tmp/Draft.pdf".into()),
+            dirty: true,
+            placed_signature: true,
+            redactions: pdfcraft_ui_egui::Redactions { applied: 1, ..Default::default() },
+        };
         let handoff_name = store.write_handoff(&meta, &bytes).unwrap();
         let ack_name = store.create_open_ack().unwrap();
 
@@ -917,11 +923,18 @@ mod tests {
         assert_eq!(doc.name, "Draft.pdf");
         assert_eq!(doc.path.as_deref(), Some("/tmp/Draft.pdf"));
         assert!(doc.dirty, "dirty flag preserved across handoff");
-        assert!(!app.session.autosave_snapshots().is_empty(), "handed-off dirty document is immediately due for autosave");
+        assert!(!doc.has_revert_base(), "handed-off dirty document disables Revert until saved");
+        assert!(app.session.autosave_snapshots().is_empty(), "dirty handoff persisted its recovery snapshot before confirming");
+        assert_eq!(app.redactions.get(&id).copied().unwrap_or_default().applied, 1, "redaction state preserved across handoff");
         assert_eq!(app.views[0].current, 2, "--page 3 applied");
         assert!((app.views[0].zoom - 1.5).abs() < 0.01, "--zoom 150 applied");
         assert_eq!(store.poll_open_ack(&ack_name), pdfcraft_ui_egui::OpenAckState::Opened(Some(fp)));
         assert!(store.take_handoff(&handoff_name).is_err(), "handoff bundle deleted after open");
+
+        // Verify the child wrote a real recovery snapshot on disk before confirming open_ack.
+        let snapshot_count =
+            std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().ends_with(".pdf")).count();
+        assert_eq!(snapshot_count, 1, "child wrote its own recovery snapshot immediately");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

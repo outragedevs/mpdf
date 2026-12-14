@@ -133,6 +133,10 @@ impl PdfCraftApp {
         match spec.needs {
             commands::Needs::Undo => tl!("Nothing to undo").to_string(),
             commands::Needs::Redo => tl!("Nothing to redo").to_string(),
+            commands::Needs::Revert => match self.active_ids().and_then(|(_, id)| self.session.get(id)) {
+                Some(d) if !d.has_revert_base() => tl!("Save the document first to revert to a saved version").to_string(),
+                _ => tl!("Nothing to undo").to_string(),
+            },
             commands::Needs::FillForms if self.active.is_some() => tl!("This document has no form fields you can fill in").to_string(),
             commands::Needs::HasComments if self.active.is_some() => tl!("This document has no comments to flatten").to_string(),
             commands::Needs::HasFields if self.active.is_some() => tl!("This document has no form fields to flatten").to_string(),

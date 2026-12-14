@@ -133,6 +133,10 @@ pub(crate) struct Editor {
     /// extract, create) or one restored from recovery. It stays unsaved until a save, whatever
     /// undo brings back, or closing it would lose the whole document without asking.
     pub(crate) unsaved_file: bool,
+    /// [`Self::saved`] is an intermediate handed-off snapshot rather than the document's last
+    /// saved file on disk: `File ▸ Revert` must stay disabled until a save establishes a real
+    /// saved baseline in this window.
+    pub(crate) no_revert_base: bool,
     pub(crate) undo: Vec<Snapshot>,
     pub(crate) redo: Vec<Snapshot>,
     pub(crate) keys: Keys,

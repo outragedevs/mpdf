@@ -1274,9 +1274,9 @@ impl PdfCraftApp {
     }
 
     /// Consume a one-shot `--handoff <name>` bundle staged by a parent window for an unsaved or
-    /// pathless non-encrypted tab, restoring its title, dirty state and Save-As path suggestion
-    /// (`recovered_paths`, #3923), applying launch view options (`--page`, `--zoom`, …), and
-    /// settling `--open-ack` with the handed-off bytes' content fingerprint.
+    /// pathless non-encrypted tab, restoring its title, dirty state, Save-As path suggestion
+    /// (`recovered_paths`, #3923), Fill & Sign lock prompt state and redaction naming state,
+    /// persisting a durable recovery snapshot before deleting the bundle or confirming `--open-ack`.
     pub fn open_handoff_with_launch_options(
         &mut self,
         name: &str,
@@ -1284,10 +1284,11 @@ impl PdfCraftApp {
         launch_options: Vec<(String, String)>,
     ) -> Result<(), String> {
         let open_ack = self.startup_open_ack.take();
-        let (meta, bytes) = match self.take_handoff(name) {
+        let (meta, bytes) = match self.read_handoff(name) {
             Ok(bundle) => bundle,
             Err(e) => {
                 let msg = e.to_string();
+                self.remove_handoff(name);
                 if let Some((store, ack)) = open_ack {
                     store.write_open_ack(&ack, false);
                 }
@@ -1295,29 +1296,54 @@ impl PdfCraftApp {
                 return Err(msg);
             }
         };
-        let fingerprint = RecoveryStore::content_fingerprint(&bytes);
+        let bytes = std::sync::Arc::new(bytes);
         self.startup_superseded = true;
         self.apply_status_captions(i18n::Lang::from_pref(&self.language));
-        let before = self.views.len();
-        if let Err(e) = self.try_open(&meta.name, None, std::sync::Arc::new(bytes), None, true) {
-            if let Some((store, ack)) = open_ack {
-                store.write_open_ack(&ack, false);
+        // Skip XFA open-time dataset import and opening scripts (`without_xfa_on_open`): the
+        // parent window already initialized the form, so re-running opening scripts would overwrite
+        // the user's edits before confirming the handoff.
+        let context = self.session.open_context().with_highlight(self.view_defaults.highlight_fields).without_xfa_on_open();
+        let prepared = match context.prepare_open(&meta.name, None, bytes.clone(), None) {
+            Ok(prepared) => prepared,
+            Err(pdfcraft_render::OpenError::NeedsPassword | pdfcraft_render::OpenError::WrongPassword) => {
+                self.remove_handoff(name);
+                if let Some((store, ack)) = open_ack {
+                    store.write_open_ack(&ack, false);
+                }
+                let msg = "encrypted documents cannot be handed off".to_string();
+                self.notify_fmt("Couldn't open the handed-off document: {e}", &[("e", &msg)]);
+                return Err(msg);
             }
-            self.notify_fmt("Couldn't open the handed-off document: {e}", &[("e", &e)]);
-            return Err(e);
-        }
-        // Defense in depth: never accept an encrypted PDF via a handoff bundle (neither password-
-        // prompted nor blank-password encrypted), so passwords never cross process boundaries.
-        let encrypted_or_missing = self.password_prompt.is_some()
-            || self.views.len() <= before
-            || self.views.last().and_then(|v| self.session.get(v.id)).is_none_or(|d| d.info.encrypted);
+            Err(e) => {
+                let msg = e.to_string();
+                self.remove_handoff(name);
+                if let Some((store, ack)) = open_ack {
+                    store.write_open_ack(&ack, false);
+                }
+                self.notify_fmt("Couldn't open the handed-off document: {e}", &[("e", &msg)]);
+                return Err(msg);
+            }
+        };
+        let id = match self.finish_open(&meta.name, None, bytes.len(), prepared, true) {
+            Ok(id) => id,
+            Err(e) => {
+                self.remove_handoff(name);
+                if let Some((store, ack)) = open_ack {
+                    store.write_open_ack(&ack, false);
+                }
+                self.notify_fmt("Couldn't open the handed-off document: {e}", &[("e", &e)]);
+                return Err(e);
+            }
+        };
+        let view_idx = self.views.iter().rposition(|v| v.id == id);
+        // Defense in depth: never accept an encrypted PDF via a handoff bundle (including
+        // blank-password encrypted PDFs), so passwords and plaintext never cross process boundaries.
+        let encrypted_or_missing = view_idx.is_none() || self.session.get(id).is_none_or(|d| d.info.encrypted);
         if encrypted_or_missing {
-            if self.password_prompt.is_some() {
-                self.password_prompt = None;
+            if let Some(idx) = view_idx {
+                self.close_tab(idx);
             }
-            if self.views.len() > before {
-                self.close_tab(self.views.len() - 1);
-            }
+            self.remove_handoff(name);
             if let Some((store, ack)) = open_ack {
                 store.write_open_ack(&ack, false);
             }
@@ -1325,21 +1351,42 @@ impl PdfCraftApp {
             self.notify_fmt("Couldn't open the handed-off document: {e}", &[("e", &msg)]);
             return Err(msg);
         }
-        let view_idx = self.views.len() - 1;
-        let id = self.views[view_idx].id;
+        let Some(view_idx) = view_idx else {
+            return Err("the document could not be opened".into());
+        };
         let suggested_path = meta.path.filter(|p| !p.is_empty());
         self.session.mark_handed_off(id, suggested_path.clone(), meta.dirty);
         if suggested_path.is_some() {
             self.recovered_paths.insert(id);
         }
+        if meta.placed_signature {
+            self.placed_signatures.insert(id);
+        }
+        if meta.redactions.applied > 0 || meta.redactions.restores_saved() {
+            self.redactions.insert(id, meta.redactions);
+        }
+        // Persist a durable recovery snapshot BEFORE removing the handoff bundle or confirming
+        // `--open-ack` so there is never a crash-recovery gap after the parent closes its tab.
+        if meta.dirty && !self.autosave_doc_now(id) {
+            self.close_tab(view_idx);
+            self.remove_handoff(name);
+            if let Some((store, ack)) = open_ack {
+                store.write_open_ack(&ack, false);
+            }
+            let msg = "couldn't persist crash-recovery snapshot".to_string();
+            self.notify_fmt("Couldn't open the handed-off document: {e}", &[("e", &msg)]);
+            return Err(msg);
+        }
+        let opened_fingerprint = self.session.get(id).map(|d| RecoveryStore::content_fingerprint(&d.bytes));
         if let Some((layout, continuous)) = display_override
             && let Some(view) = self.views.get_mut(view_idx)
         {
             view.set_display(layout, continuous);
         }
         self.run_or_defer_doc_then(id, launch_options, None);
+        self.remove_handoff(name);
         if let Some((store, ack)) = open_ack {
-            store.write_open_ack_with_fingerprint(&ack, true, Some(&fingerprint));
+            store.write_open_ack_with_fingerprint(&ack, true, opened_fingerprint.as_deref());
         }
         Ok(())
     }

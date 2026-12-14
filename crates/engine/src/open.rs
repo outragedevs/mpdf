@@ -17,6 +17,7 @@ use crate::{
 pub struct OpenContext {
     now: Option<i64>,
     js_off: bool,
+    skip_xfa_on_open: bool,
     trust: Arc<TrustStore>,
     highlight: bool,
     captions: Arc<StatusCaptions>,
@@ -67,6 +68,14 @@ impl OpenContext {
         self
     }
 
+    /// Skip running XFA open-time dataset import and opening scripts (`xfa::on_open`) while
+    /// preparing this document. Used when opening a document handed off from another window where
+    /// opening scripts already ran and user edits must not be overwritten.
+    pub fn without_xfa_on_open(mut self) -> Self {
+        self.skip_xfa_on_open = true;
+        self
+    }
+
     /// Prepare a document without mutating the session that supplied this context.
     pub fn prepare_open(
         &self,
@@ -87,6 +96,7 @@ impl Session {
         OpenContext {
             now: self.now(),
             js_off: self.js_off,
+            skip_xfa_on_open: false,
             trust: self.trust.clone(),
             highlight: self.field_highlight,
             captions: self.captions.clone(),
@@ -171,6 +181,12 @@ impl Session {
                     }
                 }
             }
+            // A document handed off from another window already ran XFA dataset sync and opening
+            // scripts there; keep its existing layout and current field values untouched.
+            (Some(_), Ok(Ok(cos))) if context.skip_xfa_on_open => {
+                let report = pdfcraft_xfa::existing_layout(&cos);
+                (bytes, info, Ok(Ok(cos)), report)
+            }
             // A static XFA form, or a dynamic one laid out earlier: its datasets may hold values
             // filled in by another viewer since; give the fields those values.
             (Some(_), Ok(Ok(cos))) => {
@@ -227,7 +243,7 @@ impl Session {
             _ => None,
         };
         let (bytes, info, cos) = match (&xfa, cos) {
-            (Some(_), Ok(Ok(cos))) if !context.js_off => match xfa_template.clone() {
+            (Some(_), Ok(Ok(cos))) if !context.js_off && !context.skip_xfa_on_open => match xfa_template.clone() {
                 Some(tpl) => {
                     let mut work = cos.clone();
                     let pages = info.pages.len();
@@ -327,6 +343,7 @@ impl Session {
                         saved,
                         saved_keys: keys.clone(),
                         unsaved_file: false,
+                        no_revert_base: false,
                         undo: Vec::new(),
                         redo: Vec::new(),
                         keys,
