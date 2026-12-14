@@ -1116,7 +1116,8 @@ fn configure_platform_window(
                     }
                 })
                 .collect();
-            let (_, phys) = startup::place_on_monitors(pos, &monitors);
+            let outer = window.outer_size();
+            let (_, phys) = startup::place_on_monitors(pos, (outer.width, outer.height), &monitors);
             window.set_fullscreen(None);
             window.set_maximized(false);
             let (px, py) = phys.unwrap_or((pos.x.round() as i32, pos.y.round() as i32));
@@ -1169,7 +1170,10 @@ fn app_creator<'a>(
         read_only_settings,
         settings_lock_error,
         window_pos,
+        #[cfg(not(target_os = "macos"))]
         window_pos_physical,
+        #[cfg(target_os = "macos")]
+            window_pos_physical: _,
         open_ack,
         javascript,
         integrated,

@@ -279,12 +279,13 @@ pub(super) struct MonitorInfo {
     pub scale: f64,
 }
 
-/// Clamp an explicit `--window-pos` (in unified physical desktop pixels) onto the nearest
-/// available monitor, returning both the clamped logical position (in that monitor's scale) and
-/// exact physical pixels. Because physical virtual-screen rectangles never overlap across
-/// mixed-DPI monitors, monitor selection is completely independent of enumeration order.
+/// Clamp an explicit `--window-pos` / `--window-pos-px` (in unified physical desktop pixels) onto
+/// the nearest available monitor so the window (`window_size_px`, falling back to a minimum edge
+/// margin when `(0, 0)`) stays inside that monitor's usable area. Because physical virtual-screen
+/// rectangles never overlap across mixed-DPI monitors, monitor selection is completely independent
+/// of enumeration order.
 #[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code, reason = "used on Windows/Linux and tests"))]
-pub(super) fn place_on_monitors(pos_px: egui::Pos2, monitors: &[MonitorInfo]) -> (egui::Pos2, Option<(i32, i32)>) {
+pub(super) fn place_on_monitors(pos_px: egui::Pos2, window_size_px: (u32, u32), monitors: &[MonitorInfo]) -> (egui::Pos2, Option<(i32, i32)>) {
     const EDGE_MARGIN_POINTS: f64 = 64.0;
     let phys_rect = |m: MonitorInfo| {
         let min_x = f64::from(m.origin_px.0);
@@ -295,10 +296,12 @@ pub(super) fn place_on_monitors(pos_px: egui::Pos2, monitors: &[MonitorInfo]) ->
     };
     let clamp_in = |m: MonitorInfo| {
         let scale = if m.scale.is_finite() && m.scale > 0.0 { m.scale } else { 1.0 };
-        let margin_px = (EDGE_MARGIN_POINTS * scale).round();
+        let min_margin = (EDGE_MARGIN_POINTS * scale).round();
+        let margin_x = if window_size_px.0 > 0 { f64::from(window_size_px.0) } else { min_margin };
+        let margin_y = if window_size_px.1 > 0 { f64::from(window_size_px.1) } else { min_margin };
         let (min_x, min_y, max_x, max_y) = phys_rect(m);
-        let clamp_max_x = (max_x - margin_px).max(min_x);
-        let clamp_max_y = (max_y - margin_px).max(min_y);
+        let clamp_max_x = (max_x - margin_x).max(min_x);
+        let clamp_max_y = (max_y - margin_y).max(min_y);
         let px_x = f64::from(pos_px.x).clamp(min_x, clamp_max_x).round() as i32;
         let px_y = f64::from(pos_px.y).clamp(min_y, clamp_max_y).round() as i32;
         let logical = egui::pos2((f64::from(px_x) / scale) as f32, (f64::from(px_y) / scale) as f32);
@@ -786,17 +789,20 @@ mod tests {
         let reversed = [hidpi_right, primary, left];
 
         // A point at x = 1600 belongs unambiguously to `primary` (0..1920) regardless of monitor order.
-        assert_eq!(place_on_monitors(egui::pos2(1600.0, 150.0), &forward), (egui::pos2(1600.0, 150.0), Some((1600, 150))));
-        assert_eq!(place_on_monitors(egui::pos2(1600.0, 150.0), &reversed), (egui::pos2(1600.0, 150.0), Some((1600, 150))));
+        assert_eq!(place_on_monitors(egui::pos2(1600.0, 150.0), (0, 0), &forward), (egui::pos2(1600.0, 150.0), Some((1600, 150))));
+        assert_eq!(place_on_monitors(egui::pos2(1600.0, 150.0), (0, 0), &reversed), (egui::pos2(1600.0, 150.0), Some((1600, 150))));
+        // With an explicit window size (1440x920), a drop near the bottom-right corner of primary
+        // clamps to (480, 160) so the whole window stays on-screen instead of dangling off the edge.
+        assert_eq!(place_on_monitors(egui::pos2(1850.0, 1050.0), (1440, 920), &forward), (egui::pos2(480.0, 160.0), Some((480, 160))));
         // A point at x = 2400 belongs unambiguously to `hidpi_right` (1920..4800, scale 1.5x).
-        assert_eq!(place_on_monitors(egui::pos2(2400.0, 150.0), &forward), (egui::pos2(1600.0, 100.0), Some((2400, 150))));
-        assert_eq!(place_on_monitors(egui::pos2(2400.0, 150.0), &reversed), (egui::pos2(1600.0, 100.0), Some((2400, 150))));
+        assert_eq!(place_on_monitors(egui::pos2(2400.0, 150.0), (0, 0), &forward), (egui::pos2(1600.0, 100.0), Some((2400, 150))));
+        assert_eq!(place_on_monitors(egui::pos2(2400.0, 150.0), (0, 0), &reversed), (egui::pos2(1600.0, 100.0), Some((2400, 150))));
         // Left negative-coordinate monitor.
-        assert_eq!(place_on_monitors(egui::pos2(-1500.0, 100.0), &forward), (egui::pos2(-1500.0, 100.0), Some((-1500, 100))));
+        assert_eq!(place_on_monitors(egui::pos2(-1500.0, 100.0), (0, 0), &forward), (egui::pos2(-1500.0, 100.0), Some((-1500, 100))));
         // Far off-screen right snaps to hidpi_right's right edge minus 64*1.5 = 96 physical px (4704).
-        assert_eq!(place_on_monitors(egui::pos2(9000.0, 200.0), &forward), (egui::pos2(3136.0, 200.0 / 1.5), Some((4704, 200))));
+        assert_eq!(place_on_monitors(egui::pos2(9000.0, 200.0), (0, 0), &forward), (egui::pos2(3136.0, 200.0 / 1.5), Some((4704, 200))));
         // Empty monitor list returns position unchanged with no physical override.
-        assert_eq!(place_on_monitors(egui::pos2(40.0, 50.0), &[]), (egui::pos2(40.0, 50.0), None));
+        assert_eq!(place_on_monitors(egui::pos2(40.0, 50.0), (0, 0), &[]), (egui::pos2(40.0, 50.0), None));
         assert_eq!(
             destination_monitor_for_point(egui::pos2(1600.0, 150.0), &forward),
             Some(pdfcraft_ui_egui::DestinationMonitor {

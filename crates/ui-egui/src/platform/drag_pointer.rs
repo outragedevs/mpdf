@@ -244,9 +244,10 @@ pub(crate) fn step_lost_tab_drag(
     let Some(pos) = system_pos().or(last_pos).filter(|p| p.x.is_finite() && p.y.is_finite()) else {
         return LostDragOutcome::None;
     };
-    if !state.pointer_gone {
-        // Pointer already re-entered the window after a lost outside mouse-up: clear egui's stuck
-        // held-button state without committing a drop at the new inside coordinates.
+    if !state.pointer_gone || (window.is_positive() && window.contains(pos)) {
+        // Pointer already re-entered the window (either via `raw.events` or already observed by
+        // the live OS cursor query) after a lost outside mouse-up: clear egui's stuck held-button
+        // state without committing a drop at the new inside coordinates.
         raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
         return LostDragOutcome::SynthesizedCancel;
     }
@@ -400,8 +401,12 @@ fn compute_drop_window_position(
     let offset_scale = dest_offset_scale_at(cursor).filter(|s| s.is_finite() && *s > 0.0).unwrap_or(coord_scale);
     let mut placed = cursor - TEAR_OFF_TAB_OFFSET * offset_scale;
     if let Some(bounds) = monitor_bounds_at(cursor).filter(|b| b.is_positive()) {
-        let max_x = (bounds.right() - 1.0).max(bounds.left());
-        let max_y = (bounds.bottom() - 1.0).max(bounds.top());
+        // Keep the newly opened window (default size scaled for the destination monitor) inside
+        // the destination monitor's usable work area rather than dangling off its right/bottom edge.
+        let win_w = (crate::window_state::DEFAULT_SIZE[0] * offset_scale).max(1.0);
+        let win_h = (crate::window_state::DEFAULT_SIZE[1] * offset_scale).max(1.0);
+        let max_x = (bounds.right() - win_w).max(bounds.left());
+        let max_y = (bounds.bottom() - win_h).max(bounds.top());
         placed.x = placed.x.clamp(bounds.left(), max_x);
         placed.y = placed.y.clamp(bounds.top(), max_y);
     }
@@ -553,6 +558,13 @@ mod tests {
             Some(egui::pos2(2152.0, 134.0))
         );
 
+        // Dropping near the bottom-right corner of monitor 1 (`1920x1080`) clamps by default
+        // window size (`1440x920`) so the whole new window stays visible inside the work area.
+        assert_eq!(
+            compute_drop_window_position(Some(inner), egui::pos2(1810.0, 1020.0), 1.0, None, monitor_for, scale_for),
+            Some(egui::pos2(480.0, 160.0))
+        );
+
         // Missing viewport geometry + no fallback, or non-finite local coordinates, yield None.
         assert_eq!(compute_drop_window_position(None, egui::pos2(900.0, 100.0), 1.0, None, |_| None, |_| None), None);
         assert_eq!(compute_drop_window_position(Some(inner), egui::pos2(f32::NAN, 100.0), 1.0, None, |_| None, |_| None), None);
@@ -644,6 +656,20 @@ mod tests {
                 egui::Event::PointerMoved(inside),
                 egui::Event::PointerButton { pos: inside, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
             ]
+        );
+
+        // 4c. Even when `state.pointer_gone` is still true (no PointerMoved inside `raw.events`
+        //     yet), if the live OS cursor query already reports an inside coordinate, cancel
+        //     instead of committing a drop inside the window.
+        let mut live_back_up = TabDragRecovery { active_places: 1, mouse_held: true, pointer_gone: true };
+        let mut raw_empty = egui::RawInput::default();
+        assert_eq!(
+            step_lost_tab_drag(&mut raw_empty, &mut live_back_up, false, window, Some(outside), || Some(false), || Some(inside)),
+            LostDragOutcome::SynthesizedCancel
+        );
+        assert_eq!(
+            raw_empty.events,
+            vec![egui::Event::PointerButton { pos: inside, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]
         );
 
         // 5. PointerGone arriving on the same frame a drag starts is preserved unless a later

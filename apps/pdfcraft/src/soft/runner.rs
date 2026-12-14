@@ -761,6 +761,7 @@ impl<'a> Running<'a> {
         let largest = largest_monitor(zoom, event_loop);
         let mut builder = viewport;
         let mut explicit_phys_pos: Option<(i32, i32)> = None;
+        let mut explicit_monitors = Vec::new();
         if let Some(settings) = &mut restored {
             settings.clamp_size_to_sane_values(largest);
             settings.clamp_position_to_monitors(zoom, event_loop);
@@ -770,7 +771,7 @@ impl<'a> Running<'a> {
                 builder = builder.with_inner_size(size.min(largest));
             }
             if let Some(pos) = explicit_pos {
-                let monitors: Vec<crate::startup::MonitorInfo> = event_loop
+                explicit_monitors = event_loop
                     .available_monitors()
                     .map(|m| {
                         let origin = m.position();
@@ -782,7 +783,7 @@ impl<'a> Running<'a> {
                         }
                     })
                     .collect();
-                let (logical, phys) = crate::startup::place_on_monitors(pos, &monitors);
+                let (logical, phys) = crate::startup::place_on_monitors(pos, (0, 0), &explicit_monitors);
                 builder = builder.with_position(logical);
                 explicit_phys_pos = phys;
             }
@@ -794,10 +795,14 @@ impl<'a> Running<'a> {
             Ok(opened) => opened,
             Err(reason) => return Err(Failed::BeforeApp { reason, app_creator }),
         };
-        if let Some((px, py)) = explicit_phys_pos {
-            // Apply exact physical coordinates using the destination monitor's DPI scale while the
-            // window is still hidden so mixed-DPI monitors land where requested.
-            window.set_outer_position(winit::dpi::PhysicalPosition::new(px, py));
+        if let Some(pos) = explicit_pos.filter(|_| restored.is_none()) {
+            let outer = window.outer_size();
+            let (_, clamped) = crate::startup::place_on_monitors(pos, (outer.width, outer.height), &explicit_monitors);
+            if let Some((px, py)) = clamped.or(explicit_phys_pos) {
+                // Apply exact physical coordinates clamped by the real outer window size while the
+                // window is still hidden so mixed-DPI monitors land cleanly on-screen.
+                window.set_outer_position(winit::dpi::PhysicalPosition::new(px, py));
+            }
         } else if let Some(settings) = &restored {
             settings.initialize_window(&window);
         }
