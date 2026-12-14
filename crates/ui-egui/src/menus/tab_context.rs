@@ -12,9 +12,18 @@ const PENDING_WINDOW_MOVE_POLL: std::time::Duration = std::time::Duration::from_
 pub(crate) struct PendingWindowMove {
     tab_key: u64,
     doc_id: DocId,
+    expected_path: String,
+    expected_generation: u64,
     ack_name: String,
     store: crate::RecoveryStore,
     started: std::time::Instant,
+}
+
+/// Complete a per-request one-shot open confirmation marker once.
+pub(crate) fn complete_ack(ack: Option<(crate::RecoveryStore, String)>, opened: bool) {
+    if let Some((store, name)) = ack {
+        store.write_open_ack(&name, opened);
+    }
 }
 
 pub(crate) enum Action {
@@ -65,14 +74,23 @@ impl crate::PdfCraftApp {
         }
     }
 
-    /// Launch a new independent window using [`Self::new_window_launcher`].
-    /// Returns `true` when the new process was started.
+    /// Invoke [`Self::new_window_launcher`] directly and return the raw result (used by the UI
+    /// control channel so callers receive launch errors rather than a silent success reply).
+    pub(crate) fn launch_new_window(&self, request: &crate::new_window::NewWindowRequest) -> Result<(), String> {
+        let Some(launcher) = self.new_window_launcher.as_ref() else {
+            return Err("New windows are not available here".into());
+        };
+        launcher(request)
+    }
+
+    /// Launch a new independent window using [`Self::new_window_launcher`], reporting any error
+    /// through the UI notice bar. Returns `true` when the new process was started.
     pub fn open_new_window(&mut self, request: crate::new_window::NewWindowRequest) -> bool {
-        let Some(launcher) = self.new_window_launcher.clone() else {
+        if self.new_window_launcher.is_none() {
             self.notify_tr("New windows are not available here");
             return false;
-        };
-        match launcher(&request) {
+        }
+        match self.launch_new_window(&request) {
             Ok(()) => true,
             Err(e) => {
                 self.notify_fmt("Couldn't open a new window: {e}", &[("e", &e)]);
@@ -81,23 +99,37 @@ impl crate::PdfCraftApp {
         }
     }
 
-    /// Record the one-shot `--open-ack` confirmation marker that this child window must update
-    /// once its startup document opens or fails.
+    /// Record the one-shot `--open-ack` confirmation marker that will be bound to this child
+    /// window's startup target document open request.
     pub fn set_open_ack(&mut self, store: crate::RecoveryStore, name: String) {
         if crate::RecoveryStore::is_open_ack_name(&name) {
-            self.open_ack = Some((store, name));
+            self.startup_open_ack = Some((store, name));
         }
     }
 
-    /// Complete the one-shot `--open-ack` confirmation marker once (subsequent calls are no-ops).
-    pub(crate) fn complete_open_ack(&mut self, opened: bool) {
-        if let Some((store, name)) = self.open_ack.take() {
-            store.write_open_ack(&name, opened);
+    /// Whether a startup `--open-ack` marker has not yet been claimed by a document open request.
+    pub fn startup_open_ack_pending(&self) -> bool {
+        self.startup_open_ack.is_some()
+    }
+
+    /// Complete any still-unclaimed or in-flight open confirmation markers as failed (called when
+    /// startup has no target file or when the window exits before opening completes).
+    pub fn fail_unfinished_open_acks(&mut self) {
+        complete_ack(self.startup_open_ack.take(), false);
+        if let Some(prompt) = self.password_prompt.as_mut() {
+            complete_ack(prompt.open_ack.take(), false);
+        }
+        for pending in &mut self.pending_opens {
+            complete_ack(pending.open_ack.take(), false);
+        }
+        for deferred in &mut self.deferred_opens {
+            complete_ack(deferred.open_ack.take(), false);
         }
     }
 
     /// Poll child windows that are opening tabs moved from this window; close a source tab only
-    /// after its child confirms the file opened and the tab still has no unsaved work.
+    /// after its child confirms the file opened and the tab still holds the exact same clean
+    /// document (same path and edit generation, no unsaved work).
     pub(crate) fn poll_pending_window_moves(&mut self, ctx: &egui::Context) {
         if self.pending_window_moves.is_empty() {
             return;
@@ -106,7 +138,7 @@ impl crate::PdfCraftApp {
         let mut still_pending = false;
         self.pending_window_moves.retain(|pending| match pending.store.poll_open_ack(&pending.ack_name) {
             crate::OpenAckState::Opened => {
-                to_close.push((pending.tab_key, pending.doc_id));
+                to_close.push((pending.tab_key, pending.doc_id, pending.expected_path.clone(), pending.expected_generation));
                 false
             }
             crate::OpenAckState::Failed => false,
@@ -120,10 +152,14 @@ impl crate::PdfCraftApp {
                 }
             }
         });
-        for (tab_key, doc_id) in to_close {
+        for (tab_key, doc_id, expected_path, expected_generation) in to_close {
             if self.views.len() > 1
                 && let Some(index) = self.tab_with_key(tab_key)
                 && self.views.get(index).is_some_and(|v| v.id == doc_id)
+                && self
+                    .session
+                    .get(doc_id)
+                    .is_some_and(|d| d.path.as_deref() == Some(expected_path.as_str()) && d.edit_generation() == expected_generation)
                 && !self.document_has_unsaved_work(doc_id)
                 && self.texts_lost_with(index).is_empty()
             {
@@ -156,7 +192,9 @@ impl crate::PdfCraftApp {
             (view.fit == crate::canvas::Fit::None && view.zoom.is_finite() && view.zoom > 0.0)
                 .then(|| (view.zoom * 100.0).round().clamp(8.0, 6400.0) as u32),
         );
-        let Some(path) = self.session.get(id).and_then(|d| d.path.clone()).filter(|p| !p.is_empty()) else {
+        let Some((path, expected_generation)) =
+            self.session.get(id).and_then(|d| d.path.clone().filter(|p| !p.is_empty()).map(|p| (p, d.edit_generation())))
+        else {
             self.notify_tr("Save the document first to open it in a new window.");
             return false;
         };
@@ -172,7 +210,8 @@ impl crate::PdfCraftApp {
                 None
             }
         });
-        let request = crate::new_window::NewWindowRequest { path: Some(path), page: Some(page), zoom_percent, position, open_ack: ack_name.clone() };
+        let request =
+            crate::new_window::NewWindowRequest { path: Some(path.clone()), page: Some(page), zoom_percent, position, open_ack: ack_name.clone() };
         if !self.open_new_window(request) {
             if let (Some(store), Some(name)) = (ack_store, ack_name) {
                 store.remove_open_ack(&name);
@@ -180,7 +219,15 @@ impl crate::PdfCraftApp {
             return false;
         }
         if let (Some(store), Some(name)) = (ack_store, ack_name) {
-            self.pending_window_moves.push(PendingWindowMove { tab_key, doc_id: id, ack_name: name, store, started: std::time::Instant::now() });
+            self.pending_window_moves.push(PendingWindowMove {
+                tab_key,
+                doc_id: id,
+                expected_path: path,
+                expected_generation,
+                ack_name: name,
+                store,
+                started: std::time::Instant::now(),
+            });
             if let Some(ctx) = &self.ctx {
                 ctx.request_repaint_after(PENDING_WINDOW_MOVE_POLL);
             }
@@ -485,6 +532,21 @@ mod tests {
         app.poll_pending_window_moves(&ctx);
         assert_eq!(app.views.len(), 2, "source tab edited while pending is never discarded");
 
+        // If the user performs Save As on the source tab while pending (clean, new path/generation),
+        // the source tab must still stay open when the old copy's confirmation arrives.
+        let save_as_path = dir.join("saved-as.pdf");
+        let saved_as_str = save_as_path.to_str().unwrap().to_string();
+        app.close_tab(1);
+        app.open_bytes("fourth.pdf", Some("/tmp/fourth.pdf".into()), two_page.to_vec()).unwrap();
+        let fourth_id = app.views[1].id;
+        assert!(app.open_tab_in_new_window(1, None));
+        let save_as_ack = launched.lock().unwrap().remove(0).open_ack.unwrap();
+        app.session.mark_saved(fourth_id, two_page.clone(), Some(saved_as_str)).unwrap();
+        assert!(!app.session.get(fourth_id).unwrap().dirty);
+        store.write_open_ack(&save_as_ack, true);
+        app.poll_pending_window_moves(&ctx);
+        assert_eq!(app.views.len(), 2, "source tab saved under a new path while pending must not close");
+
         // Single remaining tab: launches the new window without requesting a move close.
         app.close_tab(1);
         assert!(app.open_tab_in_new_window(0, None));
@@ -494,6 +556,72 @@ mod tests {
         assert!(single_req.open_ack.is_none());
 
         drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_ack_stays_bound_to_its_target_open_request() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("pdfcraft-ack-bound-{}-{nonce}", std::process::id()));
+        let store = crate::RecoveryStore::new(&dir);
+        let two_page = pdfcraft_engine::Session::new().create_blank(595.0, 842.0, 2).unwrap();
+        let enc_path = dir.join("enc.pdf");
+        let other_path = dir.join("other.pdf");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut enc_session = pdfcraft_engine::Session::new();
+        let enc_id = enc_session.open_new("enc.pdf", two_page.clone()).unwrap();
+        enc_session
+            .apply(enc_id, pdfcraft_engine::Edit::Protect(pdfcraft_engine::Protection { open_password: Some("secret".into()), ..Default::default() }))
+            .unwrap();
+        std::fs::write(&enc_path, &*enc_session.save_bytes(enc_id).unwrap()).unwrap();
+        std::fs::write(&other_path, &*two_page).unwrap();
+
+        let ack = store.create_open_ack().unwrap();
+        let mut child = crate::PdfCraftApp::new();
+        child.set_open_ack(store.clone(), ack.clone());
+        child.open_path_with_launch_options(enc_path.to_str().unwrap(), None, None, Vec::new());
+        assert!(child.password_prompt.is_some());
+        assert_eq!(store.poll_open_ack(&ack), crate::OpenAckState::Pending);
+
+        // Another unrelated background open finishing while the password prompt is up must not
+        // consume or confirm the encrypted document's ack.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let prepared = child.session.prepare_open("other.pdf", Some(other_path.to_str().unwrap().into()), two_page.clone(), None);
+        child.pending_opens.push(crate::PendingOpen {
+            token: 99,
+            receiver,
+            name: "other.pdf".into(),
+            path: Some(other_path.to_str().unwrap().into()),
+            stamp: None,
+            activate: false,
+            after_open: None,
+            recovered: None,
+            then: None,
+            display_override: None,
+            launch_options: Vec::new(),
+            open_ack: None,
+            ready: None,
+        });
+        sender
+            .send(crate::open_worker::ResultMessage {
+                token: 99,
+                kind: crate::open_worker::ResultKind::Prepared { bytes: two_page.clone(), result: Box::new(prepared) },
+            })
+            .unwrap();
+        // `finish_open` runs on `other.pdf`; keep verifying the target ack was NOT confirmed as Opened.
+        child.poll_pending_opens();
+        assert_ne!(store.poll_open_ack(&ack), crate::OpenAckState::Opened, "unrelated open must never confirm target ack");
+
+        // Fresh check with explicit cancel: cancelling the password prompt marks target ack Failed.
+        let ack2 = store.create_open_ack().unwrap();
+        let mut child2 = crate::PdfCraftApp::new();
+        child2.set_open_ack(store.clone(), ack2.clone());
+        child2.open_path_with_launch_options(enc_path.to_str().unwrap(), None, None, Vec::new());
+        assert!(child2.password_prompt.is_some());
+        assert_eq!(store.poll_open_ack(&ack2), crate::OpenAckState::Pending);
+        child2.submit_password(None);
+        assert_eq!(store.poll_open_ack(&ack2), crate::OpenAckState::Failed);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

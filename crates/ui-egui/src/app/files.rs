@@ -148,6 +148,7 @@ impl PdfCraftApp {
             then: request.then,
             display_override: None,
             launch_options: Vec::new(),
+            open_ack: None,
             ready: None,
         });
         Ok(token)
@@ -208,7 +209,7 @@ impl PdfCraftApp {
                 break;
             }
             let Some(next) = queue.pop_front() else { break };
-            self.open_file_request(&next.path, next.after_open, next.then, next.display_override, next.launch_options);
+            self.open_file_request(&next.path, next.after_open, next.then, next.display_override, next.launch_options, next.open_ack);
         }
         // A file put back (the queue filled again) stays ahead of the ones behind it.
         self.deferred_opens.append(&mut queue);
@@ -295,19 +296,19 @@ impl PdfCraftApp {
         match kind {
             open_worker::ResultKind::ReadFailed(reason) => {
                 self.notify_fmt("Couldn't read {name}: {e}", &[("name", &pending.name), ("e", &reason)]);
-                self.complete_open_ack(false);
+                crate::tab_context::complete_ack(pending.open_ack, false);
             }
             open_worker::ResultKind::RemoteFailed(reason) => {
                 self.notify_fmt("Couldn't follow linked PDF: {reason}", &[("reason", &reason)]);
-                self.complete_open_ack(false);
+                crate::tab_context::complete_ack(pending.open_ack, false);
             }
             open_worker::ResultKind::RecoveryFailed(reason) => {
                 self.notify_fmt("Couldn't recover {name}: {e}", &[("name", &pending.name), ("e", &reason)]);
-                self.complete_open_ack(false);
+                crate::tab_context::complete_ack(pending.open_ack, false);
             }
             open_worker::ResultKind::Failed(reason) => {
                 self.notify_fmt("Couldn't open {name}: {reason}", &[("name", &pending.name), ("reason", &reason)]);
-                self.complete_open_ack(false);
+                crate::tab_context::complete_ack(pending.open_ack, false);
             }
             open_worker::ResultKind::Conversion(bytes, kind) => match self.open_converted_as(&pending.name, &bytes, kind) {
                 Ok(()) => {
@@ -320,14 +321,14 @@ impl PdfCraftApp {
                     if !pending.launch_options.is_empty() {
                         self.apply_doc_options(&pending.launch_options);
                     }
-                    self.complete_open_ack(true);
+                    crate::tab_context::complete_ack(pending.open_ack, true);
                     if let Some(command) = pending.then {
                         self.execute(command);
                     }
                 }
                 Err(error) => {
                     self.notify_fmt("Couldn't open {name}: {e}", &[("name", &pending.name), ("e", &error)]);
-                    self.complete_open_ack(false);
+                    crate::tab_context::complete_ack(pending.open_ack, false);
                 }
             },
             // Refused as `open_converted` refuses it, from the worker's answer alone.
@@ -335,7 +336,7 @@ impl PdfCraftApp {
                 // The format alone: a file name is the user's, and stays out of the log.
                 log::info!("an opened file was refused as a removed format ({format:?})");
                 self.notify_fmt("Couldn't open {name}: {e}", &[("name", &pending.name), ("e", crate::app::unconvertible_reason())]);
-                self.complete_open_ack(false);
+                crate::tab_context::complete_ack(pending.open_ack, false);
             }
             open_worker::ResultKind::Prepared { bytes, result } => match *result {
                 Ok(prepared) => {
@@ -357,12 +358,12 @@ impl PdfCraftApp {
                             if let Some(meta) = &pending.recovered {
                                 self.finish_recovery(meta);
                             }
-                            self.complete_open_ack(true);
+                            crate::tab_context::complete_ack(pending.open_ack, true);
                             self.run_or_defer_doc_then(id, pending.launch_options, pending.then);
                         }
                         Err(error) => {
                             self.notify_fmt("Couldn't open {name}: {e}", &[("name", &pending.name), ("e", &error)]);
-                            self.complete_open_ack(false);
+                            crate::tab_context::complete_ack(pending.open_ack, false);
                         }
                     }
                 }
@@ -382,9 +383,13 @@ impl PdfCraftApp {
                         after_open: pending.after_open,
                         display_override: pending.display_override,
                         launch_options: pending.launch_options,
+                        open_ack: pending.open_ack,
                     });
                 }
-                Err(error) => self.notify_fmt("Couldn't open {name}: {e}", &[("name", &pending.name), ("e", &error.to_string())]),
+                Err(error) => {
+                    self.notify_fmt("Couldn't open {name}: {e}", &[("name", &pending.name), ("e", &error.to_string())]);
+                    crate::tab_context::complete_ack(pending.open_ack, false);
+                }
             },
         }
     }
@@ -421,6 +426,7 @@ impl PdfCraftApp {
                     after_open: None,
                     display_override: None,
                     launch_options: Vec::new(),
+                    open_ack: None,
                 });
                 return Ok(());
             }
@@ -741,7 +747,7 @@ impl PdfCraftApp {
             if let Some(meta) = p.recovered.take() {
                 self.recoverable.push(meta);
             }
-            self.complete_open_ack(false);
+            crate::tab_context::complete_ack(p.open_ack.take(), false);
             self.settle_launch_layout();
             return;
         };
@@ -762,6 +768,7 @@ impl PdfCraftApp {
             {
                 pending.display_override = p.display_override;
                 pending.launch_options = std::mem::take(&mut p.launch_options);
+                pending.open_ack = p.open_ack.take();
                 // Replies behind it that ask for a password wait for its outcome
                 // (`poll_pending_opens`).
                 self.password_retry = Some(*token);
@@ -780,7 +787,7 @@ impl PdfCraftApp {
         match opened {
             Err(e) => {
                 self.notify_fmt("Couldn't open {name}: {e}", &[("name", &p.name), ("e", &e.to_string())]);
-                self.complete_open_ack(false);
+                crate::tab_context::complete_ack(p.open_ack.take(), false);
             }
             // A recovered encrypted document is open once its prompt is gone.
             Ok(()) if self.password_prompt.is_none() => {
@@ -805,7 +812,7 @@ impl PdfCraftApp {
                 if let Some(meta) = &p.recovered {
                     self.finish_recovery(meta);
                 }
-                self.complete_open_ack(true);
+                crate::tab_context::complete_ack(p.open_ack.take(), true);
                 if let Some(doc) = self.views.last().map(|view| view.id) {
                     self.run_or_defer_doc_then(doc, std::mem::take(&mut p.launch_options), p.then);
                 }
@@ -819,6 +826,7 @@ impl PdfCraftApp {
                     prompt.after_open = after_open;
                     prompt.display_override = p.display_override;
                     prompt.launch_options = std::mem::take(&mut p.launch_options);
+                    prompt.open_ack = p.open_ack.take();
                 }
             }
         }
@@ -878,7 +886,7 @@ impl PdfCraftApp {
     /// return value is the programmatic open contract (#1620): callers that must know whether
     /// the file opened, focused its tab, was handed to the background worker, or failed.
     pub fn open_path_then(&mut self, path: &str, then: Option<&'static str>) -> OpenOutcome {
-        self.open_path_request(path, then, None, Vec::new())
+        self.open_path_request(path, then, None, Vec::new(), None)
     }
 
     fn open_path_request(
@@ -887,12 +895,13 @@ impl PdfCraftApp {
         then: Option<&'static str>,
         display_override: Option<(canvas::PageLayout, bool)>,
         launch_options: Vec<(String, String)>,
+        open_ack: Option<(RecoveryStore, String)>,
     ) -> OpenOutcome {
         // `manual.pdf#nameddest=Intro`, as a help system starts a PDF reader (#3425): the file,
         // shown at that destination once open. A path that names a file is never split.
         match pdfcraft_engine::open_parameters::split(path, |p| std::path::Path::new(p).is_file()) {
-            Some((file, destination)) => self.open_file_request(&file, Some(destination), then, display_override, launch_options),
-            None => self.open_file_request(path, None, then, display_override, launch_options),
+            Some((file, destination)) => self.open_file_request(&file, Some(destination), then, display_override, launch_options, open_ack),
+            None => self.open_file_request(path, None, then, display_override, launch_options, open_ack),
         }
     }
 
@@ -905,6 +914,7 @@ impl PdfCraftApp {
         then: Option<&'static str>,
         display_override: Option<(canvas::PageLayout, bool)>,
         launch_options: &mut Vec<(String, String)>,
+        open_ack: &mut Option<(RecoveryStore, String)>,
     ) -> bool {
         // The same file named again while its password is being asked for joins that prompt
         // instead of queuing a second one; a display override, a place to open at or a tool it
@@ -926,6 +936,9 @@ impl PdfCraftApp {
                 prompt.activate = true;
             }
             prompt.launch_options.append(launch_options);
+            if prompt.open_ack.is_none() {
+                prompt.open_ack = open_ack.take();
+            }
             return true;
         }
         // Never replace an open dialog/picker, collide with an active fixed-PDF export, or reorder
@@ -934,7 +947,7 @@ impl PdfCraftApp {
             if let Some(deferred) =
                 self.deferred_opens.back_mut().filter(|d| same_file(&d.path, path) && (d.then.is_none() || then.is_none() || d.then == then))
             {
-                merge_deferred(deferred, after_open.take(), then, display_override, launch_options);
+                merge_deferred(deferred, after_open.take(), then, display_override, launch_options, open_ack);
             } else {
                 self.startup_superseded = true;
                 self.deferred_opens.push_back(DeferredOpen {
@@ -943,6 +956,7 @@ impl PdfCraftApp {
                     then,
                     display_override,
                     launch_options: std::mem::take(launch_options),
+                    open_ack: open_ack.take(),
                 });
             }
             return true;
@@ -964,12 +978,15 @@ impl PdfCraftApp {
                 pending.activate = true;
             }
             pending.launch_options.append(launch_options);
+            if pending.open_ack.is_none() {
+                pending.open_ack = open_ack.take();
+            }
             return true;
         }
         if let Some(deferred) =
             self.deferred_opens.iter_mut().find(|d| same_file(&d.path, path) && (d.then.is_none() || then.is_none() || d.then == then))
         {
-            merge_deferred(deferred, after_open.take(), then, display_override, launch_options);
+            merge_deferred(deferred, after_open.take(), then, display_override, launch_options, open_ack);
             return true;
         }
         false
@@ -984,8 +1001,9 @@ impl PdfCraftApp {
         then: Option<&'static str>,
         display_override: Option<(canvas::PageLayout, bool)>,
         mut launch_options: Vec<(String, String)>,
+        mut open_ack: Option<(RecoveryStore, String)>,
     ) -> OpenOutcome {
-        if self.coalesce_or_defer_open(path, &mut after_open, then, display_override, &mut launch_options) {
+        if self.coalesce_or_defer_open(path, &mut after_open, then, display_override, &mut launch_options, &mut open_ack) {
             return OpenOutcome::Pending;
         }
         // One file, one tab (#2166): a file that is open already comes to the front instead,
@@ -996,7 +1014,7 @@ impl PdfCraftApp {
                 && (self.active != Some(i) || then.is_some() || after_open.is_some() || display_override.is_some() || !launch_options.is_empty())
             {
                 self.startup_superseded = true;
-                self.deferred_opens.push_back(DeferredOpen { path: path.to_string(), after_open, then, display_override, launch_options });
+                self.deferred_opens.push_back(DeferredOpen { path: path.to_string(), after_open, then, display_override, launch_options, open_ack });
                 return OpenOutcome::Pending;
             }
             self.startup_superseded = true;
@@ -1013,7 +1031,7 @@ impl PdfCraftApp {
             if let Some(doc) = self.views.get(i).map(|view| view.id) {
                 self.run_or_defer_doc_then(doc, launch_options, then);
             }
-            self.complete_open_ack(true);
+            crate::tab_context::complete_ack(open_ack, true);
             return OpenOutcome::Focused;
         }
         let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
@@ -1032,7 +1050,7 @@ impl PdfCraftApp {
                     let previous_prompt = self.password_prompt.as_ref().map(|p| p.bytes.clone());
                     if let Err(error) = self.open_bytes(&name, Some(path.to_string()), bytes) {
                         self.notify_fmt("Couldn't open {name}: {e}", &[("name", &name), ("e", &error)]);
-                        self.complete_open_ack(false);
+                        crate::tab_context::complete_ack(open_ack, false);
                         return OpenOutcome::Failed;
                     }
                     if let Some(prompt) = self.password_prompt.as_mut().filter(|p| {
@@ -1043,6 +1061,7 @@ impl PdfCraftApp {
                         prompt.display_override = display_override;
                         prompt.after_open = after_open;
                         prompt.launch_options = launch_options;
+                        prompt.open_ack = open_ack;
                     } else if self.views.len() > before {
                         if let Some((layout, continuous)) = display_override
                             && let Some(view) = self.views.last_mut()
@@ -1056,21 +1075,21 @@ impl PdfCraftApp {
                         if let Some(destination) = after_open {
                             self.apply_remote_destination(destination);
                         }
-                        self.complete_open_ack(true);
+                        crate::tab_context::complete_ack(open_ack, true);
                         if let Some(doc) = self.views.last().map(|view| view.id) {
                             self.run_or_defer_doc_then(doc, launch_options, then);
                         }
                     } else {
                         // Open reported success but added no tab and raised no prompt; the
                         // control channel answers this as a failure to open.
-                        self.complete_open_ack(false);
+                        crate::tab_context::complete_ack(open_ack, false);
                         return OpenOutcome::Failed;
                     }
                     OpenOutcome::Opened
                 }
                 Err(error) => {
                     self.notify_fmt("Couldn't read {name}: {e}", &[("name", &name), ("e", &error.to_string())]);
-                    self.complete_open_ack(false);
+                    crate::tab_context::complete_ack(open_ack, false);
                     OpenOutcome::Failed
                 }
             }
@@ -1079,7 +1098,7 @@ impl PdfCraftApp {
             // The worker queue is bounded. A long file list (a launch behind a password prompt,
             // or many files at once) waits here, in order, and is submitted as opens finish.
             if self.pending_opens.len() >= self.open_slots() || !self.deferred_opens.is_empty() {
-                self.deferred_opens.push_back(DeferredOpen { path: path.to_string(), after_open, then, display_override, launch_options });
+                self.deferred_opens.push_back(DeferredOpen { path: path.to_string(), after_open, then, display_override, launch_options, open_ack });
                 return OpenOutcome::Pending;
             }
             match self.schedule_open(OpenRequest {
@@ -1097,12 +1116,13 @@ impl PdfCraftApp {
                     if let Some(pending) = self.pending_opens.iter_mut().find(|pending| pending.token == token) {
                         pending.display_override = display_override;
                         pending.launch_options = launch_options;
+                        pending.open_ack = open_ack;
                     }
                     OpenOutcome::Pending
                 }
                 Err(error) => {
                     self.notify_fmt("Couldn't open {name}: {e}", &[("name", &name), ("e", &error)]);
-                    self.complete_open_ack(false);
+                    crate::tab_context::complete_ack(open_ack, false);
                     OpenOutcome::Failed
                 }
             }
@@ -1136,7 +1156,7 @@ impl PdfCraftApp {
 
     /// Open one native file with a transient display override, including after a password prompt.
     pub fn open_path_with_display(&mut self, path: &str, layout: canvas::PageLayout, continuous: bool) {
-        self.open_path_request(path, None, Some((layout, continuous)), Vec::new());
+        self.open_path_request(path, None, Some((layout, continuous)), Vec::new(), None);
     }
 
     /// Open one native file with a transient display override and a command to run once open.
@@ -1147,12 +1167,13 @@ impl PdfCraftApp {
         continuous: bool,
         then: Option<&'static str>,
     ) -> OpenOutcome {
-        self.open_path_request(path, then, Some((layout, continuous)), Vec::new())
+        self.open_path_request(path, then, Some((layout, continuous)), Vec::new(), None)
     }
 
     /// Open one native file with launch-time document options (`--page`, `--zoom`, `--layout`, …),
     /// an optional display override and a follow-up command, all preserved across password prompts
-    /// and applied in order after open parameters (`#nameddest=…`) are parsed.
+    /// and applied in order after open parameters (`#nameddest=…`) are parsed. Claims any pending
+    /// `--open-ack` confirmation marker for this target file.
     pub fn open_path_with_launch_options(
         &mut self,
         path: &str,
@@ -1160,7 +1181,8 @@ impl PdfCraftApp {
         then: Option<&'static str>,
         launch_options: Vec<(String, String)>,
     ) -> OpenOutcome {
-        self.open_path_request(path, then, display_override, launch_options)
+        let open_ack = self.startup_open_ack.take();
+        self.open_path_request(path, then, display_override, launch_options, open_ack)
     }
 
     /// Whether a CLI view option targets the active document rather than app-wide settings.
@@ -1283,6 +1305,7 @@ fn merge_deferred(
     then: Option<&'static str>,
     display_override: Option<(canvas::PageLayout, bool)>,
     launch_options: &mut Vec<(String, String)>,
+    open_ack: &mut Option<(RecoveryStore, String)>,
 ) {
     if display_override.is_some() {
         deferred.display_override = display_override;
@@ -1294,4 +1317,7 @@ fn merge_deferred(
         deferred.then = then;
     }
     deferred.launch_options.append(launch_options);
+    if deferred.open_ack.is_none() {
+        deferred.open_ack = open_ack.take();
+    }
 }

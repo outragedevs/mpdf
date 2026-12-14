@@ -143,7 +143,7 @@ impl PdfCraftApp {
             read_only_settings: false,
             initial_window_pos: None,
             pending_window_moves: Vec::new(),
-            open_ack: None,
+            startup_open_ack: None,
             options_source: None,
             default_paper_source: None,
             printer_papers_source: None,
@@ -656,6 +656,10 @@ impl eframe::App for PdfCraftApp {
         ctx.request_repaint();
     }
 
+    fn persist_egui_memory(&self) -> bool {
+        !self.read_only_settings
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         if self.read_only_settings {
             return;
@@ -667,7 +671,7 @@ impl eframe::App for PdfCraftApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.complete_open_ack(false);
+        self.fail_unfinished_open_acks();
         self.cleanup_pending_window_moves();
     }
 

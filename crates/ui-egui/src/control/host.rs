@@ -189,6 +189,10 @@ impl Host for crate::PdfCraftApp {
         if !self.command_enabled(spec) {
             return Err(format!("{id} is disabled right now"));
         }
+        if id == "file.new_window" {
+            self.launch_new_window(&crate::new_window::NewWindowRequest::default())?;
+            return Ok(json!({ "ran": id }));
+        }
         self.execute(id);
         Ok(json!({ "ran": id }))
     }
@@ -248,6 +252,15 @@ mod tests {
         let reply = app.command("file.new_window").expect("ui.command runs file.new_window");
         assert_eq!(reply["ran"], "file.new_window");
         assert_eq!(launched.lock().unwrap().as_slice(), &[crate::new_window::NewWindowRequest::default()]);
+
+        // Failure propagates to the automation caller instead of claiming success.
+        app.new_window_launcher = Some(std::sync::Arc::new(|_| Err("spawn denied".into())));
+        let err = app.command("file.new_window").expect_err("failed launch must return an error");
+        assert!(err.contains("spawn denied"), "{err}");
+
+        app.new_window_launcher = None;
+        let unavailable = app.command("file.new_window").expect_err("missing launcher must return an error");
+        assert!(unavailable.contains("not available"), "{unavailable}");
     }
 
     /// Every dialog or prompt that holds the window is named in `ui.state`, so a measuring agent
@@ -276,6 +289,7 @@ mod tests {
                         after_open: None,
                         display_override: None,
                         launch_options: Vec::new(),
+                        open_ack: None,
                     })
                 },
                 "Password required",

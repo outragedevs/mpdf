@@ -376,6 +376,7 @@ mod tests {
             then: None,
             display_override: None,
             launch_options: Vec::new(),
+            open_ack: None,
             ready: None,
         });
         let got = Arc::new(Mutex::new(Vec::new()));

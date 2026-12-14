@@ -233,6 +233,7 @@ fn main() -> eframe::Result {
         print,
         save_fixed,
         new_window,
+        relaunch_primary,
         window_pos,
         open_ack,
         two_paged,
@@ -283,6 +284,7 @@ fn main() -> eframe::Result {
         print,
         save_fixed,
         new_window,
+        relaunch_primary,
         window_pos,
         open_ack,
         integrated,
@@ -304,8 +306,10 @@ fn main() -> eframe::Result {
     let started = Rc::new(Cell::new(false));
     #[cfg(windows)]
     if software {
-        // The relaunch is this run going on: the control channel asked for stays on.
+        // The relaunch is this run going on: the control channel asked for stays on, and the
+        // window keeps its primary vs secondary role across the restart.
         let control = launch.control_file.clone();
+        let secondary_window = launch.secondary_window();
         let restart = run_in_software(launch, started, instance.as_ref(), &machine)?;
         return match restart {
             None => Ok(()),
@@ -330,7 +334,7 @@ fn main() -> eframe::Result {
                         pdfcraft_ui_egui::OsEvent::Print(_) | pdfcraft_ui_egui::OsEvent::SaveFixed(_) | pdfcraft_ui_egui::OsEvent::Quit => {}
                     }
                 }
-                relaunch(&reason, list.as_deref(), control.as_deref())
+                relaunch(&reason, list.as_deref(), control.as_deref(), secondary_window)
             }
         };
     }
@@ -424,9 +428,12 @@ fn software_renderer_line(choice: RendererChoice, value: Option<&str>) -> String
 /// fresh port and token to the same file, owner-only, on loopback as before. It never draws on
 /// the CPU, so it never restarts again.
 #[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "the CPU painter, and so the restart, is on Windows alone"))]
-fn relaunch_command(exe: &std::path::Path, restart_files: Option<&str>, control: Option<&str>) -> std::process::Command {
+fn relaunch_command(exe: &std::path::Path, restart_files: Option<&str>, control: Option<&str>, secondary_window: bool) -> std::process::Command {
     let mut command = std::process::Command::new(exe);
     command.arg("--new-window");
+    if !secondary_window {
+        command.arg("--relaunch-primary");
+    }
     if let Some(list) = restart_files {
         command.arg("--restart-files").arg(list);
     }
@@ -442,9 +449,9 @@ fn relaunch_command(exe: &std::path::Path, restart_files: Option<&str>, control:
 /// process can't be started nothing is lost: the error is logged ([`relaunch_failed`]), this
 /// process ends with it, and the next start offers them. Never tried twice.
 #[cfg(windows)]
-fn relaunch(reason: &str, restart_files: Option<&str>, control: Option<&str>) -> eframe::Result {
+fn relaunch(reason: &str, restart_files: Option<&str>, control: Option<&str>, secondary_window: bool) -> eframe::Result {
     log::warn!("restarting on wgpu: {reason}");
-    match std::env::current_exe().and_then(|exe| relaunch_command(&exe, restart_files, control).spawn()) {
+    match std::env::current_exe().and_then(|exe| relaunch_command(&exe, restart_files, control, secondary_window).spawn()) {
         Ok(_) => Ok(()),
         Err(e) => {
             let store = pdfcraft_ui_egui::RecoveryStore::default_dir().map(pdfcraft_ui_egui::RecoveryStore::new);
@@ -512,7 +519,7 @@ fn run_in_software(
         )
     };
     let eframe::NativeOptions { viewport, persistence_path, clipboard_shortcuts, .. } = options();
-    let settings_file = persistence_path.or_else(|| secondary_window.then(|| settings_dir().map(|d| d.join("app.ron"))).flatten());
+    let settings_file = if secondary_window { settings_dir().map(|d| d.join("app.ron")) } else { persistence_path };
     let setup = soft::runner::Setup {
         viewport,
         settings_file,
@@ -730,10 +737,17 @@ fn native_options(
     if integrated {
         viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
     }
-    // Secondary windows (`--new-window` without `--restart-files`) never write back to `app.ron`
-    // so two windows cannot clobber each other's preferences or saved session list, and eframe
-    // does not restore the primary window's geometry over `--window-pos`.
-    let persistence_path = (!secondary_window).then(|| settings_dir().map(|d| d.join("app.ron"))).flatten();
+    // Secondary windows (`--new-window` without `--relaunch-primary`) must never read or write the
+    // shared `app.ron` through eframe's `FileStorage`: passing `None` would fall back to the
+    // default `mPDF/app.ron`, so point eframe at an isolated per-process path while also disabling
+    // `persist_window`, `persist_egui_memory`, and `PdfCraftApp::save` (keeping `dirty == false`
+    // so eframe never even creates the file, and never restores primary window geometry over
+    // `--window-pos`).
+    let persistence_path = if secondary_window {
+        Some(settings_dir().unwrap_or_else(std::env::temp_dir).join(format!("secondary-window-{}.ron", std::process::id())))
+    } else {
+        settings_dir().map(|d| d.join("app.ron"))
+    };
     // Set explicitly, so the renderer never depends on which one eframe defaults to.
     let mut native = eframe::NativeOptions {
         viewport,
@@ -772,6 +786,8 @@ struct Launch {
     save_fixed: bool,
     /// `--new-window`: open a standalone window without duplicating the last session's tabs.
     new_window: bool,
+    /// `--relaunch-primary`: internal flag preserving the primary role across a wgpu restart.
+    relaunch_primary: bool,
     /// `--window-pos X,Y`: explicit starting position in logical points.
     window_pos: Option<egui::Pos2>,
     /// `--open-ack <name>`: one-shot open confirmation marker in the recovery folder.
@@ -799,11 +815,11 @@ struct Launch {
 }
 
 impl Launch {
-    /// Whether this run is a deliberate secondary window (`--new-window` without a wgpu restart's
-    /// `--restart-files`): reads settings on startup without overwriting `app.ron` or duplicating
+    /// Whether this run is a secondary window (`--new-window` that is not a primary window
+    /// restarting on wgpu): reads settings on startup without overwriting `app.ron` or duplicating
     /// the last session's tabs.
     fn secondary_window(&self) -> bool {
-        self.new_window && self.restart_files.is_none()
+        self.new_window && !self.relaunch_primary
     }
 }
 
@@ -866,6 +882,7 @@ fn app_creator<'a>(
         print,
         save_fixed,
         new_window: _,
+        relaunch_primary: _,
         window_pos,
         open_ack,
         integrated,
@@ -1017,6 +1034,11 @@ fn app_creator<'a>(
                 None
             };
             startup::open_files_with_options(&mut app, &cc.egui_ctx, &files, two_paged, then, &options, defer_layout);
+        }
+        // If `--open-ack` was passed without a target file that claimed it, settle it as failed
+        // immediately instead of making the parent wait until timeout.
+        if app.startup_open_ack_pending() {
+            app.fail_unfinished_open_acks();
         }
         Ok(Box::new(app))
     })

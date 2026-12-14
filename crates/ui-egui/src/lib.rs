@@ -248,6 +248,7 @@ struct PendingOpen {
     then: Option<&'static str>,
     display_override: Option<(canvas::PageLayout, bool)>,
     launch_options: Vec<(String, String)>,
+    open_ack: Option<(RecoveryStore, String)>,
     /// A reply taken from `receiver` and kept back for later (a password prompt waiting for an
     /// earlier file's password retry).
     ready: Option<open_worker::ResultKind>,
@@ -260,6 +261,7 @@ struct DeferredOpen {
     then: Option<&'static str>,
     display_override: Option<(canvas::PageLayout, bool)>,
     launch_options: Vec<(String, String)>,
+    open_ack: Option<(RecoveryStore, String)>,
 }
 
 struct PendingDocThen {
@@ -584,9 +586,9 @@ pub struct PdfCraftApp {
     /// Tabs moved to a newly spawned window, waiting for that child process to confirm the file
     /// opened before closing the source tab here.
     pub(crate) pending_window_moves: Vec<tab_context::PendingWindowMove>,
-    /// One-shot confirmation marker (`--open-ack`) this child window writes once its startup
-    /// document opens or fails.
-    pub(crate) open_ack: Option<(RecoveryStore, String)>,
+    /// One-shot confirmation marker (`--open-ack`) waiting to be attached to this child window's
+    /// startup target document open request.
+    pub(crate) startup_open_ack: Option<(RecoveryStore, String)>,
     /// A pending "save changes?" question (closing a dirty tab or quitting).
     pub close_request: Option<CloseRequest>,
     /// The button of the "save changes?" question the keyboard has chosen; Save when it opens.

@@ -17,6 +17,10 @@ pub(super) struct Arguments {
     /// `--save-fixed`: open the file(s) and show the Save as non-editable PDF dialog.
     pub save_fixed: bool,
     pub new_window: bool,
+    /// `--relaunch-primary`: internal flag set when the primary window restarts on wgpu after
+    /// losing its software presenter, so it keeps the primary role even without `--restart-files`
+    /// while a restarting secondary window stays secondary even with `--restart-files`.
+    pub relaunch_primary: bool,
     /// `--window-pos X,Y`: open the window at this logical screen position instead of restoring
     /// the last saved position.
     pub window_pos: Option<egui::Pos2>,
@@ -82,6 +86,7 @@ impl Arguments {
 
     pub fn may_hand_off(&self) -> bool {
         !self.new_window
+            && !self.relaunch_primary
             && self.window_pos.is_none()
             && self.window_pos_error.is_none()
             && self.open_ack.is_none()
@@ -130,6 +135,7 @@ impl Arguments {
                     log::warn!("{flag}: use --save-fixed without a value");
                 }
                 "--new-window" => parsed.new_window = true,
+                "--relaunch-primary" => parsed.relaunch_primary = true,
                 "--open-ack" => match args.next() {
                     Some(name) if pdfcraft_ui_egui::RecoveryStore::is_open_ack_name(&name) => {
                         parsed.open_ack = Some(name);
@@ -252,9 +258,10 @@ pub(super) fn place_on_monitors(pos: egui::Pos2, monitors: &[MonitorInfo]) -> (e
 }
 
 /// UI-state options that must run *after* command-line files open (e.g. `--home on report.pdf`
-/// opens `report.pdf` and then switches back to Home).
+/// opens `report.pdf` and then switches back to Home, and `--tools full report.pdf` expands All
+/// tools after `finish_open` resets it).
 fn is_post_open_ui_option(key: &str) -> bool {
-    matches!(key, "home" | "mode" | "left" | "dialog" | "palette")
+    matches!(key, "home" | "mode" | "left" | "dialog" | "tools" | "palette" | "quick")
 }
 
 pub(super) fn open_files(app: &mut PdfCraftApp, files: &[String], two_paged: bool) {
@@ -662,6 +669,13 @@ mod tests {
         assert_eq!(app.views.len(), 1);
         assert_eq!(app.views[0].layout, pdfcraft_ui_egui::canvas::PageLayout::Single);
         assert!(app.views[0].continuous(), "--continuous on after --layout single keeps continuous scrolling on");
+
+        // `--tools full report.pdf` expands All tools after the file opens.
+        let mut app = PdfCraftApp::new();
+        let opts = vec![("tools".into(), "full".into())];
+        open_files_with_options(&mut app, &egui::Context::default(), std::slice::from_ref(&path_str), false, None, &opts, false);
+        assert_eq!(app.views.len(), 1);
+        assert!(app.all_tools_full, "--tools full stays expanded after opening the file");
 
         std::fs::remove_file(path).unwrap();
     }
