@@ -429,12 +429,46 @@ fn tab_menu(app: &PdfCraftApp, ui: &mut egui::Ui, index: usize, action: &mut Opt
     }
 }
 
+/// Draw a floating badge clamped inside the nearest edge of `window` while a dragged tab is
+/// armed to detach into a new window.
+fn paint_tear_off_hint(ui: &egui::Ui, window: Rect, pos: egui::Pos2) {
+    let t = Tokens::get(ui.ctx());
+    let label = tl!("Open in new window");
+    let font = theme::medium(12.5);
+    let text_w = widgets::text_width(ui, label, &font);
+    let badge_size = vec2(text_w + 42.0, 32.0);
+    let bounds = window.shrink(12.0);
+    let max_x = (bounds.right() - badge_size.x).max(bounds.left());
+    let max_y = (bounds.bottom() - badge_size.y).max(bounds.top());
+    let badge_pos = egui::pos2((pos.x - badge_size.x / 2.0).clamp(bounds.left(), max_x), (pos.y - badge_size.y / 2.0).clamp(bounds.top(), max_y));
+    egui::Area::new(egui::Id::unique("tab-tear-off-hint")).order(egui::Order::Foreground).interactable(false).fixed_pos(badge_pos).show(
+        ui.ctx(),
+        |ui| {
+            egui::Frame::new()
+                .fill(t.panel)
+                .stroke(Stroke::new(1.5, t.accent))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (icon_rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                        icons::paint(ui, icon_rect, "app-window", 15.0, t.accent);
+                        ui.label(egui::RichText::new(label).font(font).color(t.text));
+                    });
+                });
+        },
+    );
+}
+
 /// A tab of `place`'s strip (its tabs `slots`) being dragged (`dragged`: its index, and whether it
 /// was let go this frame). It moves the tab along the strip (#1537): a line marks the gap it will
 /// land in, and letting go drops it there. Over the right half of a page area that isn't split, or
 /// over split view's other pane, a hint shows where it would go instead, and letting go puts it
-/// there (`crate::panes`). `busy` is a close or menu choice this frame, which wins. Returns the
-/// pointer's x while the tab moves along the strip, for scrolling at the strip's edges.
+/// there (`crate::panes`). Past any edge of the window (with another tab remaining), a floating
+/// badge shows "Open in new window", and letting go spawns a new window at the drop position.
+/// Pressing Escape cancels the drag. `busy` is a close or menu choice this frame, which wins.
+/// Returns the pointer's x while the tab moves along the strip, for scrolling at the strip's edges.
 fn tab_drag(
     app: &mut PdfCraftApp,
     ui: &egui::Ui,
@@ -444,9 +478,32 @@ fn tab_drag(
     busy: bool,
     mirrored: bool,
 ) -> Option<f32> {
-    let (from, released) = dragged?;
-    let pos = ui.ctx().pointer_latest_pos()?;
-    match app.drop_target(pos, place) {
+    let cancel_id = egui::Id::unique(("tab-drag-cancelled", place));
+    let Some((from, released)) = dragged else {
+        ui.ctx().data_mut(|d| d.remove::<bool>(cancel_id));
+        return None;
+    };
+    let mut cancelled: bool = ui.ctx().data(|d| d.get_temp(cancel_id)).unwrap_or(false);
+    if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        cancelled = true;
+        ui.ctx().data_mut(|d| d.insert_temp(cancel_id, true));
+    }
+    if released {
+        ui.ctx().data_mut(|d| d.remove::<bool>(cancel_id));
+    }
+    if cancelled {
+        return None;
+    }
+    // Prefer egui's live interaction pointer (exact in captured drags and headless tests); fall
+    // back to the OS cursor query when the pointer has left the window (`PointerGone`), then to
+    // the last known pointer position.
+    let pos = ui
+        .ctx()
+        .input(|i| i.pointer.interact_pos())
+        .or_else(|| crate::drag_pointer::in_window(ui.ctx()))
+        .or_else(|| ui.ctx().pointer_latest_pos())?;
+    let window = ui.ctx().content_rect();
+    match app.drop_target(pos, place, window) {
         TabDrop::Strip => {
             let x = pos.x;
             // Reading order, with x flipped when the tabs read from the right.
@@ -470,6 +527,19 @@ fn tab_drag(
                 ui.painter().vline(marker, span.shrink(4.0), Stroke::new(2.0, t.accent));
             }
             Some(x)
+        }
+        TabDrop::NewWindow => {
+            if !released {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                paint_tear_off_hint(ui, window, pos);
+                // Keep polling OS cursor coordinates smoothly while dragged outside the window
+                // (at ~30 fps so remote sessions stay light).
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+            } else if !busy {
+                let drop_pos = crate::drag_pointer::drop_window_position(ui.ctx(), pos);
+                app.open_tab_in_new_window(from, drop_pos);
+            }
+            None
         }
         target => {
             if !released {

@@ -1003,4 +1003,87 @@ mod ui_tests {
         assert!(signing.try_promote_settings(), "promotion completes once signing ends");
         assert!(!signing.read_only_settings);
     }
+
+    #[test]
+    fn dragging_a_tab_outside_the_window_opens_it_in_a_new_window_and_escape_cancels() {
+        use egui::{Event, Key, Modifiers, PointerButton};
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("pdfcraft-tear-off-ui-{}-{nonce}", std::process::id()));
+        let store = crate::RecoveryStore::new(&dir);
+        let ack_store = store.clone();
+        let launched = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&launched);
+        let form_fp = crate::RecoveryStore::content_fingerprint(include_bytes!("../../tests/data/form.pdf"));
+
+        let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_| {
+            let mut app = PdfCraftApp::new();
+            app.set_option("language", "en").unwrap();
+            app.enable_recovery(store.clone());
+            app.new_window_launcher = Some(std::sync::Arc::new(move |req| {
+                sink.lock().unwrap().push(req.clone());
+                if let Some(ack) = &req.open_ack {
+                    ack_store.write_open_ack_with_fingerprint(ack, true, Some(&form_fp));
+                }
+                Ok(())
+            }));
+            app.open_bytes("first.pdf", Some("/tmp/first.pdf".into()), include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap();
+            app.open_bytes("second.pdf", Some("/tmp/second.pdf".into()), include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap();
+            app
+        });
+        h.run_steps(6);
+
+        let tab_pos = h.get_by_role_and_label(egui::accesskit::Role::Tab, "first.pdf").rect().center();
+        let outside = egui::pos2(1500.0, 200.0);
+
+        // 1. Pressing Escape during an out-of-window drag cancels tear-off cleanly.
+        h.hover_at(tab_pos);
+        h.run_steps(1);
+        h.event(Event::PointerButton { pos: tab_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+        h.hover_at(outside);
+        h.run_steps(2);
+        // Tear-off badge is shown while armed outside the window.
+        assert!(h.query_by_label("Open in new window").is_some(), "tear-off hint badge is visible while armed");
+        h.key_press(Key::Escape);
+        h.run_steps(1);
+        h.event(Event::PointerButton { pos: outside, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.run_steps(3);
+        assert!(launched.lock().unwrap().is_empty(), "Escape cancels tear-off");
+        assert_eq!(h.state().views.len(), 2);
+
+        // 2. Dragging past the window edge and releasing spawns a new window and closes the source
+        //    tab once the child confirms opening the file.
+        h.hover_at(tab_pos);
+        h.run_steps(1);
+        h.event(Event::PointerButton { pos: tab_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+        h.hover_at(outside);
+        h.run_steps(2);
+        h.event(Event::PointerButton { pos: outside, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.run_steps(4);
+        assert_eq!(launched.lock().unwrap().len(), 1);
+        assert_eq!(launched.lock().unwrap()[0].path.as_deref(), Some("/tmp/first.pdf"));
+        assert_eq!(h.state().views.len(), 1, "source tab closed after child confirmed open");
+        assert_eq!(h.state().session.get(h.state().views[0].id).unwrap().name, "second.pdf");
+
+        // 3. Dragging the sole remaining tab outside the window does NOT tear off.
+        let sole_pos = h.get_by_role_and_label(egui::accesskit::Role::Tab, "second.pdf").rect().center();
+        h.hover_at(sole_pos);
+        h.run_steps(1);
+        h.event(Event::PointerButton { pos: sole_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+        h.hover_at(outside);
+        h.run_steps(2);
+        assert!(h.query_by_label("Open in new window").is_none(), "single tab shows no tear-off badge");
+        h.event(Event::PointerButton { pos: outside, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.run_steps(3);
+        assert_eq!(launched.lock().unwrap().len(), 1, "single tab does not launch a new window");
+        assert_eq!(h.state().views.len(), 1);
+
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

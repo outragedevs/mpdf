@@ -77,6 +77,10 @@ const FRACTION: std::ops::RangeInclusive<f32> = 0.15..=0.85;
 const DIVIDER: f32 = 1.0;
 const PANE_STRIP: f32 = 30.0;
 
+/// How far past any edge of the window (in egui points) a dragged tab must travel before
+/// releasing it opens the tab in a new window instead of reordering or splitting.
+pub(crate) const TEAR_OFF_MARGIN: f32 = 24.0;
+
 /// Where a dragged tab goes if it is let go now.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum TabDrop {
@@ -86,6 +90,8 @@ pub(crate) enum TabDrop {
     Pane(Place),
     /// The right half of a page area that isn't split: split right with it.
     SplitRight,
+    /// Past the window's edges: detach into a new independent mPDF window.
+    NewWindow,
 }
 
 /// Split view's state: see the module docs.
@@ -523,10 +529,19 @@ impl PdfCraftApp {
         })
     }
 
-    /// Where a tab dragged from `from`'s strip lands if let go at `pos`: the other pane, the right
-    /// half of a page area that isn't split, or else its own strip (as before split view, the
-    /// tab moves along the strip wherever it is let go).
-    pub(crate) fn drop_target(&self, pos: Pos2, from: Place) -> TabDrop {
+    /// Where a tab dragged from `from`'s strip lands if let go at `pos`: past the window's edges
+    /// (with another tab remaining and multi-window launching available) into a new window, the
+    /// other pane, the right half of a page area that isn't split, or else its own strip.
+    pub(crate) fn drop_target(&self, pos: Pos2, from: Place, window: Rect) -> TabDrop {
+        if self.views.len() > 1
+            && self.new_window_launcher.is_some()
+            && window.is_positive()
+            && pos.x.is_finite()
+            && pos.y.is_finite()
+            && !window.expand(TEAR_OFF_MARGIN).contains(pos)
+        {
+            return TabDrop::NewWindow;
+        }
         if from != Place::Main && self.panes.main_strip.is_some_and(|r| r.contains(pos)) {
             return TabDrop::Pane(Place::Main);
         }
@@ -557,14 +572,14 @@ impl PdfCraftApp {
                 Some(if p == Place::Second { second } else { first })
             }
             TabDrop::SplitRight => Some(Rect::from_min_max(egui::pos2(page.center().x, page.top()), page.max)),
-            TabDrop::Strip => None,
+            TabDrop::Strip | TabDrop::NewWindow => None,
         }
     }
 
     /// Let tab `index` go at `drop`.
     pub(crate) fn drop_tab(&mut self, index: usize, drop: TabDrop) {
         match drop {
-            TabDrop::Strip => {}
+            TabDrop::Strip | TabDrop::NewWindow => {}
             TabDrop::Pane(place) => {
                 self.move_tab_to(index, place);
             }
@@ -1460,5 +1475,37 @@ mod tests {
         app.views[0].comments.editing = Some((1, 1, "note 2".into()));
         app.undo();
         assert!(app.views[0].comments.editing.is_none() && app.views[0].stranded.is_empty());
+    }
+
+    #[test]
+    fn drop_target_tears_off_only_past_window_margin_with_multiple_tabs_and_launcher() {
+        let mut app = crate::PdfCraftApp::new();
+        let bytes = three_pages();
+        app.open_bytes("a.pdf", Some("/tmp/a.pdf".into()), bytes.clone()).unwrap();
+        let window = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(1200.0, 800.0));
+        app.panes.page_rect = Some(Rect::from_min_max(egui::pos2(0.0, 90.0), egui::pos2(1200.0, 800.0)));
+        app.new_window_launcher = Some(std::sync::Arc::new(|_| Ok(())));
+
+        // Single tab: never tears off even far outside the window.
+        assert_eq!(app.drop_target(egui::pos2(1300.0, 200.0), Place::Main, window), TabDrop::Strip);
+
+        // Two tabs: inside window keeps Strip and SplitRight; within 24 pt margin stays Strip;
+        // past 24 pt outside any of the 4 edges returns NewWindow.
+        app.open_bytes("b.pdf", Some("/tmp/b.pdf".into()), bytes).unwrap();
+        assert_eq!(app.drop_target(egui::pos2(200.0, 20.0), Place::Main, window), TabDrop::Strip);
+        assert_eq!(app.drop_target(egui::pos2(900.0, 300.0), Place::Main, window), TabDrop::SplitRight);
+        assert_eq!(app.drop_target(egui::pos2(-20.0, 200.0), Place::Main, window), TabDrop::Strip, "within left deadzone");
+        assert_eq!(app.drop_target(egui::pos2(1220.0, 200.0), Place::Main, window), TabDrop::Strip, "within right deadzone");
+        assert_eq!(app.drop_target(egui::pos2(400.0, -20.0), Place::Main, window), TabDrop::Strip, "within top deadzone");
+        assert_eq!(app.drop_target(egui::pos2(400.0, 820.0), Place::Main, window), TabDrop::Strip, "within bottom deadzone");
+        assert_eq!(app.drop_target(egui::pos2(-30.0, 200.0), Place::Main, window), TabDrop::NewWindow, "past left edge");
+        assert_eq!(app.drop_target(egui::pos2(1230.0, 200.0), Place::Main, window), TabDrop::NewWindow, "past right edge");
+        assert_eq!(app.drop_target(egui::pos2(400.0, -30.0), Place::Main, window), TabDrop::NewWindow, "past top edge");
+        assert_eq!(app.drop_target(egui::pos2(400.0, 830.0), Place::Main, window), TabDrop::NewWindow, "past bottom edge");
+
+        // Degenerate window rect or missing launcher never triggers tear-off.
+        assert_eq!(app.drop_target(egui::pos2(1300.0, 200.0), Place::Main, Rect::NOTHING), TabDrop::Strip);
+        app.new_window_launcher = None;
+        assert_eq!(app.drop_target(egui::pos2(1300.0, 200.0), Place::Main, window), TabDrop::Strip);
     }
 }
