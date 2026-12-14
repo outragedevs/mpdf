@@ -86,6 +86,14 @@ impl PdfCraftApp {
         self.open_bytes_with_focus(name, path, bytes, true)
     }
 
+    /// Open recovery snapshot bytes inline, skipping XFA open-time dataset import and opening
+    /// scripts when `xfa_initialized` is set so user edits survive crash recovery.
+    pub(crate) fn open_recovered_bytes(&mut self, name: &str, bytes: Vec<u8>, xfa_initialized: bool) -> Result<(), String> {
+        self.startup_superseded = true;
+        self.apply_status_captions(i18n::Lang::from_pref(&self.language));
+        self.try_open_with_xfa_mode(name, None, std::sync::Arc::new(bytes), None, true, xfa_initialized)
+    }
+
     pub(super) fn open_bytes_with_focus(&mut self, name: &str, path: Option<String>, bytes: Vec<u8>, activate: bool) -> Result<(), String> {
         // Files opened before the first frame (the ones named at startup) are drawn once, in the
         // interface language, rather than in English and again when the frame applies it.
@@ -128,8 +136,12 @@ impl PdfCraftApp {
             worker.set_context(ctx);
         }
         // A new document opens with the remembered Highlight fields, which its scripts read; the
-        // session keeps the document in front's.
-        let context = self.session.open_context().with_highlight(self.view_defaults.highlight_fields);
+        // session keeps the document in front's. Recovered XFA snapshots skip open-time scripts so
+        // initialize/calculate handlers cannot overwrite recovered user edits.
+        let mut context = self.session.open_context().with_highlight(self.view_defaults.highlight_fields);
+        if request.recovered.as_ref().is_some_and(|m| m.xfa_initialized) {
+            context = context.without_xfa_on_open();
+        }
         let receiver = if priority {
             worker.submit_priority(token, context, request.name.clone(), request.path.clone(), request.password, request.input)?
         } else {
@@ -475,10 +487,25 @@ impl PdfCraftApp {
         password: Option<&str>,
         activate: bool,
     ) -> Result<(), String> {
+        self.try_open_with_xfa_mode(name, path, bytes, password, activate, false)
+    }
+
+    fn try_open_with_xfa_mode(
+        &mut self,
+        name: &str,
+        path: Option<String>,
+        bytes: std::sync::Arc<Vec<u8>>,
+        password: Option<&str>,
+        activate: bool,
+        skip_xfa_on_open: bool,
+    ) -> Result<(), String> {
         use pdfcraft_render::OpenError;
         // A new document opens with the remembered Highlight fields, which its scripts read; the
         // session keeps the document in front's.
-        let context = self.session.open_context().with_highlight(self.view_defaults.highlight_fields);
+        let mut context = self.session.open_context().with_highlight(self.view_defaults.highlight_fields);
+        if skip_xfa_on_open {
+            context = context.without_xfa_on_open();
+        }
         let prepared = match context.prepare_open(name, path.clone(), bytes.clone(), password) {
             Ok(prepared) => prepared,
             Err(e @ (OpenError::NeedsPassword | OpenError::WrongPassword)) => {
@@ -860,7 +887,8 @@ impl PdfCraftApp {
         }
         let (path_for_watch, stamp_for_watch) = (p.path.clone(), p.stamp);
         let after_open = p.after_open.clone();
-        let opened = self.try_open(&p.name, p.path.take(), p.bytes.clone(), Some(&pw), p.activate);
+        let skip_xfa = p.recovered.as_ref().is_some_and(|m| m.xfa_initialized);
+        let opened = self.try_open_with_xfa_mode(&p.name, p.path.take(), p.bytes.clone(), Some(&pw), p.activate, skip_xfa);
         drop(pw);
         match opened {
             Err(e) => {
@@ -1355,7 +1383,12 @@ impl PdfCraftApp {
             return Err("the document could not be opened".into());
         };
         let suggested_path = meta.path.filter(|p| !p.is_empty());
-        self.session.mark_handed_off(id, suggested_path.clone(), meta.dirty);
+        // Every handed-off document (dirty OR pathless) has no confirmed on-disk file yet: clean
+        // saved files open directly by path rather than through `--handoff`. Always mark it as an
+        // unsaved handoff (disabling Revert and requiring Save As / recovery persistence) so even
+        // a pathless attachment or crafted `dirty: false` sidecar is protected before the source
+        // tab can close.
+        self.session.mark_handed_off(id, suggested_path.clone(), true);
         if suggested_path.is_some() {
             self.recovered_paths.insert(id);
         }
@@ -1367,7 +1400,7 @@ impl PdfCraftApp {
         }
         // Persist a durable recovery snapshot BEFORE removing the handoff bundle or confirming
         // `--open-ack` so there is never a crash-recovery gap after the parent closes its tab.
-        if meta.dirty && !self.autosave_doc_now(id) {
+        if !self.autosave_doc_now(id) {
             self.close_tab(view_idx);
             self.remove_handoff(name);
             if let Some((store, ack)) = open_ack {
@@ -1385,6 +1418,12 @@ impl PdfCraftApp {
         }
         self.run_or_defer_doc_then(id, launch_options, None);
         self.remove_handoff(name);
+        // If the parent crashed mid-launch right before startup, `enable_recovery` may have listed
+        // this bundle as orphaned; remove it now that we opened and persisted it directly.
+        self.recoverable.retain(|m| m.key != name);
+        if self.recoverable.is_empty() && matches!(self.dialog, Some(crate::Dialog::Recovery)) {
+            self.dialog = None;
+        }
         if let Some((store, ack)) = open_ack {
             store.write_open_ack_with_fingerprint(&ack, true, opened_fingerprint.as_deref());
         }

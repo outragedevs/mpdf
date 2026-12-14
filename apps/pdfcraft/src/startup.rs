@@ -907,6 +907,7 @@ mod tests {
             dirty: true,
             placed_signature: true,
             redactions: pdfcraft_ui_egui::Redactions { applied: 1, ..Default::default() },
+            instance: None,
         };
         let handoff_name = store.write_handoff(&meta, &bytes).unwrap();
         let ack_name = store.create_open_ack().unwrap();

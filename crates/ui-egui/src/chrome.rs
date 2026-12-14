@@ -229,7 +229,9 @@ pub fn tab_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                                 }
                                 response.context_menu(|ui| tab_menu(app, ui, i, &mut action));
                                 // Double-clicking the tab's name renames its file, as in Finder and File Explorer.
-                                if response.double_clicked() && doc.path.is_some() {
+                                // A path that came only from a recovery/handoff sidecar is a Save-As suggestion,
+                                // not an established on-disk file, until the user saves (#3923).
+                                if response.double_clicked() && doc.path.is_some() && !app.recovered_paths.contains(&app.views[i].id) {
                                     action = Some(crate::tab_context::Action::Rename(app.views[i].id));
                                 }
                                 if response.clicked() {
@@ -428,12 +430,13 @@ fn tab_menu(app: &PdfCraftApp, ui: &mut egui::Ui, index: usize, action: &mut Opt
     }
     ui.separator();
     let reveal = app.session.get(id).is_some_and(|d| d.path.is_some());
+    let rename = reveal && !app.recovered_paths.contains(&id);
     let label = if cfg!(target_os = "macos") { tl!("Reveal in Finder") } else { tl!("Reveal in File Explorer") };
     if ui.add_enabled(reveal, egui::Button::new(label)).clicked() {
         *action = Some(Action::Reveal(id));
         ui.close();
     }
-    if ui.add_enabled(reveal, egui::Button::new(tl!("Rename…"))).clicked() {
+    if ui.add_enabled(rename, egui::Button::new(tl!("Rename…"))).clicked() {
         *action = Some(Action::Rename(id));
         ui.close();
     }

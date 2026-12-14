@@ -93,8 +93,12 @@ impl PdfCraftApp {
     }
 
     /// Rename… for document `id` (tab menu, double-click on the tab): the dialog opens with the
-    /// name selected, without its extension. Nothing happens for a document that has no file.
+    /// name selected, without its extension. Nothing happens for a document that has no verified
+    /// file on disk (including one whose path is only a recovery/handoff suggestion, #3923).
     pub(crate) fn start_rename(&mut self, id: DocId) {
+        if self.recovered_paths.contains(&id) {
+            return;
+        }
         let Some(path) = self.session.get(id).and_then(|d| d.path.clone()) else { return };
         self.rename_draft = Some(RenameDraft::of(id, std::path::Path::new(&path)));
         self.dialog = Some(Dialog::RenameFile);
@@ -104,6 +108,9 @@ impl PdfCraftApp {
     /// saves nothing.
     pub(crate) fn rename_with_draft(&mut self) {
         let Some(draft) = self.rename_draft.take() else { return };
+        if self.recovered_paths.contains(&draft.id) {
+            return;
+        }
         let Some(name) = draft.file_name() else { return };
         // The tab the save is shown in: the one in use when it shows this document (split view).
         // What the save asks (a redacted copy's name, where to write) is the document's, whichever

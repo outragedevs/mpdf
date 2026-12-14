@@ -477,6 +477,7 @@ impl crate::PdfCraftApp {
             dirty: doc.dirty,
             placed_signature: self.placed_signatures.contains(&id),
             redactions: self.redactions.get(&id).copied().unwrap_or_default(),
+            instance: store.instance(),
         };
         let expected_generation = doc.edit_generation();
         let bytes = self.session.save_bytes(id).map_err(|e| e.to_string())?;
@@ -1123,6 +1124,7 @@ mod tests {
                     dirty: true,
                     placed_signature: false,
                     redactions: crate::Redactions::default(),
+                    instance: store.instance(),
                 },
                 &enc_bytes,
             )
@@ -1300,6 +1302,127 @@ mod tests {
         solo.cleanup_pending_window_moves();
         assert!(!store.has_handoff(&solo_handoff), "single-tab handoff cleaned up on parent exit");
         assert_eq!(solo.views.len(), 1, "single tab stays open");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handoff_crash_recovery_preserves_xfa_edits_protects_pathless_and_blocks_rename() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("pdfcraft-handoff-round2-{}-{nonce}", std::process::id()));
+        let base_pdf = include_bytes!("../../tests/data/form.pdf");
+        let xdp = r##"<?xml version="1.0" encoding="UTF-8"?>
+<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/">
+<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+<subform name="form" layout="tb">
+ <pageSet><pageArea name="front"><contentArea x="0.5in" y="0.5in" w="7.5in" h="10in"/><medium short="8.5in" long="11in"/></pageArea></pageSet>
+ <subform w="7in" h="9in">
+  <field name="note" w="3in" h="0.4in"><ui><textEdit/></ui>
+   <event activity="initialize"><script contentType="application/x-javascript">this.rawValue = "InitDefault";</script></event></field>
+ </subform>
+</subform>
+</template>
+</xdp:xdp>
+"##;
+
+        // 1. Crash recovery of a handed-off XFA form preserves user edits (does not re-run XFA
+        //    initialize scripts).
+        let crash_dir = dir.join("xfa-crash");
+        let crash_store = crate::RecoveryStore::new(&crash_dir);
+        let mut xfa_child = crate::PdfCraftApp::new();
+        xfa_child.enable_recovery(crash_store.clone());
+        xfa_child.session.set_javascript(true);
+        let xfa_pdf2 = pdfcraft_xfa::fixtures::shell(xdp);
+        let mut xfa_parent = crate::PdfCraftApp::new();
+        xfa_parent.enable_recovery(crash_store.clone());
+        xfa_parent.session.set_javascript(true);
+        xfa_parent.open_bytes("xfa2.pdf", Some("/tmp/xfa2.pdf".into()), xfa_pdf2).unwrap();
+        let xfa_parent_id = xfa_parent.views[0].id;
+        let field_name = xfa_parent.session.get(xfa_parent_id).unwrap().form.iter().find(|f| f.name.ends_with("note")).unwrap().name.clone();
+        xfa_parent
+            .session
+            .apply(
+                xfa_parent_id,
+                pdfcraft_engine::Edit::SetFieldValue { name: field_name.clone(), value: pdfcraft_engine::FieldValue::Text("AfterCrash".into()) },
+            )
+            .unwrap();
+        let xfa_bytes = xfa_parent.session.save_bytes(xfa_parent_id).unwrap();
+        let xfa_handoff = crash_store
+            .write_handoff(
+                &crate::HandoffMeta {
+                    name: "xfa2.pdf".into(),
+                    path: Some("/tmp/xfa2.pdf".into()),
+                    dirty: true,
+                    placed_signature: false,
+                    redactions: crate::Redactions::default(),
+                    instance: crash_store.instance(),
+                },
+                &xfa_bytes,
+            )
+            .unwrap();
+        xfa_child.open_handoff_with_launch_options(&xfa_handoff, None, Vec::new()).unwrap();
+        // Simulate abrupt child crash (release lock without shutdown_recovery).
+        crash_store.release();
+        let mut recovered_app = crate::PdfCraftApp::new();
+        recovered_app.session.set_javascript(true);
+        recovered_app.enable_recovery(crate::RecoveryStore::new(&crash_dir));
+        let keys: Vec<String> = recovered_app.recoverable.iter().map(|m| m.key.clone()).collect();
+        assert_eq!(keys.len(), 1, "child crash left one recoverable XFA snapshot");
+        assert!(recovered_app.recoverable[0].xfa_initialized, "recovery metadata records xfa_initialized");
+        recovered_app.recover(&keys);
+        let rec_id = recovered_app.views[0].id;
+        assert_eq!(
+            recovered_app.session.get(rec_id).unwrap().form.iter().find(|f| f.name == field_name).unwrap().value,
+            vec!["AfterCrash".to_string()],
+            "XFA user edits survive crash recovery with JS enabled"
+        );
+
+        // 2. Pathless clean PDF (dirty == false, path == None) still persists a recovery snapshot
+        //    before confirming handoff, and a crafted `dirty: false` sidecar pointing at a real
+        //    file on disk cannot be renamed through Rename until saved by the user.
+        let disk_file = dir.join("real-on-disk.pdf");
+        std::fs::write(&disk_file, base_pdf).unwrap();
+        let pathless_store = crate::RecoveryStore::new(dir.join("pathless-rec"));
+        let crafted = pathless_store
+            .write_handoff(
+                &crate::HandoffMeta {
+                    name: "real-on-disk.pdf".into(),
+                    path: Some(disk_file.to_string_lossy().into_owned()),
+                    dirty: false,
+                    placed_signature: false,
+                    redactions: crate::Redactions::default(),
+                    instance: None,
+                },
+                base_pdf,
+            )
+            .unwrap();
+        let mut child_crafted = crate::PdfCraftApp::new();
+        child_crafted.enable_recovery(pathless_store.clone());
+        child_crafted.open_handoff_with_launch_options(&crafted, None, Vec::new()).unwrap();
+        let crafted_id = child_crafted.views[0].id;
+        assert!(child_crafted.session.get(crafted_id).unwrap().dirty, "handed-off document is always marked unsaved");
+        assert!(child_crafted.recovered_paths.contains(&crafted_id));
+        child_crafted.start_rename(crafted_id);
+        assert!(child_crafted.rename_draft.is_none(), "Rename refuses unverified sidecar path until saved");
+        assert!(disk_file.exists(), "real file on disk untouched");
+
+        // Pathless clean handoff without recovery store fails rather than dropping crash protection.
+        let pathless_handoff = pathless_store
+            .write_handoff(
+                &crate::HandoffMeta {
+                    name: "att.pdf".into(),
+                    path: None,
+                    dirty: false,
+                    placed_signature: false,
+                    redactions: crate::Redactions::default(),
+                    instance: None,
+                },
+                base_pdf,
+            )
+            .unwrap();
+        let mut child_no_rec_clean = crate::PdfCraftApp::new();
+        child_no_rec_clean.restart_store = Some(pathless_store.clone());
+        assert!(child_no_rec_clean.open_handoff_with_launch_options(&pathless_handoff, None, Vec::new()).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -367,6 +367,7 @@ impl Session {
                     path: d.path.clone(),
                     bytes,
                     encrypted: d.info.encrypted || d.editor.as_ref().is_some_and(|e| e.cos.security().is_some()),
+                    xfa_initialized: d.info.xfa.is_some(),
                 });
             }
         }

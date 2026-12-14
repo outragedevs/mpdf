@@ -85,6 +85,9 @@ pub struct RecoverySnapshot {
     pub bytes: Arc<Vec<u8>>,
     /// The snapshot is encrypted (recovering it asks for the password again).
     pub encrypted: bool,
+    /// The snapshot was captured from an already-initialized XFA form, so crash recovery must not
+    /// re-run open-time XFA dataset import or opening scripts over the user's edits.
+    pub xfa_initialized: bool,
 }
 
 /// The recovered user password of an R2–R4 file as text for the renderer, which tries a password

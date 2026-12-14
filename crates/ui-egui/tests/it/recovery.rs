@@ -339,6 +339,7 @@ fn a_failed_metadata_write_keeps_the_completed_snapshot_recoverable() {
         saved_at: 1,
         encrypted: false,
         instance: None,
+        xfa_initialized: false,
     };
     // A directory at the sidecar path makes its atomic rename fail after the PDF was written.
     std::fs::create_dir_all(s.dir().join("snapshot.json")).unwrap();
