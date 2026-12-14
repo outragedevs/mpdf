@@ -312,6 +312,38 @@ pub(super) fn place_on_monitors(pos_px: egui::Pos2, monitors: &[MonitorInfo]) ->
         .map_or((pos_px, None), |(logical, phys)| (logical, Some(phys)))
 }
 
+/// Return the scale factor of the monitor containing physical desktop point `pos_px` (or the
+/// nearest monitor when slightly outside all monitor rectangles).
+#[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "used by Windows cross-DPI tear-off and tests"))]
+pub(super) fn monitor_scale_for_point(pos_px: egui::Pos2, monitors: &[MonitorInfo]) -> Option<f32> {
+    if !(pos_px.x.is_finite() && pos_px.y.is_finite()) {
+        return None;
+    }
+    let contains = |m: MonitorInfo| {
+        let min_x = f64::from(m.origin_px.0);
+        let min_y = f64::from(m.origin_px.1);
+        let max_x = min_x + f64::from(m.size_px.0);
+        let max_y = min_y + f64::from(m.size_px.1);
+        let (x, y) = (f64::from(pos_px.x), f64::from(pos_px.y));
+        x >= min_x && x < max_x && y >= min_y && y < max_y
+    };
+    let chosen = monitors.iter().copied().find(|&m| contains(m)).or_else(|| {
+        monitors.iter().copied().min_by(|a, b| {
+            let dist = |m: MonitorInfo| {
+                let min_x = f64::from(m.origin_px.0);
+                let min_y = f64::from(m.origin_px.1);
+                let max_x = (min_x + f64::from(m.size_px.0) - 1.0).max(min_x);
+                let max_y = (min_y + f64::from(m.size_px.1) - 1.0).max(min_y);
+                let cx = f64::from(pos_px.x).clamp(min_x, max_x);
+                let cy = f64::from(pos_px.y).clamp(min_y, max_y);
+                (cx - f64::from(pos_px.x)).powi(2) + (cy - f64::from(pos_px.y)).powi(2)
+            };
+            dist(*a).total_cmp(&dist(*b))
+        })
+    })?;
+    (chosen.scale.is_finite() && chosen.scale > 0.0).then_some(chosen.scale as f32)
+}
+
 /// UI-state options that must run *after* command-line files open (e.g. `--home on report.pdf`
 /// opens `report.pdf` and then switches back to Home, and `--tools full report.pdf` expands All
 /// tools after `finish_open` resets it).
@@ -733,6 +765,11 @@ mod tests {
         assert_eq!(place_on_monitors(egui::pos2(9000.0, 200.0), &forward), (egui::pos2(3136.0, 200.0 / 1.5), Some((4704, 200))));
         // Empty monitor list returns position unchanged with no physical override.
         assert_eq!(place_on_monitors(egui::pos2(40.0, 50.0), &[]), (egui::pos2(40.0, 50.0), None));
+        assert_eq!(monitor_scale_for_point(egui::pos2(1600.0, 150.0), &forward), Some(1.0));
+        assert_eq!(monitor_scale_for_point(egui::pos2(2400.0, 150.0), &forward), Some(1.5));
+        assert_eq!(monitor_scale_for_point(egui::pos2(2400.0, 150.0), &reversed), Some(1.5));
+        assert_eq!(monitor_scale_for_point(egui::pos2(9000.0, 200.0), &forward), Some(1.5));
+        assert_eq!(monitor_scale_for_point(egui::pos2(40.0, 50.0), &[]), None);
     }
 
     #[test]

@@ -339,6 +339,8 @@ fn main() -> eframe::Result {
         zoom_stretch,
         diagnostics: diagnostics.then_some(process_started),
         software: software.then(|| software_renderer_line(choice, renderer.as_deref())),
+        #[cfg(target_os = "windows")]
+        soft_window: std::sync::Arc::new(std::sync::Mutex::new(None)),
     };
     // Finder, Open With and the Dock deliver files as Apple events, not arguments; catch the one
     // that launched us as well as later ones. Lives until the event loop returns.
@@ -574,6 +576,7 @@ fn run_in_software(
     };
     let eframe::NativeOptions { viewport, clipboard_shortcuts, .. } = options();
     let settings_file = settings_dir().map(|d| d.join("app.ron"));
+    let soft_window_slot = std::sync::Arc::clone(&launch.soft_window);
     let setup = soft::runner::Setup {
         viewport,
         settings_file,
@@ -583,7 +586,12 @@ fn run_in_software(
         frame_interval: soft::pacing::frame_interval(machine.shown_remotely(), launch.max_fps),
         max_fps: launch.max_fps,
         app_creator: app_creator(launch.clone(), Rc::clone(&started), instance, settings_owner),
-        window_created: set_taskbar_icon,
+        window_created: Box::new(move |window| {
+            set_taskbar_icon(window);
+            if let Ok(mut slot) = soft_window_slot.lock() {
+                *slot = Some(std::sync::Arc::clone(window));
+            }
+        }),
         fault: soft::fault::Fault::from_process(),
         remote: machine.shown_remotely(),
     };
@@ -928,6 +936,10 @@ struct Launch {
     /// The diagnostics line saying why the CPU painter draws ([`software_renderer_line`]), or
     /// `None` when it doesn't ([`draws_in_software`]).
     software: Option<String>,
+    /// Handle to the software runner's winit window so cross-DPI tab tear-off can query monitor
+    /// scale factors on Windows just like the eframe path.
+    #[cfg(target_os = "windows")]
+    soft_window: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<winit::window::Window>>>>,
 }
 
 impl Launch {
@@ -1049,6 +1061,57 @@ fn configure_startup_settings(
 }
 
 /// Build the [`eframe::AppCreator`] closure that initializes [`PdfCraftApp`] once the window and renderer are ready.
+/// Wire Windows-specific window setup (taskbar icon, explicit `--window-pos` placement on mixed-DPI
+/// monitors, and live destination-monitor scale lookup for cross-DPI tab tear-off).
+#[cfg(target_os = "windows")]
+fn configure_windows_window(
+    app: &mut PdfCraftApp,
+    cc: &eframe::CreationContext<'_>,
+    soft_window: &std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<winit::window::Window>>>>,
+    window_pos: Option<egui::Pos2>,
+    software: bool,
+) {
+    if let Some(window) = cc.winit_window() {
+        set_taskbar_icon(window);
+        if !software && let Some(pos) = window_pos {
+            let monitors: Vec<startup::MonitorInfo> = window
+                .available_monitors()
+                .map(|m| {
+                    let origin = m.position();
+                    let size = m.size();
+                    startup::MonitorInfo {
+                        origin_px: (origin.x, origin.y),
+                        size_px: (size.width, size.height),
+                        scale: f64::from(cc.egui_ctx.zoom_factor()) * m.scale_factor(),
+                    }
+                })
+                .collect();
+            let (_, phys) = startup::place_on_monitors(pos, &monitors);
+            window.set_fullscreen(None);
+            window.set_maximized(false);
+            if let Some((px, py)) = phys {
+                window.set_outer_position(winit::dpi::PhysicalPosition::new(px, py));
+                app.initial_window_pos = None;
+            }
+        }
+    }
+    let scale_window = cc.winit_window().cloned().or_else(|| soft_window.lock().ok().and_then(|g| g.clone()));
+    if let Some(window) = scale_window {
+        app.monitor_scale_at = Some(std::sync::Arc::new(move |pos_px| {
+            let monitors: Vec<startup::MonitorInfo> = window
+                .available_monitors()
+                .map(|m| {
+                    let origin = m.position();
+                    let size = m.size();
+                    startup::MonitorInfo { origin_px: (origin.x, origin.y), size_px: (size.width, size.height), scale: m.scale_factor() }
+                })
+                .collect();
+            startup::monitor_scale_for_point(pos_px, &monitors)
+        }));
+    }
+    app.motion.source = Some(motion::source());
+}
+
 fn app_creator<'a>(
     launch: Launch,
     started: Rc<Cell<bool>>,
@@ -1083,6 +1146,8 @@ fn app_creator<'a>(
         zoom_stretch,
         diagnostics,
         software,
+        #[cfg(target_os = "windows")]
+        soft_window,
     } = launch;
     Box::new(move |cc| {
         started.set(true);
@@ -1110,35 +1175,7 @@ fn app_creator<'a>(
         // Windows' Animation effects setting, which Preferences ▸ Animation effects follows unless
         // it is set to On or Off.
         #[cfg(target_os = "windows")]
-        {
-            if let Some(window) = cc.winit_window() {
-                set_taskbar_icon(window);
-                if software.is_none()
-                    && let Some(pos) = window_pos
-                {
-                    let monitors: Vec<startup::MonitorInfo> = window
-                        .available_monitors()
-                        .map(|m| {
-                            let origin = m.position();
-                            let size = m.size();
-                            startup::MonitorInfo {
-                                origin_px: (origin.x, origin.y),
-                                size_px: (size.width, size.height),
-                                scale: f64::from(cc.egui_ctx.zoom_factor()) * m.scale_factor(),
-                            }
-                        })
-                        .collect();
-                    let (_, phys) = startup::place_on_monitors(pos, &monitors);
-                    window.set_fullscreen(None);
-                    window.set_maximized(false);
-                    if let Some((px, py)) = phys {
-                        window.set_outer_position(winit::dpi::PhysicalPosition::new(px, py));
-                        app.initial_window_pos = None;
-                    }
-                }
-            }
-            app.motion.source = Some(motion::source());
-        }
+        configure_windows_window(&mut app, cc, &soft_window, window_pos, software.is_some());
         app.printer_source = Some(pdfcraft_ui_egui::system_printers());
         app.two_sided_source = Some(pdfcraft_ui_egui::system_two_sided());
         app.new_window_launcher = Some(pdfcraft_ui_egui::new_window::system_launcher());

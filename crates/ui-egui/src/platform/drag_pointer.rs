@@ -44,19 +44,47 @@ pub(crate) fn in_window(_ctx: &egui::Context) -> Option<egui::Pos2> {
 /// directly under the cursor instead of starting below and to the right of it.
 const TEAR_OFF_TAB_OFFSET: egui::Vec2 = egui::vec2(48.0, 16.0);
 
-fn tab_drag_active_id() -> egui::Id {
-    egui::Id::unique("pdfcraft-tab-drag-active")
+fn tab_drag_recovery_id() -> egui::Id {
+    egui::Id::unique("pdfcraft-tab-drag-recovery")
 }
 
-/// Record whether a tab strip currently has an active drag in progress so [`finish_lost_tab_drag`]
-/// can synthesize a missing release if `CursorLeft` (`PointerGone`) caused the windowing layer to
-/// drop the native mouse-up event.
-pub(crate) fn set_tab_drag_active(ctx: &egui::Context, active: bool) {
+/// Per-context tracking for lost mouse-up recovery during tab drags.
+///
+/// Synthetic releases only fire when a drag was started with the physical primary mouse button
+/// (never for touch drags, where `GetAsyncKeyState` reports the mouse as unpressed) AND after
+/// `CursorLeft` (`Event::PointerGone`) cleared egui's pointer state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TabDragRecovery {
+    /// Bitmask of strips (`1` = main, `2` = second) currently dragging a tab.
+    pub(crate) active_places: u8,
+    /// Observed the physical primary mouse button held with no active touch contact during this drag.
+    pub(crate) mouse_held: bool,
+    /// `Event::PointerGone` was delivered without a subsequent pointer move/button inside the window.
+    pub(crate) pointer_gone: bool,
+}
+
+/// Record whether strip `place_bit` (`1` = main, `2` = second) currently has an active tab drag so
+/// [`finish_lost_tab_drag`] can synthesize a missing mouse release after `CursorLeft` (`PointerGone`).
+pub(crate) fn set_tab_drag_active(ctx: &egui::Context, place_bit: u8, active: bool) {
+    let any_touches = ctx.input(|i| i.any_touches());
+    let button_down = active.then(primary_button_down).flatten();
     ctx.data_mut(|d| {
+        let mut state = d.get_temp::<TabDragRecovery>(tab_drag_recovery_id()).unwrap_or_default();
         if active {
-            d.insert_temp(tab_drag_active_id(), true);
+            state.active_places |= place_bit;
+            if any_touches {
+                state.mouse_held = false;
+            } else if !state.mouse_held && button_down == Some(true) {
+                state.mouse_held = true;
+            }
+            d.insert_temp(tab_drag_recovery_id(), state);
         } else {
-            d.remove::<bool>(tab_drag_active_id());
+            state.active_places &= !place_bit;
+            if state.active_places == 0 {
+                d.remove::<TabDragRecovery>(tab_drag_recovery_id());
+            } else {
+                d.insert_temp(tab_drag_recovery_id(), state);
+            }
         }
     });
 }
@@ -80,22 +108,52 @@ fn primary_button_down() -> Option<bool> {
     None
 }
 
-/// If a tab drag is active and the physical primary button is already released without egui
-/// having received a `PointerButton { pressed: false }` (e.g. `CursorLeft` cleared `egui-winit`'s
-/// pointer position before the button went up), synthesize a move + release at the pointer's
-/// current window-relative position so the drag completes cleanly instead of staying stuck.
-pub(crate) fn release_lost_tab_drag(
+/// Advance `state` with this frame's `raw.events` and, if a physical-mouse tab drag is active after
+/// `CursorLeft` (`Event::PointerGone`) and the OS primary mouse button is already up without a
+/// release event in `raw`, synthesize a move + release at the pointer's current window-relative
+/// position so the drag finishes cleanly instead of staying stuck.
+pub(crate) fn step_lost_tab_drag(
     raw: &mut egui::RawInput,
-    active: bool,
+    state: &mut TabDragRecovery,
+    any_touches: bool,
     last_pos: Option<egui::Pos2>,
     button_down: impl FnOnce() -> Option<bool>,
     system_pos: impl FnOnce() -> Option<egui::Pos2>,
 ) -> bool {
-    if !active {
+    if state.active_places == 0 {
         return false;
     }
-    let has_release = raw.events.iter().any(|e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }));
-    if has_release || button_down() != Some(false) {
+    let mut has_release = false;
+    let mut saw_touch = any_touches;
+    for event in &raw.events {
+        match event {
+            egui::Event::Touch { .. } => {
+                saw_touch = true;
+            }
+            egui::Event::PointerGone => {
+                state.pointer_gone = true;
+            }
+            egui::Event::PointerMoved(_) => {
+                state.pointer_gone = false;
+            }
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. } => {
+                has_release = true;
+                state.pointer_gone = false;
+            }
+            egui::Event::PointerButton { .. } => {
+                state.pointer_gone = false;
+            }
+            _ => {}
+        }
+    }
+    if saw_touch {
+        state.mouse_held = false;
+        return false;
+    }
+    if has_release || !state.mouse_held || !state.pointer_gone {
+        return false;
+    }
+    if button_down() != Some(false) {
         return false;
     }
     let Some(pos) = system_pos().or(last_pos).filter(|p| p.x.is_finite() && p.y.is_finite()) else {
@@ -106,90 +164,126 @@ pub(crate) fn release_lost_tab_drag(
     true
 }
 
-/// Called from `PdfCraftApp::raw_input_hook`: finishes a tab drag whose native mouse-up was lost
-/// after `CursorLeft` (`PointerGone`).
+/// Called from `PdfCraftApp::raw_input_hook`: finishes a mouse tab drag whose native mouse-up was
+/// lost after `CursorLeft` (`PointerGone`).
 pub(crate) fn finish_lost_tab_drag(ctx: &egui::Context, raw: &mut egui::RawInput) {
-    let active = ctx.data(|d| d.get_temp::<bool>(tab_drag_active_id())).unwrap_or(false);
-    if !active {
+    let Some(mut state) = ctx.data(|d| d.get_temp::<TabDragRecovery>(tab_drag_recovery_id())) else {
+        return;
+    };
+    if state.active_places == 0 {
         return;
     }
+    let any_touches = ctx.input(|i| i.any_touches());
     let last_pos = ctx.pointer_latest_pos();
-    if release_lost_tab_drag(raw, active, last_pos, primary_button_down, || in_window(ctx)) {
-        set_tab_drag_active(ctx, false);
-    }
+    let synthesized = step_lost_tab_drag(raw, &mut state, any_touches, last_pos, primary_button_down, || in_window(ctx));
+    ctx.data_mut(|d| {
+        if synthesized {
+            d.remove::<TabDragRecovery>(tab_drag_recovery_id());
+        } else {
+            d.insert_temp(tab_drag_recovery_id(), state);
+        }
+    });
 }
 
-/// The pointer's desktop screen coordinates (in the unit `--window-pos` expects on this platform)
-/// together with the work area of the monitor containing that cursor point, so subtracting the
-/// tab-bar offset never pushes a drop near a monitor's left/top edge back onto the previous screen.
+/// Live OS cursor position in the desktop coordinates `--window-pos` expects on this platform,
+/// used only as a fallback when viewport `inner_rect` is unavailable.
 #[cfg(all(windows, not(test)))]
-fn screen_cursor_and_monitor(_ctx: &egui::Context) -> Option<(egui::Pos2, Option<egui::Rect>)> {
+fn os_screen_cursor() -> Option<egui::Pos2> {
     let pointer = winsafe::GetPhysicalCursorPos().ok()?;
     let pos = egui::pos2(pointer.x as f32, pointer.y as f32);
-    if !(pos.x.is_finite() && pos.y.is_finite()) {
-        return None;
-    }
-    let monitor = winsafe::HMONITOR::MonitorFromPoint(pointer, winsafe::co::MONITOR::DEFAULTTONEAREST).GetMonitorInfo().ok().map(|mi| {
-        let r = mi.rcWork;
-        egui::Rect::from_min_max(egui::pos2(r.left as f32, r.top as f32), egui::pos2(r.right as f32, r.bottom as f32))
-    });
-    Some((pos, monitor))
+    (pos.x.is_finite() && pos.y.is_finite()).then_some(pos)
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
-fn screen_cursor_and_monitor(_ctx: &egui::Context) -> Option<(egui::Pos2, Option<egui::Rect>)> {
+fn os_screen_cursor() -> Option<egui::Pos2> {
     use objc2_app_kit::{NSEvent, NSScreen};
     let mtm = objc2::MainThreadMarker::new()?;
-    let screens = NSScreen::screens(mtm);
-    let top = screens.firstObject()?.frame().size.height;
+    let top = NSScreen::screens(mtm).firstObject()?.frame().size.height;
     let pointer = NSEvent::mouseLocation();
     let pos = egui::pos2(pointer.x as f32, (top - pointer.y) as f32);
-    if !(pos.x.is_finite() && pos.y.is_finite()) {
-        return None;
-    }
-    let mut monitor = None;
-    for screen in screens {
-        let f = screen.frame();
-        if pointer.x >= f.origin.x && pointer.x < f.origin.x + f.size.width && pointer.y >= f.origin.y && pointer.y < f.origin.y + f.size.height {
-            let v = screen.visibleFrame();
-            monitor = Some(egui::Rect::from_min_max(
-                egui::pos2(v.origin.x as f32, (top - (v.origin.y + v.size.height)) as f32),
-                egui::pos2((v.origin.x + v.size.width) as f32, (top - v.origin.y) as f32),
-            ));
-            break;
-        }
-    }
-    Some((pos, monitor))
+    (pos.x.is_finite() && pos.y.is_finite()).then_some(pos)
 }
 
 #[cfg(any(test, not(any(target_os = "macos", windows))))]
-fn screen_cursor_and_monitor(_ctx: &egui::Context) -> Option<(egui::Pos2, Option<egui::Rect>)> {
+fn os_screen_cursor() -> Option<egui::Pos2> {
     None
 }
 
-/// Pure helper computing a new window's `--window-pos` from either an OS-queried desktop cursor
-/// coordinate (plus the work area of the monitor containing that cursor) or the current window's
-/// viewport `inner_rect` + window-local `local_pos`.
-/// `offset_scale` is `pixels_per_point` on Windows (physical pixels) and `1.0` on macOS/Linux.
+/// Work area of the monitor containing desktop point `point` (physical pixels on Windows;
+/// top-down screen points on macOS), so subtracting the tab-bar offset never pushes a drop near
+/// a monitor's left/top edge back onto the adjacent screen.
+#[cfg(all(windows, not(test)))]
+fn monitor_work_area_at(point: egui::Pos2) -> Option<egui::Rect> {
+    if !(point.x.is_finite() && point.y.is_finite()) {
+        return None;
+    }
+    let pt = winsafe::POINT { x: point.x.round() as i32, y: point.y.round() as i32 };
+    winsafe::HMONITOR::MonitorFromPoint(pt, winsafe::co::MONITOR::DEFAULTTONEAREST).GetMonitorInfo().ok().map(|mi| {
+        let r = mi.rcWork;
+        egui::Rect::from_min_max(egui::pos2(r.left as f32, r.top as f32), egui::pos2(r.right as f32, r.bottom as f32))
+    })
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+fn monitor_work_area_at(point: egui::Pos2) -> Option<egui::Rect> {
+    use objc2_app_kit::NSScreen;
+    if !(point.x.is_finite() && point.y.is_finite()) {
+        return None;
+    }
+    let mtm = objc2::MainThreadMarker::new()?;
+    let screens = NSScreen::screens(mtm);
+    let top = screens.firstObject()?.frame().size.height;
+    let cocoa_x = f64::from(point.x);
+    let cocoa_y = top - f64::from(point.y);
+    for screen in screens {
+        let f = screen.frame();
+        if cocoa_x >= f.origin.x && cocoa_x < f.origin.x + f.size.width && cocoa_y >= f.origin.y && cocoa_y < f.origin.y + f.size.height {
+            let v = screen.visibleFrame();
+            return Some(egui::Rect::from_min_max(
+                egui::pos2(v.origin.x as f32, (top - (v.origin.y + v.size.height)) as f32),
+                egui::pos2((v.origin.x + v.size.width) as f32, (top - v.origin.y) as f32),
+            ));
+        }
+    }
+    None
+}
+
+#[cfg(any(test, not(any(target_os = "macos", windows))))]
+fn monitor_work_area_at(_point: egui::Pos2) -> Option<egui::Rect> {
+    None
+}
+
+/// Pure helper computing a new window's `--window-pos` from the release event's window-local
+/// `local_pos` + viewport `inner_rect` (or an OS cursor fallback when `inner_rect` is missing),
+/// selecting the destination monitor and target offset scale from that exact drop coordinate.
+///
+/// - `source_coord_scale`: scale converting egui points `(inner_rect.min + local_pos)` into
+///   desktop `--window-pos` units (`ctx.pixels_per_point()` on Windows; `ctx.zoom_factor()` on
+///   macOS/Linux).
+/// - `monitor_bounds_at`: work area of the destination monitor containing the desktop drop point.
+/// - `dest_offset_scale_at`: scale converting `TEAR_OFF_TAB_OFFSET` (egui points) into desktop
+///   units on the **destination** monitor (e.g. `dest_monitor_dpi * zoom` on Windows).
 fn compute_drop_window_position(
-    os_screen: Option<egui::Pos2>,
-    monitor_bounds: Option<egui::Rect>,
     inner_rect: Option<egui::Rect>,
     local_pos: egui::Pos2,
-    offset_scale: f32,
+    source_coord_scale: f32,
+    os_screen_fallback: Option<egui::Pos2>,
+    monitor_bounds_at: impl FnOnce(egui::Pos2) -> Option<egui::Rect>,
+    dest_offset_scale_at: impl FnOnce(egui::Pos2) -> Option<f32>,
 ) -> Option<egui::Pos2> {
-    let scale = if offset_scale.is_finite() && offset_scale > 0.0 { offset_scale } else { 1.0 };
-    let offset = TEAR_OFF_TAB_OFFSET * scale;
-    let cursor = os_screen.or_else(|| {
-        let inner = inner_rect?;
-        if !(local_pos.x.is_finite() && local_pos.y.is_finite()) {
-            return None;
-        }
-        let pos = (inner.min + local_pos.to_vec2()) * scale;
-        (pos.x.is_finite() && pos.y.is_finite()).then_some(pos)
-    })?;
-    let mut placed = cursor - offset;
-    if let Some(bounds) = monitor_bounds.filter(|b| b.is_positive()) {
+    let coord_scale = if source_coord_scale.is_finite() && source_coord_scale > 0.0 { source_coord_scale } else { 1.0 };
+    let cursor = inner_rect
+        .and_then(|inner| {
+            if !(local_pos.x.is_finite() && local_pos.y.is_finite()) {
+                return None;
+            }
+            let pos = (inner.min + local_pos.to_vec2()) * coord_scale;
+            (pos.x.is_finite() && pos.y.is_finite()).then_some(pos)
+        })
+        .or_else(|| os_screen_fallback.filter(|p| p.x.is_finite() && p.y.is_finite()))?;
+    let offset_scale = dest_offset_scale_at(cursor).filter(|s| s.is_finite() && *s > 0.0).unwrap_or(coord_scale);
+    let mut placed = cursor - TEAR_OFF_TAB_OFFSET * offset_scale;
+    if let Some(bounds) = monitor_bounds_at(cursor).filter(|b| b.is_positive()) {
         let max_x = (bounds.right() - 1.0).max(bounds.left());
         let max_y = (bounds.bottom() - 1.0).max(bounds.top());
         placed.x = placed.x.clamp(bounds.left(), max_x);
@@ -199,14 +293,22 @@ fn compute_drop_window_position(
 }
 
 /// Top-left desktop position (`--window-pos`) for a tab torn off at window-local `local_pos`.
-pub(crate) fn drop_window_position(ctx: &egui::Context, local_pos: egui::Pos2) -> Option<egui::Pos2> {
+pub(crate) fn drop_window_position(
+    ctx: &egui::Context,
+    local_pos: egui::Pos2,
+    monitor_scale_at: Option<&crate::MonitorScaleQuery>,
+) -> Option<egui::Pos2> {
     let inner = ctx.input(|i| i.viewport().inner_rect);
-    let offset_scale = if cfg!(windows) { ctx.pixels_per_point() } else { 1.0 };
-    let (os_screen, monitor_bounds) = match screen_cursor_and_monitor(ctx) {
-        Some((pos, bounds)) => (Some(pos), bounds),
-        None => (None, None),
-    };
-    compute_drop_window_position(os_screen, monitor_bounds, inner, local_pos, offset_scale)
+    let zoom = ctx.zoom_factor().max(0.01);
+    let source_coord_scale = if cfg!(windows) { ctx.pixels_per_point() } else { zoom };
+    let os_fallback = inner.is_none().then(os_screen_cursor).flatten();
+    compute_drop_window_position(inner, local_pos, source_coord_scale, os_fallback, monitor_work_area_at, |cursor| {
+        if cfg!(windows) {
+            monitor_scale_at.and_then(|query| query(cursor)).filter(|s| s.is_finite() && *s > 0.0).map(|s| s * zoom)
+        } else {
+            Some(zoom)
+        }
+    })
 }
 
 /// Wheel input with no known pointer: after Alt+Tab back to the window, the windowing layer sends
@@ -271,47 +373,87 @@ mod tests {
     }
 
     #[test]
-    fn drop_window_position_offsets_cursor_for_tab_bar_and_handles_missing_geometry() {
-        // OS-provided screen position wins and applies the scaled tab-bar offset (e.g. Windows 150%).
+    fn drop_window_position_uses_drop_event_coordinates_target_monitor_and_target_dpi() {
+        let left_monitor = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1920.0, 1080.0));
+        let right_monitor = egui::Rect::from_min_max(egui::pos2(1920.0, 0.0), egui::pos2(5760.0, 2160.0));
+        let monitor_for = |pt: egui::Pos2| if pt.x >= 1920.0 { Some(right_monitor) } else { Some(left_monitor) };
+        let scale_for = |pt: egui::Pos2| if pt.x >= 1920.0 { Some(2.0) } else { Some(1.0) };
+
+        // Source window at (100, 50) on 100% left monitor; user releases at local (2100, 100) ->
+        // desktop (2200, 150) on 200% right monitor, even if live OS cursor already moved back to
+        // monitor 1 at (300, 300). Destination offset uses monitor 2's 2.0 scale -> (96, 32).
+        let inner = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(800.0, 600.0));
         assert_eq!(
-            compute_drop_window_position(Some(egui::pos2(-1200.0, 200.0)), None, None, egui::pos2(0.0, 0.0), 1.5),
+            compute_drop_window_position(Some(inner), egui::pos2(2100.0, 100.0), 1.0, Some(egui::pos2(300.0, 300.0)), monitor_for, scale_for,),
+            Some(egui::pos2(2104.0, 118.0))
+        );
+
+        // Dropping 40 px past monitor 2's left edge (x = 1960) with 200% target offset (96 px)
+        // clamps inside monitor 2 (`x = 1920`) instead of snapping back onto monitor 1.
+        assert_eq!(
+            compute_drop_window_position(Some(inner), egui::pos2(1860.0, 10.0), 1.0, None, monitor_for, scale_for),
+            Some(egui::pos2(1920.0, 28.0))
+        );
+
+        // When viewport `inner_rect` is unavailable, falls back to OS cursor and its monitor scale.
+        assert_eq!(
+            compute_drop_window_position(None, egui::pos2(0.0, 0.0), 1.0, Some(egui::pos2(-1200.0, 200.0)), |_| None, |_| Some(1.5)),
             Some(egui::pos2(-1272.0, 176.0))
         );
-        // Dropping 30 px inside a second monitor's left edge (`x = 1950` on `[1920, 3840)`) clamps
-        // the offset inside that destination monitor instead of snapping back onto monitor 1.
-        let right_monitor = egui::Rect::from_min_max(egui::pos2(1920.0, 0.0), egui::pos2(3840.0, 1080.0));
-        assert_eq!(
-            compute_drop_window_position(Some(egui::pos2(1950.0, 10.0)), Some(right_monitor), None, egui::pos2(0.0, 0.0), 1.0),
-            Some(egui::pos2(1920.0, 0.0))
-        );
-        // Without an OS cursor query, viewport inner_rect + window-local drag coordinates are used.
-        let inner = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(800.0, 600.0));
-        assert_eq!(compute_drop_window_position(None, None, Some(inner), egui::pos2(900.0, 100.0), 1.0), Some(egui::pos2(952.0, 134.0)));
-        // Missing viewport geometry or non-finite coordinates cleanly yield None (OS chooses position).
-        assert_eq!(compute_drop_window_position(None, None, None, egui::pos2(900.0, 100.0), 1.0), None);
-        assert_eq!(compute_drop_window_position(None, None, Some(inner), egui::pos2(f32::NAN, 100.0), 1.0), None);
+
+        // Missing viewport geometry + no fallback, or non-finite local coordinates, yield None.
+        assert_eq!(compute_drop_window_position(None, egui::pos2(900.0, 100.0), 1.0, None, |_| None, |_| None), None);
+        assert_eq!(compute_drop_window_position(Some(inner), egui::pos2(f32::NAN, 100.0), 1.0, None, |_| None, |_| None), None);
     }
 
     #[test]
-    fn lost_tab_drag_release_synthesizes_move_and_button_up_after_cursor_left() {
+    fn lost_tab_drag_release_only_fires_for_physical_mouse_after_cursor_left() {
         let outside = egui::pos2(1500.0, 200.0);
-        // Active drag + physical button already released + no release event in `raw` -> synthesized.
-        let mut raw = egui::RawInput { events: vec![egui::Event::PointerGone], ..Default::default() };
-        assert!(release_lost_tab_drag(&mut raw, true, Some(egui::pos2(100.0, 20.0)), || Some(false), || Some(outside)));
+
+        // 1. Physical mouse drag: before CursorLeft (PointerGone), never synthesize even if
+        //    button_down reports false.
+        let mut mouse = TabDragRecovery { active_places: 1, mouse_held: true, pointer_gone: false };
+        let mut raw_inside = egui::RawInput::default();
+        assert!(!step_lost_tab_drag(&mut raw_inside, &mut mouse, false, Some(egui::pos2(100.0, 20.0)), || Some(false), || Some(outside)));
+        assert!(raw_inside.events.is_empty());
+
+        // 2. After PointerGone, button up synthesizes PointerMoved + Primary release at cursor.
+        let mut raw_gone = egui::RawInput { events: vec![egui::Event::PointerGone], ..Default::default() };
+        assert!(step_lost_tab_drag(&mut raw_gone, &mut mouse, false, Some(egui::pos2(100.0, 20.0)), || Some(false), || Some(outside)));
         assert_eq!(
-            raw.events,
+            raw_gone.events,
             vec![
                 egui::Event::PointerGone,
                 egui::Event::PointerMoved(outside),
                 egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
             ]
         );
-        // Button still down, inactive drag, or release already present -> untouched.
-        let mut raw_held = egui::RawInput::default();
-        assert!(!release_lost_tab_drag(&mut raw_held, true, None, || Some(true), || Some(outside)));
-        assert!(raw_held.events.is_empty());
-        let mut raw_inactive = egui::RawInput::default();
-        assert!(!release_lost_tab_drag(&mut raw_inactive, false, None, || Some(false), || Some(outside)));
-        assert!(raw_inactive.events.is_empty());
+
+        // 3. Touch drag (mouse_held = false, or Event::Touch present): never synthesizes a release
+        //    even after PointerGone when the physical mouse button is up.
+        let mut touch = TabDragRecovery { active_places: 1, mouse_held: false, pointer_gone: false };
+        let mut raw_touch = egui::RawInput { events: vec![egui::Event::PointerGone], ..Default::default() };
+        assert!(!step_lost_tab_drag(&mut raw_touch, &mut touch, true, Some(outside), || Some(false), || Some(outside)));
+        assert_eq!(raw_touch.events, vec![egui::Event::PointerGone]);
+
+        let mut mouse_then_touch = TabDragRecovery { active_places: 1, mouse_held: true, pointer_gone: true };
+        let mut raw_touch_event = egui::RawInput {
+            events: vec![egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                phase: egui::TouchPhase::Move,
+                pos: outside,
+                force: None,
+            }],
+            ..Default::default()
+        };
+        assert!(!step_lost_tab_drag(&mut raw_touch_event, &mut mouse_then_touch, false, Some(outside), || Some(false), || Some(outside)));
+        assert!(!mouse_then_touch.mouse_held, "touch input disarms physical-mouse fallback");
+
+        // 4. Re-entering the window (PointerMoved after PointerGone) clears pointer_gone.
+        let mut reentered = TabDragRecovery { active_places: 1, mouse_held: true, pointer_gone: true };
+        let mut raw_back = egui::RawInput { events: vec![egui::Event::PointerMoved(egui::pos2(50.0, 50.0))], ..Default::default() };
+        assert!(!step_lost_tab_drag(&mut raw_back, &mut reentered, false, Some(outside), || Some(false), || Some(outside)));
+        assert!(!reentered.pointer_gone);
     }
 }

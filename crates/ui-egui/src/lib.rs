@@ -315,6 +315,10 @@ impl Redactions {
 /// settings owner after the primary closed).
 pub type SettingsWriter = std::sync::Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
+/// Optional host hook querying the destination display's native OS scale factor at a desktop
+/// coordinate (physical screen pixels on Windows) so cross-DPI tear-off offsets match the target.
+pub type MonitorScaleQuery = std::sync::Arc<dyn Fn(egui::Pos2) -> Option<f32> + Send + Sync>;
+
 /// Result returned when a read-only secondary window acquires `settings.lock` after the previous
 /// primary window exits.
 pub struct PromotedSettings {
@@ -598,6 +602,9 @@ pub struct PdfCraftApp {
     pub os_events: Option<OsEventsFn>,
     /// Spawns a new independent window (the desktop app sets it; tests inject a mock).
     pub new_window_launcher: Option<new_window::NewWindowLauncher>,
+    /// Optional host hook querying the destination display's native OS scale factor at a desktop
+    /// coordinate on Windows so cross-DPI tab tear-off offsets match the destination monitor.
+    pub monitor_scale_at: Option<MonitorScaleQuery>,
     /// Secondary windows (`--new-window`) inherit settings on startup without writing back over
     /// the primary window's `app.ron` or session list.
     pub read_only_settings: bool,

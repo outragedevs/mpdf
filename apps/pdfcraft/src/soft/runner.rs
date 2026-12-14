@@ -105,8 +105,8 @@ pub(crate) struct Setup<'a> {
     /// `None` lets `frame_interval` follow remote/local session changes.
     pub max_fps: Option<u32>,
     pub app_creator: eframe::AppCreator<'a>,
-    /// Called with the window before the app is created (the taskbar icon).
-    pub window_created: fn(&Window),
+    /// Called with the window before the app is created (the taskbar icon and monitor DPI hook).
+    pub window_created: Box<dyn FnOnce(&Arc<Window>) + 'a>,
     /// The fault the painter has on purpose, to try the fallback and the recovery.
     pub fault: Fault,
     /// Whether the session was shown remotely when `frame_interval` was chosen: the value later

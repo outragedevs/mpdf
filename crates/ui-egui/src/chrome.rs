@@ -479,12 +479,17 @@ fn tab_drag(
     busy: bool,
     mirrored: bool,
 ) -> Option<f32> {
+    let place_bit = match place {
+        Place::Main => 1,
+        Place::Second => 2,
+    };
     let cancel_id = egui::Id::unique(("tab-drag-cancelled", place));
     let Some((from, released)) = dragged else {
         ui.ctx().data_mut(|d| d.remove::<bool>(cancel_id));
+        crate::drag_pointer::set_tab_drag_active(ui.ctx(), place_bit, false);
         return None;
     };
-    crate::drag_pointer::set_tab_drag_active(ui.ctx(), !released);
+    crate::drag_pointer::set_tab_drag_active(ui.ctx(), place_bit, !released);
     let mut cancelled: bool = ui.ctx().data(|d| d.get_temp(cancel_id)).unwrap_or(false);
     if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
         cancelled = true;
@@ -540,7 +545,7 @@ fn tab_drag(
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                 paint_tear_off_hint(ui, window, pos, app.tab_can_open_in_new_window(from));
             } else if !busy {
-                let drop_pos = crate::drag_pointer::drop_window_position(ui.ctx(), pos);
+                let drop_pos = crate::drag_pointer::drop_window_position(ui.ctx(), pos, app.monitor_scale_at.as_ref());
                 app.open_tab_in_new_window(from, drop_pos);
             }
             None
