@@ -22,8 +22,8 @@ pub struct NewWindowRequest {
     /// Optional zoom percentage (`--zoom Z`, 8–6400).
     pub zoom_percent: Option<u32>,
     /// Optional top-left window position (`--window-pos X,Y`): physical desktop pixels on Windows
-    /// (matching unified virtual-screen coordinates across mixed-DPI monitors) and logical screen
-    /// points on macOS and Linux.
+    /// and Linux X11 (matching unified virtual-screen coordinates across mixed-DPI monitors) and
+    /// logical screen points on macOS.
     pub position: Option<egui::Pos2>,
     /// Optional one-shot confirmation marker name in the recovery folder (`--open-ack <name>`).
     pub open_ack: Option<String>,

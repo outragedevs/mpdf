@@ -1083,8 +1083,25 @@ mod ui_tests {
         assert!(launched.lock().unwrap().is_empty(), "same-frame post-release PointerMoved outside does not trigger tear-off");
         assert_eq!(h.state().views.len(), 2);
 
+        // 1c. Middle-button dragging a tab past the second tab reorders along the strip without
+        //     tearing off into a new window.
+        let second_rect = h.get_by_role_and_label(egui::accesskit::Role::Tab, "second.pdf").rect();
+        let past_second = egui::pos2(second_rect.right() + 20.0, second_rect.center().y);
+        h.hover_at(tab_pos);
+        h.run_steps(1);
+        h.event(Event::PointerButton { pos: tab_pos, button: PointerButton::Middle, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+        h.hover_at(past_second);
+        h.run_steps(2);
+        h.event(Event::PointerButton { pos: past_second, button: PointerButton::Middle, pressed: false, modifiers: Modifiers::NONE });
+        h.run_steps(3);
+        assert!(launched.lock().unwrap().is_empty(), "middle-button drag never tears off");
+        assert_eq!(h.state().session.get(h.state().views[0].id).unwrap().name, "second.pdf");
+        assert_eq!(h.state().session.get(h.state().views[1].id).unwrap().name, "first.pdf");
+
         // 2. Dragging past the window edge and releasing spawns a new window and closes the source
         //    tab once the child confirms opening the file.
+        let tab_pos = h.get_by_role_and_label(egui::accesskit::Role::Tab, "first.pdf").rect().center();
         h.hover_at(tab_pos);
         h.run_steps(1);
         h.event(Event::PointerButton { pos: tab_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });

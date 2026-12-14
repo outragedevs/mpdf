@@ -52,6 +52,26 @@ fn frame_escape_id() -> egui::Id {
     egui::Id::unique("pdfcraft-frame-escape-pressed")
 }
 
+fn primary_press_mouse_id() -> egui::Id {
+    egui::Id::unique("pdfcraft-primary-press-mouse")
+}
+
+/// Update whether the most recent primary button press originated from a physical mouse (never
+/// from touch), so even a fast flick that leaves the window and releases before egui recognizes
+/// the drag still arms lost-release recovery for mouse drags while leaving touch drags alone.
+pub(crate) fn record_primary_press_source(events: &[egui::Event], any_touches: bool, press_was_mouse: &mut bool) {
+    let saw_touch = any_touches || events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
+    if saw_touch {
+        *press_was_mouse = false;
+        return;
+    }
+    for event in events {
+        if let egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, .. } = event {
+            *press_was_mouse = *pressed;
+        }
+    }
+}
+
 /// Record whether `Key::Escape` was pressed this frame before application shortcuts can consume it
 /// (works in both real windows and headless `egui_kittest` harnesses that skip `raw_input_hook`).
 pub(crate) fn record_frame_escape(ctx: &egui::Context) {
@@ -113,6 +133,7 @@ pub(crate) fn set_tab_drag_active(ctx: &egui::Context, place_bit: u8, active: bo
     });
     let button_down = active.then(primary_button_down).flatten();
     ctx.data_mut(|d| {
+        let press_was_mouse = d.get_temp::<bool>(primary_press_mouse_id()).unwrap_or(false);
         let mut state = d.get_temp::<TabDragRecovery>(tab_drag_recovery_id()).unwrap_or_default();
         if active {
             let was_inactive = state.active_places == 0;
@@ -122,7 +143,7 @@ pub(crate) fn set_tab_drag_active(ctx: &egui::Context, place_bit: u8, active: bo
             }
             if any_touches {
                 state.mouse_held = false;
-            } else if !state.mouse_held && button_down == Some(true) {
+            } else if !state.mouse_held && (button_down == Some(true) || (was_inactive && press_was_mouse)) {
                 state.mouse_held = true;
             }
             d.insert_temp(tab_drag_recovery_id(), state);
@@ -193,22 +214,29 @@ pub(crate) fn step_lost_tab_drag(
     true
 }
 
-/// Called from `PdfCraftApp::raw_input_hook`: finishes a mouse tab drag whose native mouse-up was
-/// lost after `CursorLeft` (`PointerGone`).
+/// Called from `PdfCraftApp::raw_input_hook`: records whether a primary press came from a physical
+/// mouse (not touch) and finishes a mouse tab drag whose native mouse-up was lost after
+/// `CursorLeft` (`PointerGone`).
 pub(crate) fn finish_lost_tab_drag(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    let any_touches = ctx.input(|i| i.any_touches());
+    ctx.data_mut(|d| {
+        let mut press_was_mouse = d.get_temp::<bool>(primary_press_mouse_id()).unwrap_or(false);
+        record_primary_press_source(&raw.events, any_touches, &mut press_was_mouse);
+        d.insert_temp(primary_press_mouse_id(), press_was_mouse);
+    });
     let Some(mut state) = ctx.data(|d| d.get_temp::<TabDragRecovery>(tab_drag_recovery_id())) else {
         return;
     };
     if state.active_places == 0 {
         return;
     }
-    let any_touches = ctx.input(|i| i.any_touches());
     let window = ctx.content_rect();
     let last_pos = ctx.pointer_latest_pos();
     let synthesized = step_lost_tab_drag(raw, &mut state, any_touches, window, last_pos, primary_button_down, || in_window(ctx));
     ctx.data_mut(|d| {
         if synthesized {
             d.remove::<TabDragRecovery>(tab_drag_recovery_id());
+            d.insert_temp(primary_press_mouse_id(), false);
         } else {
             d.insert_temp(tab_drag_recovery_id(), state);
         }
@@ -323,20 +351,31 @@ fn compute_drop_window_position(
 }
 
 /// Top-left desktop position (`--window-pos`) for a tab torn off at window-local `local_pos`.
+///
+/// On Windows and Linux (X11), desktop coordinates are unified physical screen pixels (matching
+/// `startup::place_on_monitors` and `winit::dpi::PhysicalPosition`), and the tab-bar offset is
+/// scaled with [`crate::ui_scale::drawn`] for the destination monitor so both Auto and fixed
+/// Interface size settings place the new window's tab bar under the cursor across mixed-DPI
+/// displays. On macOS, coordinates are top-down Cocoa screen points.
 pub(crate) fn drop_window_position(
     ctx: &egui::Context,
     local_pos: egui::Pos2,
+    ui_scale_pref: Option<f32>,
+    system_text_scale: f32,
     monitor_scale_at: Option<&crate::MonitorScaleQuery>,
 ) -> Option<egui::Pos2> {
     let inner = ctx.input(|i| i.viewport().inner_rect);
     let zoom = ctx.zoom_factor().max(0.01);
-    let source_coord_scale = if cfg!(windows) { ctx.pixels_per_point() } else { zoom };
+    let source_coord_scale = if cfg!(target_os = "macos") { zoom } else { ctx.pixels_per_point() };
     let os_fallback = inner.is_none().then(os_screen_cursor).flatten();
     compute_drop_window_position(inner, local_pos, source_coord_scale, os_fallback, monitor_work_area_at, |cursor| {
-        if cfg!(windows) {
-            monitor_scale_at.and_then(|query| query(cursor)).filter(|s| s.is_finite() && *s > 0.0).map(|s| s * zoom)
-        } else {
+        if cfg!(target_os = "macos") {
             Some(zoom)
+        } else {
+            monitor_scale_at
+                .and_then(|query| query(cursor))
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .map(|native| crate::ui_scale::drawn(ui_scale_pref, system_text_scale, native))
         }
     })
 }
@@ -431,6 +470,17 @@ mod tests {
             Some(egui::pos2(-1272.0, 176.0))
         );
 
+        // Fixed manual UI scale (100% = Some(1.0)) on a 200% destination monitor keeps the child's
+        // drawn scale at 1.0 (offset 48x16 px), NOT 2.0 (96x32 px).
+        let fixed_scale_for = |pt: egui::Pos2| {
+            let native = if pt.x >= 1920.0 { 2.0 } else { 1.0 };
+            Some(crate::ui_scale::drawn(Some(1.0), 1.0, native))
+        };
+        assert_eq!(
+            compute_drop_window_position(Some(inner), egui::pos2(2100.0, 100.0), 1.0, None, monitor_for, fixed_scale_for),
+            Some(egui::pos2(2152.0, 134.0))
+        );
+
         // Missing viewport geometry + no fallback, or non-finite local coordinates, yield None.
         assert_eq!(compute_drop_window_position(None, egui::pos2(900.0, 100.0), 1.0, None, |_| None, |_| None), None);
         assert_eq!(compute_drop_window_position(Some(inner), egui::pos2(f32::NAN, 100.0), 1.0, None, |_| None, |_| None), None);
@@ -497,5 +547,40 @@ mod tests {
         assert!(gone_at_start);
         advance_pointer_gone(&[egui::Event::PointerMoved(egui::pos2(50.0, 50.0))], window, &mut gone_at_start);
         assert!(!gone_at_start);
+
+        // 6. Primary button press records mouse vs touch at press time so a fast drag that leaves
+        //    and releases before drag recognition still distinguishes mouse from touch.
+        let mut press_was_mouse = false;
+        record_primary_press_source(
+            &[egui::Event::PointerButton {
+                pos: egui::pos2(10.0, 10.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            false,
+            &mut press_was_mouse,
+        );
+        assert!(press_was_mouse);
+        record_primary_press_source(
+            &[
+                egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(1),
+                    id: egui::TouchId(1),
+                    phase: egui::TouchPhase::Start,
+                    pos: egui::pos2(10.0, 10.0),
+                    force: None,
+                },
+                egui::Event::PointerButton {
+                    pos: egui::pos2(10.0, 10.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            false,
+            &mut press_was_mouse,
+        );
+        assert!(!press_was_mouse, "touch-backed primary press never arms mouse recovery");
     }
 }

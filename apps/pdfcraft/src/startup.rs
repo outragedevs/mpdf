@@ -258,7 +258,7 @@ pub(super) fn parse_window_pos(raw: &str) -> Result<egui::Pos2, String> {
 }
 
 /// One display's physical geometry and effective scale (`zoom * monitor.scale_factor()`).
-#[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "used by the Windows software runner and tests"))]
+#[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code, reason = "used on Windows/Linux and tests"))]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MonitorInfo {
     pub origin_px: (i32, i32),
@@ -270,7 +270,7 @@ pub(super) struct MonitorInfo {
 /// available monitor, returning both the clamped logical position (in that monitor's scale) and
 /// exact physical pixels. Because physical virtual-screen rectangles never overlap across
 /// mixed-DPI monitors, monitor selection is completely independent of enumeration order.
-#[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "used by the Windows software runner and tests"))]
+#[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code, reason = "used on Windows/Linux and tests"))]
 pub(super) fn place_on_monitors(pos_px: egui::Pos2, monitors: &[MonitorInfo]) -> (egui::Pos2, Option<(i32, i32)>) {
     const EDGE_MARGIN_POINTS: f64 = 64.0;
     let phys_rect = |m: MonitorInfo| {
@@ -314,7 +314,7 @@ pub(super) fn place_on_monitors(pos_px: egui::Pos2, monitors: &[MonitorInfo]) ->
 
 /// Return the scale factor of the monitor containing physical desktop point `pos_px` (or the
 /// nearest monitor when slightly outside all monitor rectangles).
-#[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "used by Windows cross-DPI tear-off and tests"))]
+#[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code, reason = "used on Windows/Linux and tests"))]
 pub(super) fn monitor_scale_for_point(pos_px: egui::Pos2, monitors: &[MonitorInfo]) -> Option<f32> {
     if !(pos_px.x.is_finite() && pos_px.y.is_finite()) {
         return None;

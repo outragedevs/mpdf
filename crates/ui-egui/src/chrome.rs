@@ -462,22 +462,29 @@ fn paint_tear_off_hint(ui: &egui::Ui, window: Rect, pos: egui::Pos2, can_detach:
     );
 }
 
-/// Position of the primary pointer button release in this frame, if one occurred.
+/// Button and position of a pointer button release in this frame, matching `expected` when known.
 ///
 /// Reading the release event directly both distinguishes a genuine drop (mouse-up, touch end, or
 /// synthetic lost-release recovery) from a cancelled `drag_stopped()` (e.g. Escape consumed by an
 /// active tool before `tab_drag` runs) and keeps a later `PointerMoved` in the same frame from
 /// overriding where the user actually released the button.
-fn primary_release_pos(ctx: &egui::Context) -> Option<egui::Pos2> {
+fn release_event(ctx: &egui::Context, expected: Option<egui::PointerButton>) -> Option<(egui::PointerButton, egui::Pos2)> {
     ctx.input(|i| {
         i.events.iter().rev().find_map(|event| match event {
-            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. }
-                if pos.x.is_finite() && pos.y.is_finite() =>
+            egui::Event::PointerButton { pos, button, pressed: false, .. }
+                if pos.x.is_finite() && pos.y.is_finite() && expected.is_none_or(|b| b == *button) =>
             {
-                Some(*pos)
+                Some((*button, *pos))
             }
             _ => None,
         })
+    })
+}
+
+/// Which pointer button is currently holding the drag (preferring Primary if multiple are held).
+fn held_drag_button(ctx: &egui::Context) -> Option<egui::PointerButton> {
+    ctx.input(|i| {
+        [egui::PointerButton::Primary, egui::PointerButton::Middle, egui::PointerButton::Secondary].into_iter().find(|&b| i.pointer.button_down(b))
     })
 }
 
@@ -503,12 +510,25 @@ fn tab_drag(
         Place::Second => 2,
     };
     let cancel_id = egui::Id::unique(("tab-drag-cancelled", place));
+    let button_id = egui::Id::unique(("tab-drag-button", place));
     let Some((from, released)) = dragged else {
-        ui.ctx().data_mut(|d| d.remove::<bool>(cancel_id));
+        ui.ctx().data_mut(|d| {
+            d.remove::<bool>(cancel_id);
+            d.remove::<egui::PointerButton>(button_id);
+        });
         crate::drag_pointer::set_tab_drag_active(ui.ctx(), place_bit, false);
         return None;
     };
-    crate::drag_pointer::set_tab_drag_active(ui.ctx(), place_bit, !released);
+    let recorded_button: Option<egui::PointerButton> = ui.ctx().data(|d| d.get_temp(button_id));
+    let drag_button = recorded_button.or_else(|| held_drag_button(ui.ctx()));
+    if !released {
+        if let Some(btn) = drag_button {
+            ui.ctx().data_mut(|d| d.insert_temp(button_id, btn));
+        }
+    } else {
+        ui.ctx().data_mut(|d| d.remove::<egui::PointerButton>(button_id));
+    }
+    crate::drag_pointer::set_tab_drag_active(ui.ctx(), place_bit, !released && drag_button == Some(egui::PointerButton::Primary));
     let mut cancelled: bool = ui.ctx().data(|d| d.get_temp(cancel_id)).unwrap_or(false);
     if crate::drag_pointer::escape_pressed_this_frame(ui.ctx()) || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
         cancelled = true;
@@ -520,21 +540,32 @@ fn tab_drag(
     if cancelled {
         return None;
     }
-    // On drop, commit only when an actual (or synthesized) primary release occurred and use that
-    // release event's coordinates so neither a cancelled `drag_stopped()` (e.g. Escape consumed by
-    // an active tool) nor a post-release `PointerMoved` in the same frame can trigger a tear-off.
-    let pos = if released {
-        primary_release_pos(ui.ctx())?
+    // On drop, commit only when the button that started the drag was actually (or synthetically)
+    // released and use that release event's coordinates so neither a cancelled `drag_stopped()`
+    // (e.g. Escape consumed by an active tool) nor a post-release `PointerMoved` in the same frame
+    // can trigger a drop or tear-off.
+    let (pos, primary_drag) = if released {
+        let (btn, pos) = release_event(ui.ctx(), drag_button)?;
+        (pos, btn == egui::PointerButton::Primary)
     } else {
-        ui.ctx().input(|i| i.pointer.interact_pos()).or_else(|| crate::drag_pointer::in_window(ui.ctx())).or_else(|| ui.ctx().pointer_latest_pos())?
+        let pos = ui
+            .ctx()
+            .input(|i| i.pointer.interact_pos())
+            .or_else(|| crate::drag_pointer::in_window(ui.ctx()))
+            .or_else(|| ui.ctx().pointer_latest_pos())?;
+        (pos, drag_button == Some(egui::PointerButton::Primary))
     };
     let window = ui.ctx().content_rect();
     // While dragging outside the window (including inside the edge deadzone), keep polling at
     // ~30 fps so out-of-window cursor moves and lost releases after `CursorLeft` are seen promptly.
-    if !released && !window.contains(pos) {
+    if !released && primary_drag && !window.contains(pos) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
     }
-    match app.drop_target(pos, place, window) {
+    let target = match app.drop_target(pos, place, window) {
+        TabDrop::NewWindow if !primary_drag => TabDrop::Strip,
+        other => other,
+    };
+    match target {
         TabDrop::Strip => {
             let x = pos.x;
             // Reading order, with x flipped when the tabs read from the right.
@@ -564,7 +595,8 @@ fn tab_drag(
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                 paint_tear_off_hint(ui, window, pos, app.tab_can_open_in_new_window(from));
             } else if !busy {
-                let drop_pos = crate::drag_pointer::drop_window_position(ui.ctx(), pos, app.monitor_scale_at.as_ref());
+                let drop_pos =
+                    crate::drag_pointer::drop_window_position(ui.ctx(), pos, app.ui_scale, app.system_text_scale, app.monitor_scale_at.as_ref());
                 app.open_tab_in_new_window(from, drop_pos);
             }
             None

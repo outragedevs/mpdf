@@ -844,6 +844,11 @@ fn native_options(
         .with_inner_size(pdfcraft_ui_egui::window_state::DEFAULT_SIZE)
         .with_min_inner_size(pdfcraft_ui_egui::MIN_WINDOW_SIZE)
         .with_drag_and_drop(true);
+    // macOS `--window-pos` is logical screen points; Windows software runner reads `viewport.position`
+    // as unified physical pixels and runs `place_on_monitors` before showing. On Linux (X11),
+    // `configure_platform_window` places the winit window directly in physical pixels so winit never
+    // multiplies physical coordinates by the cursor monitor's scale factor during creation.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     if let Some(pos) = window_pos {
         viewport = viewport.with_position(pos);
     }
@@ -1065,18 +1070,19 @@ fn configure_startup_settings(
     }
 }
 
-/// Build the [`eframe::AppCreator`] closure that initializes [`PdfCraftApp`] once the window and renderer are ready.
-/// Wire Windows-specific window setup (taskbar icon, explicit `--window-pos` placement on mixed-DPI
-/// monitors, and live destination-monitor scale lookup for cross-DPI tab tear-off).
-#[cfg(target_os = "windows")]
-fn configure_windows_window(
+/// Wire Windows/Linux window setup: explicit `--window-pos` placement in unified physical desktop
+/// pixels on mixed-DPI monitors, live destination-monitor scale lookup for cross-DPI tab tear-off,
+/// plus Windows taskbar icon and animation preference.
+#[cfg(not(target_os = "macos"))]
+fn configure_platform_window(
     app: &mut PdfCraftApp,
     cc: &eframe::CreationContext<'_>,
-    soft_window: &std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<winit::window::Window>>>>,
+    #[cfg(target_os = "windows")] soft_window: &std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<winit::window::Window>>>>,
     window_pos: Option<egui::Pos2>,
     software: bool,
 ) {
     if let Some(window) = cc.winit_window() {
+        #[cfg(target_os = "windows")]
         set_taskbar_icon(window);
         if !software && let Some(pos) = window_pos {
             let monitors: Vec<startup::MonitorInfo> = window
@@ -1094,13 +1100,15 @@ fn configure_windows_window(
             let (_, phys) = startup::place_on_monitors(pos, &monitors);
             window.set_fullscreen(None);
             window.set_maximized(false);
-            if let Some((px, py)) = phys {
-                window.set_outer_position(winit::dpi::PhysicalPosition::new(px, py));
-                app.initial_window_pos = None;
-            }
+            let (px, py) = phys.unwrap_or((pos.x.round() as i32, pos.y.round() as i32));
+            window.set_outer_position(winit::dpi::PhysicalPosition::new(px, py));
+            app.initial_window_pos = None;
         }
     }
+    #[cfg(target_os = "windows")]
     let scale_window = cc.winit_window().cloned().or_else(|| soft_window.lock().ok().and_then(|g| g.clone()));
+    #[cfg(not(target_os = "windows"))]
+    let scale_window = cc.winit_window().cloned();
     if let Some(window) = scale_window {
         app.monitor_scale_at = Some(std::sync::Arc::new(move |pos_px| {
             let monitors: Vec<startup::MonitorInfo> = window
@@ -1114,7 +1122,10 @@ fn configure_windows_window(
             startup::monitor_scale_for_point(pos_px, &monitors)
         }));
     }
-    app.motion.source = Some(motion::source());
+    #[cfg(target_os = "windows")]
+    {
+        app.motion.source = Some(motion::source());
+    }
 }
 
 fn app_creator<'a>(
@@ -1179,8 +1190,15 @@ fn app_creator<'a>(
         app.integrated_titlebar = integrated;
         // Windows' Animation effects setting, which Preferences ▸ Animation effects follows unless
         // it is set to On or Off.
-        #[cfg(target_os = "windows")]
-        configure_windows_window(&mut app, cc, &soft_window, window_pos, software.is_some());
+        #[cfg(not(target_os = "macos"))]
+        configure_platform_window(
+            &mut app,
+            cc,
+            #[cfg(target_os = "windows")]
+            &soft_window,
+            window_pos,
+            software.is_some(),
+        );
         app.printer_source = Some(pdfcraft_ui_egui::system_printers());
         app.two_sided_source = Some(pdfcraft_ui_egui::system_two_sided());
         app.new_window_launcher = Some(pdfcraft_ui_egui::new_window::system_launcher());
