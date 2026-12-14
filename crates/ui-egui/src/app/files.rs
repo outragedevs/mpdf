@@ -1434,6 +1434,16 @@ impl PdfCraftApp {
             return Err(msg);
         }
         let opened_fingerprint = self.session.get(id).map(|d| RecoveryStore::content_fingerprint(&d.bytes));
+        // Atomically commit `--open-ack` under an exclusive file lock against parent cancellation:
+        // if the user clicked "Don't save" while we were persisting our recovery snapshot, roll
+        // back both the tab and its newly written recovery snapshot cleanly.
+        if let Some((store, ack)) = open_ack
+            && !store.commit_open_ack_if_pending(&ack, opened_fingerprint.as_deref())
+        {
+            self.close_tab(view_idx);
+            self.remove_handoff(name);
+            return Err("handoff cancelled by source window".into());
+        }
         if let Some((layout, continuous)) = display_override
             && let Some(view) = self.views.get_mut(view_idx)
         {
@@ -1446,9 +1456,6 @@ impl PdfCraftApp {
         self.recoverable.retain(|m| m.key != name);
         if self.recoverable.is_empty() && matches!(self.dialog, Some(crate::Dialog::Recovery)) {
             self.dialog = None;
-        }
-        if let Some((store, ack)) = open_ack {
-            store.write_open_ack_with_fingerprint(&ack, true, opened_fingerprint.as_deref());
         }
         Ok(())
     }

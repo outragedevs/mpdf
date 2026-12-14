@@ -650,8 +650,10 @@ impl RecoveryStore {
 
     /// Mark an in-flight handoff confirmation marker as cancelled by the source window (e.g. the
     /// user closed the source tab and chose "Don't save" after the child started), so a child that
-    /// already read the bundle aborts before opening or persisting a recovery snapshot.
+    /// already read the bundle aborts before committing (and cleans up any recovery snapshot it
+    /// wrote). Serialized with [`Self::commit_open_ack_if_pending`] via an exclusive file lock.
     pub fn cancel_open_ack(&self, name: &str) {
+        use std::io::{Read, Seek, SeekFrom, Write};
         if !Self::is_open_ack_name(name) {
             return;
         }
@@ -659,9 +661,56 @@ impl RecoveryStore {
         if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
             return;
         }
-        if let Err(e) = crate::editing::write_atomically(&path.to_string_lossy(), b"cancel\n") {
-            log::warn!("couldn't write handoff cancellation {name}: {e}");
+        let Ok(mut file) = File::options().read(true).write(true).open(&path) else { return };
+        let locked = file.lock().is_ok();
+        let mut buf = String::new();
+        let _ = (&file).take(MAX_OPEN_ACK_BYTES).read_to_string(&mut buf);
+        if buf.trim() == "pending" && file.seek(SeekFrom::Start(0)).is_ok() && file.set_len(0).is_ok() && file.write_all(b"cancel\n").is_ok() {
+            let _ = file.sync_all();
         }
+        if locked {
+            let _ = file.unlock();
+        }
+    }
+
+    /// Atomically transition an open-confirmation marker from `"pending"` to `"ok:<fp>"` (or
+    /// `"ok"`), serialized against [`Self::cancel_open_ack`] with an exclusive file lock.
+    /// Returns `false` if the source window already cancelled the handoff (`"cancel"`), in which
+    /// case the marker is removed so the caller can close its tab and delete its recovery snapshot.
+    pub fn commit_open_ack_if_pending(&self, name: &str, fingerprint: Option<&str>) -> bool {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        if !Self::is_open_ack_name(name) {
+            return true;
+        }
+        let path = self.dir.join(name);
+        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            return true;
+        }
+        let Ok(mut file) = File::options().read(true).write(true).open(&path) else {
+            return true;
+        };
+        let locked = file.lock().is_ok();
+        let mut buf = String::new();
+        let _ = (&file).take(MAX_OPEN_ACK_BYTES).read_to_string(&mut buf);
+        let cancelled = buf.trim() == "cancel";
+        if !cancelled {
+            let payload = match fingerprint {
+                Some(fp) if !fp.is_empty() => format!("ok:{fp}\n"),
+                _ => "ok\n".to_owned(),
+            };
+            if file.seek(SeekFrom::Start(0)).is_ok() && file.set_len(0).is_ok() && file.write_all(payload.as_bytes()).is_ok() {
+                let _ = file.sync_all();
+            }
+        }
+        if locked {
+            let _ = file.unlock();
+        }
+        drop(file);
+        if cancelled {
+            let _ = std::fs::remove_file(&path);
+            return false;
+        }
+        true
     }
 
     /// Whether the source window explicitly cancelled this handoff (`"cancel"`). Removes the
@@ -789,11 +838,13 @@ impl RecoveryStore {
     }
 
     /// Remove an unconsumed handoff bundle (on spawn failure, child open failure, timeout or exit).
+    /// Removes `.bin` BEFORE `.meta` so another window scanning `*.bin` mid-removal never sees a
+    /// payload without its owner-instance metadata and mistakes it for an orphaned draft.
     pub fn remove_handoff(&self, name: &str) {
         if !Self::is_handoff_name(name) {
             return;
         }
-        for end in [HANDOFF_META_END, HANDOFF_BIN_END] {
+        for end in [HANDOFF_BIN_END, HANDOFF_META_END] {
             let path = self.dir.join(format!("{name}{end}"));
             if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
                 let _ = std::fs::remove_file(&path);

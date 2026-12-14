@@ -669,7 +669,6 @@ impl crate::PdfCraftApp {
         let bytes = self.session.handoff_bytes(id, max_bytes).map_err(|e| format!("couldn't prepare document handoff: {e}"))?;
         let close_source_tab = self.views.len() > 1;
         let position_physical = position.is_some() && !cfg!(target_os = "macos");
-        let javascript = Some(self.session.javascript());
         let build_staged = move || -> Result<StagedHandoff, String> {
             let expected_fingerprint = crate::RecoveryStore::content_fingerprint(&bytes);
             let handoff_name = store.write_handoff(&meta, &bytes).map_err(|e| format!("couldn't prepare document handoff: {e}"))?;
@@ -690,7 +689,9 @@ impl crate::PdfCraftApp {
                 position,
                 position_physical,
                 open_ack: ack_name.clone(),
-                javascript,
+                // Leave unset so `launch_new_window` forwards the live JavaScript preference at
+                // spawn time rather than a stale value captured before background staging finished.
+                javascript: None,
             };
             Ok(StagedHandoff {
                 tab_key,
@@ -1995,6 +1996,15 @@ mod tests {
         assert!(cancelled_child.open_handoff_with_launch_options(&proto_handoff, None, Vec::new()).is_err());
         assert!(cancelled_child.views.is_empty(), "cancelled child opens no tab");
         assert!(!cancel_proto_store.has_handoff(&proto_handoff), "cancelled child removes handoff bundle");
+        // Locked commit vs cancel: commit_open_ack_if_pending returns false after cancel_open_ack,
+        // and cancel_open_ack cannot overwrite an already-committed ack.
+        let lock_ack = cancel_proto_store.create_open_ack().unwrap();
+        cancel_proto_store.cancel_open_ack(&lock_ack);
+        assert!(!cancel_proto_store.commit_open_ack_if_pending(&lock_ack, Some("abc")));
+        let lock_ack2 = cancel_proto_store.create_open_ack().unwrap();
+        assert!(cancel_proto_store.commit_open_ack_if_pending(&lock_ack2, Some("def")));
+        cancel_proto_store.cancel_open_ack(&lock_ack2);
+        assert_eq!(cancel_proto_store.poll_open_ack(&lock_ack2), crate::OpenAckState::Opened(Some("def".into())));
 
         // 3. `watch_files` ignores documents in `recovered_paths` so disk edits to the original
         //    file never trigger a reload prompt or overwrite a handed-off draft.
