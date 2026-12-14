@@ -9,6 +9,8 @@ const PENDING_WINDOW_MOVE_POLL: std::time::Duration = std::time::Duration::from_
 
 /// A staged `--handoff` bundle prepared on a background worker thread and ready for the UI thread
 /// to launch a new window and register its [`PendingWindowMove`].
+/// Owns cleanup via [`Drop`] until handed off to [`PendingWindowMove`], so cancelling or dropping
+/// the channel mid-send can never orphan the bundle or its confirmation marker.
 struct StagedHandoff {
     tab_key: u64,
     doc_id: DocId,
@@ -20,6 +22,7 @@ struct StagedHandoff {
     ack_name: Option<String>,
     store: crate::RecoveryStore,
     request: crate::new_window::NewWindowRequest,
+    armed: bool,
 }
 
 /// An in-flight background worker staging a `--handoff` bundle off the UI thread so writing and
@@ -35,6 +38,14 @@ impl StagedHandoff {
         self.store.remove_handoff(&self.handoff_name);
         if let Some(ack) = &self.ack_name {
             self.store.remove_open_ack(ack);
+        }
+    }
+}
+
+impl Drop for StagedHandoff {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cleanup();
         }
     }
 }
@@ -389,28 +400,33 @@ impl crate::PdfCraftApp {
     }
 
     /// Launch the new window for a staged handoff bundle and register its [`PendingWindowMove`],
-    /// cleaning up the bundle and confirmation marker immediately if the source tab was closed
-    /// while staging or if spawning fails.
-    fn finish_staged_handoff(&mut self, staged: StagedHandoff) -> Result<(), String> {
-        let source_still_open = self.tab_with_key(staged.tab_key).and_then(|i| self.views.get(i)).is_some_and(|v| v.id == staged.doc_id);
-        if !source_still_open {
-            staged.cleanup();
+    /// cleaning up the bundle and confirmation marker immediately (via [`StagedHandoff::drop`]) if
+    /// the source tab was closed, edited while staging (e.g. redaction/sanitization), or if
+    /// spawning fails.
+    fn finish_staged_handoff(&mut self, mut staged: StagedHandoff) -> Result<(), String> {
+        let source_still_fresh = self.tab_with_key(staged.tab_key).and_then(|i| self.views.get(i)).is_some_and(|v| {
+            v.id == staged.doc_id
+                && self.session.get(v.id).is_some_and(|d| {
+                    d.edit_generation() == staged.expected_generation
+                        && d.path.as_deref().filter(|p| !p.is_empty()) == staged.expected_path.as_deref()
+                })
+        });
+        if !source_still_fresh {
             return Ok(());
         }
-        if let Err(e) = self.launch_new_window(&staged.request) {
-            staged.cleanup();
-            return Err(e);
-        }
+        self.launch_new_window(&staged.request)?;
+        // Ownership of cleanup now moves to `PendingWindowMove`.
+        staged.armed = false;
         self.pending_window_moves.push(PendingWindowMove {
             tab_key: staged.tab_key,
             doc_id: staged.doc_id,
-            expected_path: staged.expected_path,
+            expected_path: staged.expected_path.take(),
             expected_generation: staged.expected_generation,
-            expected_fingerprint: staged.expected_fingerprint,
+            expected_fingerprint: std::mem::take(&mut staged.expected_fingerprint),
             close_source_tab: staged.close_source_tab && staged.ack_name.is_some(),
-            handoff_name: Some(staged.handoff_name),
-            ack_name: staged.ack_name,
-            store: staged.store,
+            handoff_name: Some(std::mem::take(&mut staged.handoff_name)),
+            ack_name: staged.ack_name.take(),
+            store: staged.store.clone(),
             started: std::time::Instant::now(),
             confirmed: None,
         });
@@ -422,16 +438,14 @@ impl crate::PdfCraftApp {
 
     /// Cancel any in-flight background handoff staging for `tab_key` (e.g. the user closed the
     /// tab and chose "Don't save" before the staging worker finished), ensuring the discarded
-    /// draft is never opened in a new window or left behind on disk.
+    /// draft is never opened in a new window or left behind on disk (dropping the receiver also
+    /// triggers [`StagedHandoff::drop`] for any concurrently sent result).
     pub(crate) fn cancel_pending_handoffs_for_tab(&mut self, tab_key: u64) {
         self.pending_handoff_stages.retain(|stage| {
             if stage.tab_key != tab_key {
                 return true;
             }
             stage.cancelled.store(true, std::sync::atomic::Ordering::Release);
-            if let Ok(Ok(staged)) = stage.receiver.try_recv() {
-                staged.cleanup();
-            }
             false
         });
     }
@@ -440,9 +454,6 @@ impl crate::PdfCraftApp {
     pub(crate) fn cleanup_pending_window_moves(&mut self) {
         for stage in self.pending_handoff_stages.drain(..) {
             stage.cancelled.store(true, std::sync::atomic::Ordering::Release);
-            if let Ok(Ok(staged)) = stage.receiver.try_recv() {
-                staged.cleanup();
-            }
         }
         for pending in self.pending_window_moves.drain(..) {
             if pending.confirmed.is_none() {
@@ -667,6 +678,7 @@ impl crate::PdfCraftApp {
                 ack_name,
                 store,
                 request,
+                armed: true,
             })
         };
         if force_sync || self.run_inline || self.ctx.is_none() {
@@ -688,14 +700,12 @@ impl crate::PdfCraftApp {
                 }
                 let result = build_staged();
                 if worker_cancelled.load(std::sync::atomic::Ordering::Acquire) {
-                    if let Ok(staged) = result {
-                        staged.cleanup();
-                    }
+                    // Dropping `result` triggers `StagedHandoff::drop` and removes the bundle.
                     return;
                 }
-                if let Err(std::sync::mpsc::SendError(Ok(staged))) = tx.send(result) {
-                    staged.cleanup();
-                }
+                // If the receiver was already dropped (tab closed or window exited), dropping the
+                // returned `SendError` drops `StagedHandoff` and cleans up automatically.
+                let _ = tx.send(result);
                 ctx.request_repaint();
             })
             .map_err(|e| format!("couldn't start document handoff worker: {e}"))?;
@@ -1690,6 +1700,7 @@ mod tests {
             ack_name: Some(staged_ack.clone()),
             store: cancel_store.clone(),
             request: crate::new_window::NewWindowRequest { handoff: Some(staged_handoff.clone()), ..Default::default() },
+            armed: true,
         }))
         .unwrap();
         cancel_app.pending_handoff_stages.push(PendingHandoffStage {
@@ -1700,7 +1711,52 @@ mod tests {
         cancel_app.close_tab(0);
         cancel_app.poll_pending_window_moves(&egui::Context::default());
         assert!(cancel_launched.lock().unwrap().is_empty(), "closed tab's pending handoff does not launch");
-        assert!(!cancel_store.has_handoff(&staged_handoff), "cancelled handoff bundle cleaned up");
+        assert!(!cancel_store.has_handoff(&staged_handoff), "cancelled handoff bundle cleaned up via Drop");
+
+        // 1b. Editing the document (e.g. Apply Redactions / Sanitize) while staging is in flight
+        //     aborts launching the stale pre-edit copy and removes its bundle.
+        cancel_app.open_bytes("redacted.pdf", None, base_pdf.to_vec()).unwrap();
+        let tab_key2 = cancel_app.views[0].view_key();
+        let doc_id2 = cancel_app.views[0].id;
+        let gen_before = cancel_app.session.get(doc_id2).unwrap().edit_generation();
+        let stale_handoff = cancel_store
+            .write_handoff(
+                &crate::HandoffMeta {
+                    name: "redacted.pdf".into(),
+                    path: None,
+                    dirty: true,
+                    placed_signature: false,
+                    redactions: crate::Redactions::default(),
+                    instance: cancel_store.instance(),
+                },
+                base_pdf,
+            )
+            .unwrap();
+        let stale_ack = cancel_store.create_open_ack().unwrap();
+        cancel_app.session.apply(doc_id2, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        tx2.send(Ok(StagedHandoff {
+            tab_key: tab_key2,
+            doc_id: doc_id2,
+            expected_path: None,
+            expected_generation: gen_before,
+            expected_fingerprint: crate::RecoveryStore::content_fingerprint(base_pdf),
+            close_source_tab: false,
+            handoff_name: stale_handoff.clone(),
+            ack_name: Some(stale_ack),
+            store: cancel_store.clone(),
+            request: crate::new_window::NewWindowRequest { handoff: Some(stale_handoff.clone()), ..Default::default() },
+            armed: true,
+        }))
+        .unwrap();
+        cancel_app.pending_handoff_stages.push(PendingHandoffStage {
+            tab_key: tab_key2,
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            receiver: rx2,
+        });
+        cancel_app.poll_pending_window_moves(&egui::Context::default());
+        assert!(cancel_launched.lock().unwrap().is_empty(), "stale pre-edit handoff is never launched");
+        assert!(!cancel_store.has_handoff(&stale_handoff), "stale handoff bundle cleaned up");
 
         // 2. `ui.command("file.open_in_new_window")` (`open_tab_in_new_window_sync`) returns real
         //    launch errors synchronously even when `ctx` is live and `!run_inline`.

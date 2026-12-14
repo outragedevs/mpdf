@@ -91,6 +91,9 @@ impl PdfCraftApp {
         // with no document step.
         (commands::is_enabled(spec, &self.session, self.active_ids().map(|(_, id)| id))
             || spec.needs == commands::Needs::Undo && self.page_typing_unapplied()
+            || spec.needs == commands::Needs::Revert
+                && self.page_typing_unapplied()
+                && self.active_ids().and_then(|(_, id)| self.session.get(id)).is_some_and(|d| d.has_revert_base())
             || spec.needs == commands::Needs::Redo && self.open_box_can_redo())
             && (spec.id != "edit.copy"
                 || self.active.and_then(|i| self.views.get(i)).is_some_and(|v| {
