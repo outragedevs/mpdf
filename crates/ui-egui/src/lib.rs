@@ -184,6 +184,7 @@ use workflows::create_ui;
 use workflows::export_ui;
 use workflows::files;
 use workflows::fixed_pdf_ui;
+pub use workflows::fixed_pdf_ui::FixedPdfPreset;
 use workflows::js_ui;
 use workflows::ocr_ui;
 use workflows::optimize_ui;
