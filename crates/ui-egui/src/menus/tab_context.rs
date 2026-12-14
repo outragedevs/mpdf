@@ -1047,8 +1047,9 @@ mod ui_tests {
 
         let outside = egui::pos2(1500.0, 200.0);
 
-        // 1. Pressing Escape during an out-of-window drag cancels tear-off cleanly — even in
-        //    Classic mode with an active tool that consumes Escape before `tab_drag` runs.
+        // 1. Pressing Escape and releasing the mouse outside in the SAME frame cancels tear-off
+        //    cleanly — even in Classic mode with an active tool that consumes Escape before
+        //    `tab_drag` runs (`Harness::input_mut().events` puts both events in one frame).
         h.state_mut().set_option("ui-layout", "classic").unwrap();
         h.state_mut().set_option("tool", "comment").unwrap();
         h.run_steps(2);
@@ -1061,15 +1062,13 @@ mod ui_tests {
         h.run_steps(2);
         // Tear-off badge is shown while armed outside the window.
         assert!(h.query_by_label("Open in new window").is_some(), "tear-off hint badge is visible while armed");
-        h.key_press(Key::Escape);
-        h.run_steps(1);
-        assert!(launched.lock().unwrap().is_empty(), "Escape cancels tear-off even when a tool consumes Escape");
-        h.event(Event::PointerButton { pos: outside, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.input_mut().events.push(Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        h.input_mut().events.push(Event::PointerButton { pos: outside, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
         h.run_steps(3);
-        assert!(launched.lock().unwrap().is_empty(), "releasing after Escape stays cancelled");
+        assert!(launched.lock().unwrap().is_empty(), "same-frame Escape + release cancels tear-off even when a tool consumes Escape");
         assert_eq!(h.state().views.len(), 2);
 
-        // 1b. Releasing inside the window followed by PointerMoved outside in the same frame uses
+        // 1b. Releasing inside the window followed by PointerMoved outside in the SAME frame uses
         //     the release position and does NOT tear off.
         let tab_pos = h.get_by_role_and_label(egui::accesskit::Role::Tab, "first.pdf").rect().center();
         h.hover_at(tab_pos);
@@ -1078,10 +1077,10 @@ mod ui_tests {
         h.run_steps(1);
         h.hover_at(egui::pos2(tab_pos.x + 20.0, tab_pos.y));
         h.run_steps(1);
-        h.event(Event::PointerButton { pos: tab_pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
-        h.event(Event::PointerMoved(outside));
+        h.input_mut().events.push(Event::PointerButton { pos: tab_pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.input_mut().events.push(Event::PointerMoved(outside));
         h.run_steps(3);
-        assert!(launched.lock().unwrap().is_empty(), "post-release PointerMoved outside does not trigger tear-off");
+        assert!(launched.lock().unwrap().is_empty(), "same-frame post-release PointerMoved outside does not trigger tear-off");
         assert_eq!(h.state().views.len(), 2);
 
         // 2. Dragging past the window edge and releasing spawns a new window and closes the source

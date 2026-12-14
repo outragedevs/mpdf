@@ -48,6 +48,44 @@ fn tab_drag_recovery_id() -> egui::Id {
     egui::Id::unique("pdfcraft-tab-drag-recovery")
 }
 
+fn frame_escape_id() -> egui::Id {
+    egui::Id::unique("pdfcraft-frame-escape-pressed")
+}
+
+/// Record whether `Key::Escape` was pressed this frame before application shortcuts can consume it
+/// (works in both real windows and headless `egui_kittest` harnesses that skip `raw_input_hook`).
+pub(crate) fn record_frame_escape(ctx: &egui::Context) {
+    let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    ctx.data_mut(|d| d.insert_temp(frame_escape_id(), escape));
+}
+
+/// Whether `Key::Escape` was pressed in this frame before application shortcuts could consume it.
+pub(crate) fn escape_pressed_this_frame(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(frame_escape_id())).unwrap_or(false)
+}
+
+/// Fold `events` into `pointer_gone`: `PointerGone` sets it, while a pointer move or button
+/// inside `window` clears it (out-of-window moves after `CursorLeft` keep it armed).
+fn advance_pointer_gone(events: &[egui::Event], window: egui::Rect, pointer_gone: &mut bool) {
+    for event in events {
+        match event {
+            egui::Event::PointerGone => {
+                *pointer_gone = true;
+            }
+            egui::Event::PointerMoved(pos) if window.is_positive() && window.contains(*pos) => {
+                *pointer_gone = false;
+            }
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. } => {
+                *pointer_gone = false;
+            }
+            egui::Event::PointerButton { pos, .. } if window.is_positive() && window.contains(*pos) => {
+                *pointer_gone = false;
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Per-context tracking for lost mouse-up recovery during tab drags.
 ///
 /// Synthetic releases only fire when a drag was started with the physical primary mouse button
@@ -66,12 +104,22 @@ pub(crate) struct TabDragRecovery {
 /// Record whether strip `place_bit` (`1` = main, `2` = second) currently has an active tab drag so
 /// [`finish_lost_tab_drag`] can synthesize a missing mouse release after `CursorLeft` (`PointerGone`).
 pub(crate) fn set_tab_drag_active(ctx: &egui::Context, place_bit: u8, active: bool) {
-    let any_touches = ctx.input(|i| i.any_touches());
+    let window = ctx.content_rect();
+    let (any_touches, frame_pointer_gone) = ctx.input(|i| {
+        let mut gone = false;
+        advance_pointer_gone(&i.events, window, &mut gone);
+        let saw_touch = i.any_touches() || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
+        (saw_touch, gone)
+    });
     let button_down = active.then(primary_button_down).flatten();
     ctx.data_mut(|d| {
         let mut state = d.get_temp::<TabDragRecovery>(tab_drag_recovery_id()).unwrap_or_default();
         if active {
+            let was_inactive = state.active_places == 0;
             state.active_places |= place_bit;
+            if was_inactive && frame_pointer_gone {
+                state.pointer_gone = true;
+            }
             if any_touches {
                 state.mouse_held = false;
             } else if !state.mouse_held && button_down == Some(true) {
@@ -124,29 +172,9 @@ pub(crate) fn step_lost_tab_drag(
     if state.active_places == 0 {
         return false;
     }
-    let mut has_release = false;
-    let mut saw_touch = any_touches;
-    for event in &raw.events {
-        match event {
-            egui::Event::Touch { .. } => {
-                saw_touch = true;
-            }
-            egui::Event::PointerGone => {
-                state.pointer_gone = true;
-            }
-            egui::Event::PointerMoved(pos) if window.is_positive() && window.contains(*pos) => {
-                state.pointer_gone = false;
-            }
-            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. } => {
-                has_release = true;
-                state.pointer_gone = false;
-            }
-            egui::Event::PointerButton { pos, .. } if window.is_positive() && window.contains(*pos) => {
-                state.pointer_gone = false;
-            }
-            _ => {}
-        }
-    }
+    let saw_touch = any_touches || raw.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
+    let has_release = raw.events.iter().any(|e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }));
+    advance_pointer_gone(&raw.events, window, &mut state.pointer_gone);
     if saw_touch {
         state.mouse_held = false;
         return false;
@@ -461,5 +489,13 @@ mod tests {
         let mut raw_back = egui::RawInput { events: vec![egui::Event::PointerMoved(egui::pos2(50.0, 50.0))], ..Default::default() };
         assert!(!step_lost_tab_drag(&mut raw_back, &mut reentered, false, window, Some(outside), || Some(false), || Some(outside)));
         assert!(!reentered.pointer_gone);
+
+        // 5. PointerGone arriving on the same frame a drag starts is preserved unless a later
+        //    in-window PointerMoved returns the cursor inside the window.
+        let mut gone_at_start = false;
+        advance_pointer_gone(&[egui::Event::PointerGone, egui::Event::PointerMoved(outside)], window, &mut gone_at_start);
+        assert!(gone_at_start);
+        advance_pointer_gone(&[egui::Event::PointerMoved(egui::pos2(50.0, 50.0))], window, &mut gone_at_start);
+        assert!(!gone_at_start);
     }
 }

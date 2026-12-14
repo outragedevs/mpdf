@@ -510,7 +510,7 @@ fn tab_drag(
     };
     crate::drag_pointer::set_tab_drag_active(ui.ctx(), place_bit, !released);
     let mut cancelled: bool = ui.ctx().data(|d| d.get_temp(cancel_id)).unwrap_or(false);
-    if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::drag_pointer::escape_pressed_this_frame(ui.ctx()) || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
         cancelled = true;
         ui.ctx().data_mut(|d| d.insert_temp(cancel_id, true));
     }

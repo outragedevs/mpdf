@@ -1026,6 +1026,9 @@ impl PdfCraftApp {
         craft_menu::bar::leave_for_shortcut(ctx);
         self.hotbar.close_hidden_picker(ctx, self.hotbar_hidden());
         self.page_keys = page_keys::PageKeys::new(self.over_pages(ctx));
+        // Snapshot Escape before shortcuts (e.g. an active tool in Classic mode) can consume it,
+        // so an in-progress tab tear-off drag still cancels if Escape and release share a frame.
+        drag_pointer::record_frame_escape(ctx);
         self.shortcuts(ctx);
         // Scrolling and group-drag previews are transient: never resume after changing tabs,
         // opening a modal/palette, or returning to a window that lost focus.
