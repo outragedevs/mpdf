@@ -430,10 +430,10 @@ fn tab_menu(app: &PdfCraftApp, ui: &mut egui::Ui, index: usize, action: &mut Opt
 }
 
 /// Draw a floating badge clamped inside the nearest edge of `window` while a dragged tab is
-/// armed to detach into a new window.
-fn paint_tear_off_hint(ui: &egui::Ui, window: Rect, pos: egui::Pos2) {
+/// armed to detach into a new window (or explain before release if it must be saved first).
+fn paint_tear_off_hint(ui: &egui::Ui, window: Rect, pos: egui::Pos2, can_detach: bool) {
     let t = Tokens::get(ui.ctx());
-    let label = tl!("Open in new window");
+    let label = if can_detach { tl!("Open in new window") } else { tl!("Save the document first to open it in a new window.") };
     let font = theme::medium(12.5);
     let text_w = widgets::text_width(ui, label, &font);
     let badge_size = vec2(text_w + 42.0, 32.0);
@@ -441,20 +441,21 @@ fn paint_tear_off_hint(ui: &egui::Ui, window: Rect, pos: egui::Pos2) {
     let max_x = (bounds.right() - badge_size.x).max(bounds.left());
     let max_y = (bounds.bottom() - badge_size.y).max(bounds.top());
     let badge_pos = egui::pos2((pos.x - badge_size.x / 2.0).clamp(bounds.left(), max_x), (pos.y - badge_size.y / 2.0).clamp(bounds.top(), max_y));
+    let (stroke_color, icon_color, text_color) = if can_detach { (t.accent, t.accent, t.text) } else { (t.border, t.text_muted, t.text_muted) };
     egui::Area::new(egui::Id::unique("tab-tear-off-hint")).order(egui::Order::Foreground).interactable(false).fixed_pos(badge_pos).show(
         ui.ctx(),
         |ui| {
             egui::Frame::new()
                 .fill(t.panel)
-                .stroke(Stroke::new(1.5, t.accent))
+                .stroke(Stroke::new(1.5, stroke_color))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(egui::Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let (icon_rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                        icons::paint(ui, icon_rect, "app-window", 15.0, t.accent);
-                        ui.label(egui::RichText::new(label).font(font).color(t.text));
+                        icons::paint(ui, icon_rect, "app-window", 15.0, icon_color);
+                        ui.label(egui::RichText::new(label).font(font).color(text_color));
                     });
                 });
         },
@@ -483,6 +484,7 @@ fn tab_drag(
         ui.ctx().data_mut(|d| d.remove::<bool>(cancel_id));
         return None;
     };
+    crate::drag_pointer::set_tab_drag_active(ui.ctx(), !released);
     let mut cancelled: bool = ui.ctx().data(|d| d.get_temp(cancel_id)).unwrap_or(false);
     if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
         cancelled = true;
@@ -503,6 +505,11 @@ fn tab_drag(
         .or_else(|| crate::drag_pointer::in_window(ui.ctx()))
         .or_else(|| ui.ctx().pointer_latest_pos())?;
     let window = ui.ctx().content_rect();
+    // While dragging outside the window (including inside the edge deadzone), keep polling at
+    // ~30 fps so out-of-window cursor moves and lost releases after `CursorLeft` are seen promptly.
+    if !released && !window.contains(pos) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    }
     match app.drop_target(pos, place, window) {
         TabDrop::Strip => {
             let x = pos.x;
@@ -531,10 +538,7 @@ fn tab_drag(
         TabDrop::NewWindow => {
             if !released {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                paint_tear_off_hint(ui, window, pos);
-                // Keep polling OS cursor coordinates smoothly while dragged outside the window
-                // (at ~30 fps so remote sessions stay light).
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+                paint_tear_off_hint(ui, window, pos, app.tab_can_open_in_new_window(from));
             } else if !busy {
                 let drop_pos = crate::drag_pointer::drop_window_position(ui.ctx(), pos);
                 app.open_tab_in_new_window(from, drop_pos);

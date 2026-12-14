@@ -650,6 +650,8 @@ impl eframe::App for PdfCraftApp {
         self.perf.begin_pass(std::time::Instant::now(), wait, scrolled, &raw.events);
         // The button's release a window move or resize kept from egui.
         window_controls::release_after_desktop_grab(ctx, raw);
+        // A tab drag whose native mouse-up was lost after `CursorLeft` cleared pointer position.
+        drag_pointer::finish_lost_tab_drag(ctx, raw);
         // The wheel after Alt+Tab back, before the mouse has moved (#1518).
         let known = ctx.input(|i| i.pointer.latest_pos().is_some());
         let size = ctx.input(|i| i.viewport().inner_rect).map_or(egui::Vec2::ZERO, |r| r.size());

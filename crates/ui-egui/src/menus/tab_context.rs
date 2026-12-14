@@ -300,6 +300,16 @@ impl crate::PdfCraftApp {
 
     /// Open tab `index` in a new window, returning an actionable error string on refusal or
     /// launch failure (used by both the UI action and the UI control channel).
+    /// Whether tab `index` can currently be opened in a new window (matches the exact gate used
+    /// by [`Self::open_tab_in_new_window_result`], so drag tear-off hints stay in sync).
+    pub(crate) fn tab_can_open_in_new_window(&self, index: usize) -> bool {
+        let Some(id) = self.views.get(index).map(|v| v.id) else {
+            return false;
+        };
+        let has_path = self.session.get(id).and_then(|d| d.path.as_deref()).is_some_and(|p| !p.is_empty());
+        has_path && !self.document_has_unsaved_work(id) && self.texts_lost_with(index).is_empty()
+    }
+
     pub(crate) fn open_tab_in_new_window_result(&mut self, index: usize, position: Option<egui::Pos2>) -> Result<(), String> {
         let Some(view) = self.views.get(index) else {
             return Err("tab no longer exists".into());
@@ -1069,7 +1079,29 @@ mod ui_tests {
         assert_eq!(h.state().views.len(), 1, "source tab closed after child confirmed open");
         assert_eq!(h.state().session.get(h.state().views[0].id).unwrap().name, "second.pdf");
 
-        // 3. Dragging the sole remaining tab outside the window does NOT tear off.
+        // 3. Dragging an unsaved/pathless tab outside shows the save-first hint BEFORE release
+        //    and leaves the tab open on drop.
+        h.state_mut().open_bytes("unsaved.pdf", None, include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap();
+        h.run_steps(3);
+        let unsaved_pos = h.get_by_role_and_label(egui::accesskit::Role::Tab, "unsaved.pdf").rect().center();
+        h.hover_at(unsaved_pos);
+        h.run_steps(1);
+        h.event(Event::PointerButton { pos: unsaved_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+        h.hover_at(outside);
+        h.run_steps(2);
+        assert!(
+            h.query_by_label("Save the document first to open it in a new window.").is_some(),
+            "unsaved tab shows save-first hint before release"
+        );
+        h.event(Event::PointerButton { pos: outside, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.run_steps(3);
+        assert_eq!(launched.lock().unwrap().len(), 1, "unsaved tab does not launch a new window");
+        assert_eq!(h.state().views.len(), 2);
+        h.state_mut().close_tab(1);
+        h.run_steps(2);
+
+        // 4. Dragging the sole remaining tab outside the window does NOT tear off.
         let sole_pos = h.get_by_role_and_label(egui::accesskit::Role::Tab, "second.pdf").rect().center();
         h.hover_at(sole_pos);
         h.run_steps(1);
