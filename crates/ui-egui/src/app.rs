@@ -139,6 +139,7 @@ impl PdfCraftApp {
             fill_text_default: fill_sign::TextBorder::NONE,
             dialog: None,
             printer_source: None,
+            new_window_launcher: None,
             options_source: None,
             default_paper_source: None,
             printer_papers_source: None,

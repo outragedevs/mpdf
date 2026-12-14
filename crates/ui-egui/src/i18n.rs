@@ -1135,6 +1135,12 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ),
     ("Not enough memory to create the non-editable PDF.", "Nicht genügend Arbeitsspeicher zum Erstellen des nicht bearbeitbaren PDFs."),
     ("Could not generate a secure random password.", "Es konnte kein sicheres zufälliges Passwort erzeugt werden."),
+    // Multi-window support (`new_window.rs`, `tab_context.rs`).
+    ("New window", "Neues Fenster"),
+    ("Open in new window", "In neuem Fenster öffnen"),
+    ("New windows are not available here", "Neue Fenster sind hier nicht verfügbar"),
+    ("Couldn't open a new window: {e}", "Ein neues Fenster konnte nicht geöffnet werden: {e}"),
+    ("Save the document first to open it in a new window.", "Speichere das Dokument zuerst, um es in einem neuen Fenster zu öffnen."),
 ];
 
 /// This fork's German for plural wordings ([`trn`]) no catalog has as a plural: the English

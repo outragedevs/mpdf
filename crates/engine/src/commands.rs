@@ -180,6 +180,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     // Shown at the foot of File ▸ Open Recent and on Home, not as its own File menu item.
     c("file.clear_recent", "Clear Recent Files", None, None, Nothing, "trash-2"),
     c("file.pin_folder", "Pin folder to Home…", FILE, None, Nothing, "folder-plus"),
+    c("file.new_window", "New window", FILE, Some(Shortcut::cmd("N")), Nothing, "app-window"),
     c("create.blank", "New blank PDF", FILE, None, Nothing, "file-plus-2"),
     c("page.copy", "Copy pages", None, None, Document, "copy"),
     c("page.cut", "Cut pages", None, None, Assembly, "scissors"),

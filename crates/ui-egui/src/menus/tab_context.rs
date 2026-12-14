@@ -13,6 +13,8 @@ pub(crate) enum Action {
         tab: u64,
         down: bool,
     },
+    /// Open (or move, when other tabs remain) a tab in a new independent window, by its view key.
+    OpenInNewWindow(u64),
 }
 
 impl crate::PdfCraftApp {
@@ -47,6 +49,55 @@ impl crate::PdfCraftApp {
         }
     }
 
+    /// Launch a new independent window using [`Self::new_window_launcher`].
+    /// Returns `true` when the new process was started.
+    pub fn open_new_window(&mut self, request: crate::new_window::NewWindowRequest) -> bool {
+        let Some(launcher) = self.new_window_launcher.clone() else {
+            self.notify_tr("New windows are not available here");
+            return false;
+        };
+        match launcher(&request) {
+            Ok(()) => true,
+            Err(e) => {
+                self.notify_fmt("Couldn't open a new window: {e}", &[("e", &e)]);
+                false
+            }
+        }
+    }
+
+    /// Open tab `index` in a new window at optional `position` (logical screen points).
+    /// When other tabs remain in this window and the launch succeeds, the tab is moved out
+    /// (closed here); when it is the only tab, this window keeps its view open as well.
+    /// Returns `true` when the new window was launched.
+    pub fn open_tab_in_new_window(&mut self, index: usize, position: Option<egui::Pos2>) -> bool {
+        let Some(view) = self.views.get(index) else { return false };
+        let (tab_key, id, page, zoom_percent) = (
+            view.view_key(),
+            view.id,
+            view.current.saturating_add(1),
+            (view.fit == crate::canvas::Fit::None && view.zoom.is_finite() && view.zoom > 0.0)
+                .then(|| (view.zoom * 100.0).round().clamp(8.0, 6400.0) as u32),
+        );
+        let Some(path) = self.session.get(id).and_then(|d| d.path.clone()).filter(|p| !p.is_empty()) else {
+            self.notify_tr("Save the document first to open it in a new window.");
+            return false;
+        };
+        if self.document_has_unsaved_work(id) || !self.texts_lost_with(index).is_empty() {
+            self.notify_tr("Save the document first to open it in a new window.");
+            return false;
+        }
+        let request = crate::new_window::NewWindowRequest { path: Some(path), page: Some(page), zoom_percent, position };
+        if !self.open_new_window(request) {
+            return false;
+        }
+        if let Some(current_index) = self.tab_with_key(tab_key)
+            && self.views.len() > 1
+        {
+            self.close_tab(current_index);
+        }
+        true
+    }
+
     pub(crate) fn tab_action(&mut self, action: Action) {
         match action {
             Action::Close(tab) => {
@@ -57,6 +108,11 @@ impl crate::PdfCraftApp {
             Action::Split { tab, down } => {
                 if let Some(i) = self.tab_with_key(tab) {
                     self.split_tab(i, down);
+                }
+            }
+            Action::OpenInNewWindow(tab) => {
+                if let Some(i) = self.tab_with_key(tab) {
+                    self.open_tab_in_new_window(i, None);
                 }
             }
             Action::Reopen => {
@@ -274,6 +330,78 @@ mod tests {
         assert_eq!(windows, [std::ffi::OsString::from(r#"/select,"C:\Reports\年度 report, #1 & (draft).pdf""#)]);
         assert!(reveal_command("windows", std::path::Path::new(r#"C:\a" b.pdf"#)).is_err(), "a quote can't end the path early");
     }
+
+    #[test]
+    fn open_in_new_window_moves_tab_when_others_remain_and_keeps_single_tab() {
+        let launched = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&launched);
+        let mut app = crate::PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.new_window_launcher = Some(std::sync::Arc::new(move |req| {
+            sink.lock().unwrap().push(req.clone());
+            Ok(())
+        }));
+
+        // File ▸ New window launches a blank window.
+        assert!(app.execute("file.new_window"));
+        assert_eq!(launched.lock().unwrap().as_slice(), &[crate::new_window::NewWindowRequest::default()]);
+        launched.lock().unwrap().clear();
+
+        // Two saved tabs: moving the first passes its page/zoom/position and closes it here.
+        let two_page = pdfcraft_engine::Session::new().create_blank(595.0, 842.0, 3).unwrap();
+        app.open_bytes("first.pdf", Some("/tmp/first.pdf".into()), two_page.to_vec()).unwrap();
+        app.open_bytes("second.pdf", Some("/tmp/second.pdf".into()), two_page.to_vec()).unwrap();
+        app.views[0].go_to_page(2);
+        app.views[0].set_zoom(1.5);
+        assert!(app.open_tab_in_new_window(0, Some(egui::pos2(300.0, 120.0))));
+        assert_eq!(app.views.len(), 1);
+        assert_eq!(app.session.get(app.views[0].id).unwrap().name, "second.pdf");
+        assert_eq!(
+            launched.lock().unwrap().as_slice(),
+            &[crate::new_window::NewWindowRequest {
+                path: Some("/tmp/first.pdf".into()),
+                page: Some(3),
+                zoom_percent: Some(150),
+                position: Some(egui::pos2(300.0, 120.0)),
+            }]
+        );
+        launched.lock().unwrap().clear();
+
+        // Single remaining tab: launches the new window without leaving this window empty.
+        assert!(app.open_tab_in_new_window(0, None));
+        assert_eq!(app.views.len(), 1);
+        assert_eq!(launched.lock().unwrap().len(), 1);
+        assert_eq!(launched.lock().unwrap()[0].path.as_deref(), Some("/tmp/second.pdf"));
+    }
+
+    #[test]
+    fn open_in_new_window_refuses_unsaved_or_pathless_and_keeps_tab_on_spawn_error() {
+        let launched = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&launched);
+        let mut app = crate::PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.new_window_launcher = Some(std::sync::Arc::new(move |req| {
+            sink.lock().unwrap().push(req.clone());
+            Err("spawn failed".into())
+        }));
+
+        app.open_bytes("unsaved.pdf", None, PDF.to_vec()).unwrap();
+        app.open_bytes("dirty.pdf", Some("/tmp/dirty.pdf".into()), PDF.to_vec()).unwrap();
+        let dirty_id = app.views[1].id;
+        app.session.apply(dirty_id, pdfcraft_engine::Edit::InsertBlankPage { at: 0, width: 300.0, height: 400.0 }).unwrap();
+        app.open_bytes("clean.pdf", Some("/tmp/clean.pdf".into()), PDF.to_vec()).unwrap();
+
+        assert!(!app.open_tab_in_new_window(0, None));
+        assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some("Save the document first to open it in a new window."));
+        assert!(!app.open_tab_in_new_window(1, None));
+        assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some("Save the document first to open it in a new window."));
+        assert!(launched.lock().unwrap().is_empty());
+
+        // Spawn error keeps the tab open and surfaces the error.
+        assert!(!app.open_tab_in_new_window(2, None));
+        assert_eq!(app.views.len(), 3);
+        assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some("Couldn't open a new window: spawn failed"));
+    }
 }
 
 #[cfg(test)]
@@ -305,5 +433,33 @@ mod ui_tests {
         h.run_steps(3);
         assert_eq!(h.state().views.len(), 1);
         assert_eq!(h.state().session.get(h.state().views[0].id).unwrap().name, "second.pdf");
+    }
+
+    #[test]
+    fn tab_context_menu_opens_tab_in_new_window() {
+        let launched = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&launched);
+        let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_| {
+            let mut app = PdfCraftApp::new();
+            app.set_option("language", "en").unwrap();
+            app.new_window_launcher = Some(std::sync::Arc::new(move |req| {
+                sink.lock().unwrap().push(req.clone());
+                Ok(())
+            }));
+            app.open_bytes("first.pdf", Some("/tmp/first.pdf".into()), include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap();
+            app.open_bytes("second.pdf", Some("/tmp/second.pdf".into()), include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap();
+            app
+        });
+        h.run_steps(8);
+        h.get_by_role_and_label(egui::accesskit::Role::Tab, "first.pdf").click_secondary();
+        h.run_steps(2);
+        h.get_by_label("Open in new window").click();
+        h.run_steps(3);
+        assert_eq!(h.state().views.len(), 1);
+        assert_eq!(h.state().session.get(h.state().views[0].id).unwrap().name, "second.pdf");
+        let calls = launched.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].path.as_deref(), Some("/tmp/first.pdf"));
+        assert_eq!(calls[0].page, Some(1));
     }
 }

@@ -4,6 +4,7 @@ pub mod file_watch;
 #[cfg(target_os = "macos")]
 pub(super) mod macos_association;
 pub mod motion;
+pub mod new_window;
 pub(super) mod open_worker;
 pub mod perf;
 pub(super) mod pickers;

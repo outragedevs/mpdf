@@ -140,6 +140,7 @@ pub use platform::file_watch;
 #[cfg(target_os = "macos")]
 use platform::macos_association;
 pub use platform::motion;
+pub use platform::new_window;
 use platform::open_worker;
 pub use platform::perf;
 use platform::pickers;
@@ -572,6 +573,8 @@ pub struct PdfCraftApp {
     pub failed_inbox: FailedInbox,
     /// Requests from the operating system, polled every frame (macOS Apple events).
     pub os_events: Option<OsEventsFn>,
+    /// Spawns a new independent window (the desktop app sets it; tests inject a mock).
+    pub new_window_launcher: Option<new_window::NewWindowLauncher>,
     /// A pending "save changes?" question (closing a dirty tab or quitting).
     pub close_request: Option<CloseRequest>,
     /// The button of the "save changes?" question the keyboard has chosen; Save when it opens.

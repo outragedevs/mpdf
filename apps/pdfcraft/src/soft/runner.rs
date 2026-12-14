@@ -739,15 +739,30 @@ impl<'a> Running<'a> {
         }
 
         let zoom = ctx.zoom_factor();
-        let mut restored: Option<WindowSettings> = stored.and_then(|s| eframe::get_value(s, WINDOW_KEY));
+        let explicit_pos = viewport.position;
+        let mut restored: Option<WindowSettings> = if explicit_pos.is_some() { None } else { stored.and_then(|s| eframe::get_value(s, WINDOW_KEY)) };
         let largest = largest_monitor(zoom, event_loop);
         let mut builder = viewport;
         if let Some(settings) = &mut restored {
             settings.clamp_size_to_sane_values(largest);
             settings.clamp_position_to_monitors(zoom, event_loop);
             builder = settings.initialize_viewport_builder(zoom, builder);
-        } else if let Some(size) = builder.inner_size {
-            builder = builder.with_inner_size(size.min(largest));
+        } else {
+            if let Some(size) = builder.inner_size {
+                builder = builder.with_inner_size(size.min(largest));
+            }
+            if let Some(pos) = explicit_pos {
+                let monitors: Vec<egui::Rect> = event_loop
+                    .available_monitors()
+                    .map(|m| {
+                        let scale = f64::from(zoom) * m.scale_factor();
+                        let origin = m.position().to_logical::<f32>(scale);
+                        let size = m.size().to_logical::<f32>(scale);
+                        egui::Rect::from_min_size(egui::pos2(origin.x, origin.y), egui::vec2(size.width, size.height))
+                    })
+                    .collect();
+                builder = builder.with_position(crate::startup::clamp_position_to_monitors(pos, &monitors));
+            }
         }
         // Hidden until the first frame is painted, so the window never shows up blank, and so a
         // painter that can't start closes it unseen.

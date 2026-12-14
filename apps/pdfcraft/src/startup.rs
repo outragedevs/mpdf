@@ -17,6 +17,10 @@ pub(super) struct Arguments {
     /// `--save-fixed`: open the file(s) and show the Save as non-editable PDF dialog.
     pub save_fixed: bool,
     pub new_window: bool,
+    /// `--window-pos X,Y`: open the window at this logical screen position instead of restoring
+    /// the last saved position.
+    pub window_pos: Option<egui::Pos2>,
+    window_pos_error: Option<String>,
     pub two_paged: bool,
     pub version: bool,
     pub help: bool,
@@ -46,6 +50,9 @@ impl Arguments {
         if self.save_fixed && self.files.is_empty() {
             return Some("--save-fixed requires at least one file".into());
         }
+        if let Some(err) = &self.window_pos_error {
+            return Some(err.clone());
+        }
         None
     }
 
@@ -67,6 +74,8 @@ impl Arguments {
 
     pub fn may_hand_off(&self) -> bool {
         !self.new_window
+            && self.window_pos.is_none()
+            && self.window_pos_error.is_none()
             && !self.files.is_empty()
             && self.options.is_empty()
             && self.control_file.is_none()
@@ -78,8 +87,14 @@ impl Arguments {
     pub fn parse(args: impl IntoIterator<Item = String>) -> Self {
         let mut parsed = Self::default();
         let mut args = args.into_iter();
+        let mut options_ended = false;
         while let Some(a) = args.next() {
+            if options_ended {
+                parsed.files.push(super::path_from_arg(a));
+                continue;
+            }
             match a.as_str() {
+                "--" => options_ended = true,
                 "--version" => {
                     parsed.version = true;
                     break;
@@ -105,6 +120,35 @@ impl Arguments {
                     log::warn!("{flag}: use --save-fixed without a value");
                 }
                 "--new-window" => parsed.new_window = true,
+                "--window-pos" => match args.next() {
+                    Some(raw) => match parse_window_pos(&raw) {
+                        Ok(pos) => {
+                            parsed.window_pos = Some(pos);
+                            parsed.window_pos_error = None;
+                        }
+                        Err(e) => {
+                            parsed.window_pos = None;
+                            parsed.window_pos_error = Some(e);
+                        }
+                    },
+                    None => {
+                        parsed.window_pos = None;
+                        parsed.window_pos_error = Some("--window-pos requires X,Y coordinates".into());
+                    }
+                },
+                flag if flag.starts_with("--window-pos=") => {
+                    let raw = flag.trim_start_matches("--window-pos=");
+                    match parse_window_pos(raw) {
+                        Ok(pos) => {
+                            parsed.window_pos = Some(pos);
+                            parsed.window_pos_error = None;
+                        }
+                        Err(e) => {
+                            parsed.window_pos = None;
+                            parsed.window_pos_error = Some(e);
+                        }
+                    }
+                }
                 "--two-paged" => parsed.two_paged = true,
                 flag if flag.starts_with("--two-paged=") => {
                     // It has no value: do not consume the following filename on malformed use.
@@ -119,6 +163,38 @@ impl Arguments {
         }
         parsed
     }
+}
+
+/// Parse `--window-pos X,Y` (logical points, allowing negative coordinates for monitors left of
+/// or above the primary monitor).
+pub(super) fn parse_window_pos(raw: &str) -> Result<egui::Pos2, String> {
+    const LIMIT: f32 = 100_000.0;
+    let Some((x, y)) = raw.split_once(',') else {
+        return Err(format!("--window-pos {raw:?}: expected X,Y coordinates"));
+    };
+    let x: f32 = x.trim().parse().map_err(|_| format!("--window-pos {raw:?}: expected X,Y coordinates"))?;
+    let y: f32 = y.trim().parse().map_err(|_| format!("--window-pos {raw:?}: expected X,Y coordinates"))?;
+    if !x.is_finite() || !y.is_finite() || x.abs() > LIMIT || y.abs() > LIMIT {
+        return Err(format!("--window-pos {raw:?}: coordinates out of range"));
+    }
+    Ok(egui::pos2(x, y))
+}
+
+/// Clamp an explicit `--window-pos` onto the nearest available monitor (in logical points),
+/// keeping at least `margin` points visible along the right and bottom edges so the title bar
+/// never opens off-screen.
+#[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "used by the Windows software runner and tests"))]
+pub(super) fn clamp_position_to_monitors(pos: egui::Pos2, monitors: &[egui::Rect]) -> egui::Pos2 {
+    const EDGE_MARGIN: f32 = 64.0;
+    let clamped_in = |r: egui::Rect| {
+        let max_x = (r.max.x - EDGE_MARGIN).max(r.min.x);
+        let max_y = (r.max.y - EDGE_MARGIN).max(r.min.y);
+        egui::pos2(pos.x.clamp(r.min.x, max_x), pos.y.clamp(r.min.y, max_y))
+    };
+    if let Some(monitor) = monitors.iter().copied().find(|r| r.contains(pos)) {
+        return clamped_in(monitor);
+    }
+    monitors.iter().copied().map(clamped_in).min_by(|a, b| a.distance_sq(pos).total_cmp(&b.distance_sq(pos))).unwrap_or(pos)
 }
 
 pub(super) fn open_files(app: &mut PdfCraftApp, files: &[String], two_paged: bool) {
@@ -146,8 +222,8 @@ pub(super) fn apply_options(app: &mut PdfCraftApp, options: &[(String, String)],
 }
 
 /// Open command-line files, carry document-dependent options (`--page`, `--zoom`, `--layout`, …)
-/// into the first file so they survive password prompts and apply right before `--print` or
-/// `--save-fixed`, and queue any remaining files behind it.
+/// into the target file so they survive async background opens and password prompts, and queue
+/// any remaining files in order.
 pub(super) fn open_files_with_options(
     app: &mut PdfCraftApp,
     ctx: &egui::Context,
@@ -157,19 +233,17 @@ pub(super) fn open_files_with_options(
     options: &[(String, String)],
     defer_layout: bool,
 ) {
-    let Some(command) = then else {
-        open_files(app, files, two_paged);
+    if files.is_empty() {
         apply_options(app, options, defer_layout);
         return;
-    };
-    let Some((first, rest)) = files.split_first() else {
-        apply_options(app, options, defer_layout);
-        return;
-    };
+    }
     let mut doc_options = Vec::new();
     let mut app_options = Vec::new();
+    let mut deferred_layout_options = Vec::new();
     for (k, v) in options {
-        if PdfCraftApp::is_document_option(k) {
+        if defer_layout && k == "layout" {
+            deferred_layout_options.push((k.clone(), v.clone()));
+        } else if PdfCraftApp::is_document_option(k) {
             doc_options.push((k.clone(), v.clone()));
         } else {
             app_options.push((k.clone(), v.clone()));
@@ -177,10 +251,20 @@ pub(super) fn open_files_with_options(
     }
     apply_options(app, &app_options, false);
     let display_override = two_paged.then_some((pdfcraft_ui_egui::canvas::PageLayout::TwoUp, false));
-    app.with_inline_context(ctx, |app| {
-        app.open_path_with_launch_options(first, display_override, Some(command), doc_options);
-        open_files_then(app, rest, two_paged, Some(command));
-    });
+    if let Some(command) = then {
+        if let Some((first, rest)) = files.split_first() {
+            app.with_inline_context(ctx, |app| {
+                app.open_path_with_launch_options(first, display_override, Some(command), doc_options);
+                open_files_then(app, rest, two_paged, Some(command));
+            });
+        }
+    } else if let Some((last, init)) = files.split_last() {
+        open_files(app, init, two_paged);
+        app.open_path_with_launch_options(last, display_override, None, doc_options);
+    }
+    if !deferred_layout_options.is_empty() {
+        apply_options(app, &deferred_layout_options, true);
+    }
 }
 
 #[cfg(test)]
@@ -449,6 +533,68 @@ mod tests {
         }
         std::fs::remove_file(path).unwrap();
         std::fs::remove_file(second_path).unwrap();
+    }
+
+    #[test]
+    fn window_pos_and_double_dash_parse_and_validate() {
+        let parsed = parse(&["--new-window", "--window-pos", "-1920,120", "--page", "3", "--", "--report.pdf"]);
+        assert!(parsed.new_window);
+        assert_eq!(parsed.window_pos, Some(egui::pos2(-1920.0, 120.0)));
+        assert_eq!(parsed.options, [("page".into(), "3".into())]);
+        assert_eq!(parsed.files, ["--report.pdf"]);
+        assert!(!parsed.may_hand_off());
+        assert!(parsed.validation_error().is_none());
+
+        let eq = parse(&["--window-pos=50,80", "a.pdf"]);
+        assert_eq!(eq.window_pos, Some(egui::pos2(50.0, 80.0)));
+        assert!(!eq.may_hand_off());
+        assert!(eq.validation_error().is_none());
+
+        for bad in [&["--window-pos"][..], &["--window-pos", "abc"], &["--window-pos=10,NaN"], &["--window-pos", "999999,0"]] {
+            let parsed = parse(bad);
+            assert!(parsed.window_pos.is_none());
+            assert!(!parsed.may_hand_off());
+            assert!(parsed.validation_error().is_some(), "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn clamp_position_keeps_window_on_available_monitors() {
+        let primary = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0));
+        let left = egui::Rect::from_min_size(egui::pos2(-1920.0, 0.0), egui::vec2(1920.0, 1080.0));
+        let monitors = [primary, left];
+
+        assert_eq!(clamp_position_to_monitors(egui::pos2(200.0, 150.0), &monitors), egui::pos2(200.0, 150.0));
+        assert_eq!(clamp_position_to_monitors(egui::pos2(-1500.0, 100.0), &monitors), egui::pos2(-1500.0, 100.0));
+        assert_eq!(clamp_position_to_monitors(egui::pos2(1910.0, 1070.0), &monitors), egui::pos2(1856.0, 1016.0));
+        assert_eq!(clamp_position_to_monitors(egui::pos2(5000.0, 200.0), &monitors), egui::pos2(1856.0, 200.0));
+        assert_eq!(clamp_position_to_monitors(egui::pos2(-5000.0, -400.0), &monitors), egui::pos2(-1920.0, 0.0));
+        assert_eq!(clamp_position_to_monitors(egui::pos2(40.0, 50.0), &[]), egui::pos2(40.0, 50.0));
+    }
+
+    #[test]
+    fn document_options_survive_password_prompt_on_normal_open() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let encrypted = std::env::temp_dir().join(format!("pdfcraft-new-win-enc-{}-{nonce}.pdf", std::process::id()));
+        let two_page = pdfcraft_engine::Session::new().create_blank(595.0, 842.0, 2).unwrap();
+        let mut enc_session = pdfcraft_engine::Session::new();
+        let enc_id = enc_session.open_new("enc.pdf", two_page.clone()).unwrap();
+        enc_session
+            .apply(enc_id, pdfcraft_engine::Edit::Protect(pdfcraft_engine::Protection { open_password: Some("secret".into()), ..Default::default() }))
+            .unwrap();
+        std::fs::write(&encrypted, &*enc_session.save_bytes(enc_id).unwrap()).unwrap();
+        let path_str = encrypted.to_str().unwrap().to_string();
+
+        let mut app = PdfCraftApp::new();
+        let opts = vec![("page".into(), "2".into()), ("zoom".into(), "150".into())];
+        open_files_with_options(&mut app, &egui::Context::default(), &[path_str], false, None, &opts, false);
+        assert!(app.views.is_empty(), "waiting for password");
+        app.submit_password(Some("secret".into()));
+        assert_eq!(app.views.len(), 1);
+        assert_eq!(app.views[0].current, 1, "page 2 applied after unlock");
+        assert!((app.views[0].zoom - 1.5).abs() < 1e-4, "zoom 150 applied after unlock");
+
+        std::fs::remove_file(encrypted).unwrap();
     }
 }
 

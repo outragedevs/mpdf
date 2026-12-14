@@ -223,7 +223,20 @@ fn main() -> eframe::Result {
     }
     let may_hand_off = startup.may_hand_off();
     let action = startup.action();
-    let startup::Arguments { files, options, control_file, restart_files, create_images, combine, print, save_fixed, two_paged, .. } = startup;
+    let startup::Arguments {
+        files,
+        options,
+        control_file,
+        restart_files,
+        create_images,
+        combine,
+        print,
+        save_fixed,
+        new_window,
+        window_pos,
+        two_paged,
+        ..
+    } = startup;
     let integrated = cfg!(target_os = "macos");
     // Windows, Linux and the BSDs: a launch that only names files (an Outlook attachment, an
     // Explorer double-click, a file manager or `xdg-open`) hands them to the PdfCraft already
@@ -268,6 +281,8 @@ fn main() -> eframe::Result {
         combine,
         print,
         save_fixed,
+        new_window,
+        window_pos,
         integrated,
         two_paged,
         reduced_effects,
@@ -320,7 +335,7 @@ fn main() -> eframe::Result {
     let first = if choice == RendererChoice::Gl { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu };
     let result = eframe::run_native(
         pdfcraft_ui_egui::i18n::product_name(),
-        native_options(launch.integrated, first, launch.dithering, partial_repaint(launch.reduced_effects)),
+        native_options(launch.integrated, first, launch.dithering, partial_repaint(launch.reduced_effects), launch.window_pos),
         app_creator(
             launch.clone(),
             Rc::clone(&started),
@@ -338,7 +353,13 @@ fn main() -> eframe::Result {
             log::error!("the GPU renderer (wgpu) didn't start: {e}. Starting with OpenGL instead; set PDFCRAFT_RENDERER=gl to skip wgpu.");
             eframe::run_native(
                 pdfcraft_ui_egui::i18n::product_name(),
-                native_options(launch.integrated, eframe::Renderer::Glow, launch.dithering, partial_repaint(launch.reduced_effects)),
+                native_options(
+                    launch.integrated,
+                    eframe::Renderer::Glow,
+                    launch.dithering,
+                    partial_repaint(launch.reduced_effects),
+                    launch.window_pos,
+                ),
                 app_creator(
                     launch,
                     started,
@@ -475,7 +496,8 @@ fn run_in_software(
     use winit::platform::run_on_demand::EventLoopExtRunOnDemand as _;
     let name = pdfcraft_ui_egui::i18n::product_name();
     let mut event_loop = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build()?;
-    let options = || native_options(launch.integrated, eframe::Renderer::Wgpu, launch.dithering, partial_repaint(launch.reduced_effects));
+    let options =
+        || native_options(launch.integrated, eframe::Renderer::Wgpu, launch.dithering, partial_repaint(launch.reduced_effects), launch.window_pos);
     let eframe::NativeOptions { viewport, persistence_path, clipboard_shortcuts, .. } = options();
     let setup = soft::runner::Setup {
         viewport,
@@ -654,12 +676,16 @@ fn native_options(
     renderer: eframe::Renderer,
     dithering: bool,
     partial_repaint: eframe::egui_wgpu::PartialRepaint,
+    window_pos: Option<egui::Pos2>,
 ) -> eframe::NativeOptions {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(pdfcraft_ui_egui::i18n::product_name())
         .with_inner_size(pdfcraft_ui_egui::window_state::DEFAULT_SIZE)
         .with_min_inner_size(pdfcraft_ui_egui::MIN_WINDOW_SIZE)
         .with_drag_and_drop(true);
+    if let Some(pos) = window_pos {
+        viewport = viewport.with_position(pos);
+    }
     // eframe replaces ICON_BIG with a system-sized icon on its first active frame.
     // An explicitly empty icon disables that setter (None selects eframe's default).
     // Windows installs both sizes directly through winit in app_creator instead.
@@ -678,7 +704,7 @@ fn native_options(
     }
     let persistence_path = settings_dir().map(|d| d.join("app.ron"));
     // Set explicitly, so the renderer never depends on which one eframe defaults to.
-    let mut native = eframe::NativeOptions { viewport, persistence_path, renderer, ..Default::default() };
+    let mut native = eframe::NativeOptions { viewport, persistence_path, persist_window: window_pos.is_none(), renderer, ..Default::default() };
     // mPDF draws its interface with embedded faces only; eframe's provider would read every
     // installed face, including proprietary ones, into every UI pass.
     native.system_font_fallback = false;
@@ -707,6 +733,10 @@ struct Launch {
     print: bool,
     /// `--save-fixed`: open the files and show the Save as non-editable PDF dialog.
     save_fixed: bool,
+    /// `--new-window`: open a standalone window without duplicating the last session's tabs.
+    new_window: bool,
+    /// `--window-pos X,Y`: explicit starting position in logical points.
+    window_pos: Option<egui::Pos2>,
     integrated: bool,
     two_paged: bool,
     /// `PDFCRAFT_REDUCED_EFFECTS`.
@@ -786,6 +816,8 @@ fn app_creator<'a>(
         combine,
         print,
         save_fixed,
+        new_window,
+        window_pos: _,
         integrated,
         two_paged,
         reduced_effects,
@@ -830,6 +862,7 @@ fn app_creator<'a>(
         }
         app.printer_source = Some(pdfcraft_ui_egui::system_printers());
         app.two_sided_source = Some(pdfcraft_ui_egui::system_two_sided());
+        app.new_window_launcher = Some(pdfcraft_ui_egui::new_window::system_launcher());
         app.os_key_store_ids = cfg!(any(target_os = "macos", target_os = "windows"));
         #[cfg(target_os = "macos")]
         {
@@ -887,6 +920,9 @@ fn app_creator<'a>(
             );
         }
         let defer_layout = two_paged && !files.is_empty() && !create_images;
+        // A deliberate `--new-window` starts clean rather than duplicating every tab from the
+        // previous session (a wgpu restart still uses `--restart-files` and keeps its tabs).
+        let reopen_session = !new_window || restart_files.is_some();
         // The saved documents a restart on wgpu left to open (`relaunch_command`): opened as
         // files named on the command line are, before them.
         let restarted = restart_files.map(|list| app.take_restart_files(&list)).unwrap_or_default();
@@ -897,7 +933,9 @@ fn app_creator<'a>(
             }
             startup::apply_options(&mut app, &options, defer_layout);
         } else if combine {
-            app.reopen_last_files(&restarted);
+            if reopen_session {
+                app.reopen_last_files(&restarted);
+            }
             startup::open_files(&mut app, &restarted, false);
             app.combine_paths(&files);
             startup::apply_options(&mut app, &options, defer_layout);
@@ -905,7 +943,9 @@ fn app_creator<'a>(
             // With the preference on, last session's files come back first; files named on
             // the command line open after them, in front (#442).
             let skip: Vec<String> = restarted.iter().chain(files.iter()).cloned().collect();
-            app.reopen_last_files(&skip);
+            if reopen_session {
+                app.reopen_last_files(&skip);
+            }
             startup::open_files(&mut app, &restarted, two_paged);
             let then = if print {
                 Some("print.dialog")
