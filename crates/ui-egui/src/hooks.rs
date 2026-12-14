@@ -14,6 +14,10 @@ pub enum OsEvent {
     /// Add these files to Combine files and show it (`pdfcraft --combine`, File Explorer's
     /// "Combine files in PdfCraft", #585).
     Combine(Vec<String>),
+    /// Open these files and show the Print dialog (`mpdf --print`, File Explorer's print menu).
+    Print(Vec<String>),
+    /// Open these files and show the Save as non-editable PDF dialog (`mpdf --save-fixed`).
+    SaveFixed(Vec<String>),
     /// Quit (the Dock's Quit, logging out), asking about unsaved changes first.
     Quit,
 }

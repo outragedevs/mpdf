@@ -14,6 +14,9 @@
 //!  --combine-view grid|list  --combine-zoom 60..200`
 //! `--combine files…` adds the files to the Combine files tab (File Explorer's "Combine files in
 //! PdfCraft", #585), of the PdfCraft already running when there is one.
+//! `--print files…` opens the files and shows the Print dialog, of a running mPDF if there is one.
+//! `--save-fixed files…` opens the files and shows the Save as non-editable PDF dialog, of a
+//! running mPDF if there is one.
 //!
 //! `--new-window` opens a window of its own. Without it, on Windows, a launch that only names files
 //! hands them to the PdfCraft already running, where they open as tabs (`single_instance`).
@@ -71,6 +74,8 @@ Options:
   --new-window                open a window of its own instead of passing the files to a running mPDF
   --create-images [images…]   put the images in one PDF and ask for the page DPI
   --combine files…            add the files to the Combine files tab, of a running mPDF if there is one
+  --print files…              open the files and show the Print dialog, of a running mPDF if there is one
+  --save-fixed files…         open the files and show Save as non-editable PDF, of a running mPDF if there is one
   --control <file>            enable the UI control channel (mpdf-cli ui --control <file> …)
   --page N, --zoom 150, --layout continuous, --theme dark, …
                               view settings applied once the files are open
@@ -197,12 +202,9 @@ fn main() -> eframe::Result {
         return print_and_exit(USAGE);
     }
     startup.files = rejoin_split_paths(startup.files, |p| std::path::Path::new(p).is_file());
-    let may_hand_off = startup.may_hand_off();
-    let startup::Arguments { files, options, control_file, restart_files, create_images, combine, two_paged, .. } = startup;
-    let integrated = cfg!(target_os = "macos");
-    // The log file stays in the data folder; opened after the arguments (so `--version` leaves
-    // no file behind).
-    // Records logged until now are written to it first.
+    // The log file stays in the data folder; opened after `--version` / `--help` (so those leave
+    // no file behind) and before argument validation so GUI-subsystem Windows launches without
+    // stderr still record why they exited.
     let logs =
         pdfcraft_ui_egui::portable::data_dir().map(std::path::Path::to_path_buf).or_else(|| eframe::storage_dir("mPDF")).map(|d| d.join("logs"));
     if let (Some(logger), Some(dir)) = (logger, &logs) {
@@ -214,6 +216,15 @@ fn main() -> eframe::Result {
             Err(e) => log::warn!("no log file: {e}"),
         }
     }
+    if let Some(error) = startup.validation_error() {
+        log::error!("{error}");
+        let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("mpdf: {error}\n"));
+        return Err(eframe::Error::AppCreation(error.into()));
+    }
+    let may_hand_off = startup.may_hand_off();
+    let action = startup.action();
+    let startup::Arguments { files, options, control_file, restart_files, create_images, combine, print, save_fixed, two_paged, .. } = startup;
+    let integrated = cfg!(target_os = "macos");
     // Windows, Linux and the BSDs: a launch that only names files (an Outlook attachment, an
     // Explorer double-click, a file manager or `xdg-open`) hands them to the PdfCraft already
     // running and exits (#282, #317, #1726). Any option means the caller wants this launch's own
@@ -221,7 +232,7 @@ fn main() -> eframe::Result {
     // Absolute for this instance too: links relative to a document resolve against its folder,
     // never the working directory.
     let files = single_instance::absolute(&files);
-    let instance = match single_instance::claim(&files, may_hand_off, combine) {
+    let instance = match single_instance::claim(&files, may_hand_off, action) {
         single_instance::Claim::HandedOff => return Ok(()),
         single_instance::Claim::Primary(server) => Some(server),
         single_instance::Claim::Alone => None,
@@ -255,6 +266,8 @@ fn main() -> eframe::Result {
         restart_files,
         create_images,
         combine,
+        print,
+        save_fixed,
         integrated,
         two_paged,
         reduced_effects,
@@ -285,10 +298,19 @@ fn main() -> eframe::Result {
             // any more, are not passed on: each is logged, and opens again with a double-click.
             Some((reason, list)) => {
                 for event in instance.map(single_instance::Server::close).unwrap_or_default() {
-                    if let pdfcraft_ui_egui::OsEvent::Open(files) | pdfcraft_ui_egui::OsEvent::Combine(files) = event {
-                        for file in files {
-                            log::warn!("not opened, it arrived while the window was restarting: {file}");
+                    match event {
+                        pdfcraft_ui_egui::OsEvent::Open(files) | pdfcraft_ui_egui::OsEvent::Combine(files) => {
+                            for file in files {
+                                log::warn!("not opened, it arrived while the window was restarting: {file}");
+                            }
                         }
+                        pdfcraft_ui_egui::OsEvent::Print(files) if !files.is_empty() => {
+                            log::warn!("skipped {} queued print file(s) while the window was restarting", files.len());
+                        }
+                        pdfcraft_ui_egui::OsEvent::SaveFixed(files) if !files.is_empty() => {
+                            log::warn!("skipped {} queued save-fixed file(s) while the window was restarting", files.len());
+                        }
+                        pdfcraft_ui_egui::OsEvent::Print(_) | pdfcraft_ui_egui::OsEvent::SaveFixed(_) | pdfcraft_ui_egui::OsEvent::Quit => {}
                     }
                 }
                 relaunch(&reason, list.as_deref(), control.as_deref())
@@ -681,6 +703,10 @@ struct Launch {
     create_images: bool,
     /// `--combine`: the files go to the Combine files tab.
     combine: bool,
+    /// `--print`: open the files and show the Print dialog.
+    print: bool,
+    /// `--save-fixed`: open the files and show the Save as non-editable PDF dialog.
+    save_fixed: bool,
     integrated: bool,
     two_paged: bool,
     /// `PDFCRAFT_REDUCED_EFFECTS`.
@@ -758,6 +784,8 @@ fn app_creator<'a>(
         restart_files,
         create_images,
         combine,
+        print,
+        save_fixed,
         integrated,
         two_paged,
         reduced_effects,
@@ -867,22 +895,26 @@ fn app_creator<'a>(
             if let Err(e) = app.begin_image_import_paths(&files) {
                 app.notify(e);
             }
+            startup::apply_options(&mut app, &options, defer_layout);
         } else if combine {
             app.reopen_last_files(&restarted);
             startup::open_files(&mut app, &restarted, false);
             app.combine_paths(&files);
+            startup::apply_options(&mut app, &options, defer_layout);
         } else {
             // With the preference on, last session's files come back first; files named on
             // the command line open after them, in front (#442).
-            let files: Vec<String> = restarted.into_iter().chain(files.iter().cloned()).collect();
-            app.reopen_last_files(&files);
-            startup::open_files(&mut app, &files, two_paged);
-        }
-        for (k, v) in options {
-            let result = if defer_layout && k == "layout" { app.set_launch_layout(&v) } else { app.set_option(&k, &v) };
-            if let Err(e) = result {
-                log::warn!("--{k} {v}: {e}");
-            }
+            let skip: Vec<String> = restarted.iter().chain(files.iter()).cloned().collect();
+            app.reopen_last_files(&skip);
+            startup::open_files(&mut app, &restarted, two_paged);
+            let then = if print {
+                Some("print.dialog")
+            } else if save_fixed {
+                Some("file.save_fixed")
+            } else {
+                None
+            };
+            startup::open_files_with_options(&mut app, &cc.egui_ctx, &files, two_paged, then, &options, defer_layout);
         }
         Ok(Box::new(app))
     })

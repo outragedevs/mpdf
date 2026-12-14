@@ -257,6 +257,7 @@ mod tests {
                         then: None,
                         after_open: None,
                         display_override: None,
+                        launch_options: Vec::new(),
                     })
                 },
                 "Password required",

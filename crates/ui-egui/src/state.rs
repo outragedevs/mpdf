@@ -368,6 +368,8 @@ pub struct PasswordPrompt {
     pub(crate) after_open: Option<pdfcraft_render::RemoteDestination>,
     /// A launch-time display override, applied only after this PDF is unlocked.
     pub(crate) display_override: Option<(canvas::PageLayout, bool)>,
+    /// Launch-time document options (`--page`, `--zoom`, `--layout`, …), applied after unlock.
+    pub(crate) launch_options: Vec<(String, String)>,
 }
 
 impl Drop for PasswordPrompt {
