@@ -116,7 +116,7 @@ const MEASURED_ENV: [&str; 3] = ["PDFCRAFT_", "WGPU_", "WEBVIEW2_"];
 pub fn launch_env(app: &str, job: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut env = job.clone();
     if app.eq_ignore_ascii_case("mpdf") {
-        let explicit = env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PDFCRAFT_DIAGNOSTICS")).map(|(_, v)| v.clone());
+        let explicit = env.iter().rfind(|(k, _)| k.eq_ignore_ascii_case("PDFCRAFT_DIAGNOSTICS")).map(|(_, v)| v.clone());
         env.retain(|k, _| !k.eq_ignore_ascii_case("PDFCRAFT_DIAGNOSTICS"));
         env.insert("PDFCRAFT_DIAGNOSTICS".to_owned(), explicit.unwrap_or_else(|| "1".to_owned()));
     }
