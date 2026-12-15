@@ -1232,6 +1232,10 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ),
     ("it is shared with another page that was not selected", "es wird von einer anderen, nicht ausgewählten Seite mitverwendet"),
     (
+        "it is reused elsewhere in the document, where straightening would change another placement",
+        "es wird an anderer Stelle im Dokument wiederverwendet, sodass das Begradigen eine andere Platzierung verändern würde",
+    ),
+    (
         "it is black and white, which only Despeckle or Straighten changes, and both are off",
         "es ist schwarz-weiß, was nur Entflecken oder Begradigen ändert, und beides ist aus",
     ),

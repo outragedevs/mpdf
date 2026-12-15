@@ -161,6 +161,8 @@ impl Session {
         let mut targets: Vec<Target> = Vec::new();
         // Form artwork already reported, and where in `report.skipped`.
         let mut forms_reported: Vec<(ObjRef, usize)> = Vec::new();
+        // One O(N) walk of the page tree when deskew needs per-page `/Annots` checks.
+        let cos_pages = if settings.deskew { pdfcraft_model::pages(&editor.cos) } else { Vec::new() };
         for &page in &wanted {
             let Some(info) = doc.info.pages.get(page) else { continue };
             // Ordinary images and scan-holding Forms are classified together, so a page that
@@ -190,7 +192,7 @@ impl Session {
                 }
             }
             let page_has_text = settings.deskew && !doc.text_lines(page).is_empty();
-            let page_has_annots = settings.deskew && page_has_annotations(&editor.cos, page);
+            let page_has_annots = settings.deskew && cos_pages.get(page).is_some_and(|p| page_has_annotations(&editor.cos, p));
             let scan_images: Vec<_> = images.into_iter().filter(|(_, share)| *share >= PART_OF_SCAN).collect();
             let multi_part = settings.deskew && (scan_images.len() > 1 || has_forms);
             for (image, share) in scan_images {
@@ -226,20 +228,30 @@ impl Session {
                 }
             }
         }
-        // When deskewing only a subset of pages, refuse to rotate an image object that an
-        // unselected page also references (directly or nested inside a Form XObject), so
-        // unselected pages are never changed out of scope.
-        if settings.deskew && wanted.len() < all && !targets.is_empty() {
-            let mut unselected_refs = std::collections::HashSet::new();
-            for other in 0..all {
-                if wanted.binary_search(&other).is_ok() {
-                    continue;
+        // When deskewing, verify no other page (unselected, or a selected page where the image
+        // appears only as a small reuse or inside a Form XObject) draws the same image object.
+        if settings.deskew && !targets.is_empty() {
+            let mut visited_forms = std::collections::HashSet::new();
+            for page in 0..all {
+                let is_selected = wanted.binary_search(&page).is_ok();
+                let mut drawn_refs = std::collections::HashSet::new();
+                for img in doc.page_images(page) {
+                    let Some(obj) = img.object else { continue };
+                    drawn_refs.insert(obj);
+                    if img.is_form {
+                        visited_forms.clear();
+                        collect_form_xobject_refs(&editor.cos, obj, 0, &mut visited_forms, &mut drawn_refs);
+                    }
                 }
-                collect_page_xobject_refs(&editor.cos, other, &mut unselected_refs);
-            }
-            for t in &mut targets {
-                if t.deskew_block.is_none() && unselected_refs.contains(&t.object) {
-                    t.deskew_block = Some("it is shared with another page that was not selected");
+                for t in &mut targets {
+                    if t.deskew_block.is_some() || !drawn_refs.contains(&t.object) {
+                        continue;
+                    }
+                    if !is_selected {
+                        t.deskew_block = Some("it is shared with another page that was not selected");
+                    } else if !t.pages.contains(&page) {
+                        t.deskew_block = Some("it is reused elsewhere in the document, where straightening would change another placement");
+                    }
                 }
             }
         }
@@ -317,47 +329,37 @@ impl ScanCleanJob {
 }
 
 /// Whether `page` has any annotations (form fields, links, comments, stamps, etc.) in `/Annots`.
-fn page_has_annotations(cos: &pdfcraft_cos::Document, page: usize) -> bool {
-    let Some(p) = pdfcraft_model::page_at(cos, page) else { return false };
-    let Some(annots) = p.dict.get(b"Annots").map(|a| cos.resolve(a)) else { return false };
+fn page_has_annotations(cos: &pdfcraft_cos::Document, page: &pdfcraft_model::Page) -> bool {
+    let Some(annots) = page.dict.get(b"Annots").map(|a| cos.resolve(a)) else { return false };
     matches!(&*annots, Object::Array(a) if !a.is_empty())
 }
 
-/// Collect every XObject `ObjRef` reachable from `page`'s `/Resources/XObject` (recursing into
-/// Form XObjects with cycle protection and a depth limit) so shared images referenced inside
-/// nested Forms on unselected pages are detected.
-fn collect_page_xobject_refs(cos: &pdfcraft_cos::Document, page: usize, out: &mut std::collections::HashSet<ObjRef>) {
-    let Some(p) = pdfcraft_model::page_at(cos, page) else { return };
-    let Some(res) = p.dict.get(b"Resources").map(|r| cos.resolve(r)) else { return };
-    let Some(res_dict) = res.as_dict() else { return };
-    let mut visited_forms = std::collections::HashSet::new();
-    collect_xobjects_in_resources(cos, res_dict, 0, &mut visited_forms, out);
-}
-
-fn collect_xobjects_in_resources(
+/// Collect every XObject `ObjRef` reachable inside a drawn Form XObject (with cycle protection
+/// and a depth limit) so images drawn through nested Forms are accounted for without false
+/// positives on unused entries in shared `/Resources` dictionaries.
+fn collect_form_xobject_refs(
     cos: &pdfcraft_cos::Document,
-    res_dict: &pdfcraft_cos::Dict,
+    form_ref: ObjRef,
     depth: usize,
     visited_forms: &mut std::collections::HashSet<ObjRef>,
     out: &mut std::collections::HashSet<ObjRef>,
 ) {
-    if depth >= 16 {
+    if depth >= 16 || !visited_forms.insert(form_ref) {
         return;
     }
+    let target = cos.get(form_ref);
+    let Object::Stream(s) = &*target else { return };
+    if s.dict.name(b"Subtype") != Some(b"Form") {
+        return;
+    }
+    let Some(res) = s.dict.get(b"Resources").map(|r| cos.resolve(r)) else { return };
+    let Some(res_dict) = res.as_dict() else { return };
     let Some(xobjs) = res_dict.get(b"XObject").map(|x| cos.resolve(x)) else { return };
     let Some(xdict) = xobjs.as_dict() else { return };
     for (_, val) in xdict.iter() {
         if let Object::Ref(r) = val {
             out.insert(*r);
-            let target = cos.get(*r);
-            if let Object::Stream(s) = &*target
-                && s.dict.name(b"Subtype") == Some(b"Form")
-                && visited_forms.insert(*r)
-                && let Some(sub_res) = s.dict.get(b"Resources").map(|rr| cos.resolve(rr))
-                && let Some(sub_dict) = sub_res.as_dict()
-            {
-                collect_xobjects_in_resources(cos, sub_dict, depth + 1, visited_forms, out);
-            }
+            collect_form_xobject_refs(cos, *r, depth + 1, visited_forms, out);
         }
     }
 }

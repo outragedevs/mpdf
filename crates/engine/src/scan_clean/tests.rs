@@ -716,6 +716,21 @@ fn deskew_leaves_straight_blank_ocr_shared_striped_and_masked_images_untouched()
     assert_eq!(report.images, 0);
     assert!(report.skipped.first().is_some_and(|k| k.reason.contains("form fields, links or annotations")), "{report:?}");
 
+    // Image reused as a <10% thumbnail on another page: refused even when deskewing all pages.
+    let thumb_reuse = Pdf::new()
+        .obj("<< /Type /Catalog /Pages 2 0 R >>")
+        .obj("<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>")
+        .obj(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {W} {H}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>"))
+        .stream(&format!("/Type /XObject /Subtype /Image /Width {W} /Height {H} /ColorSpace /DeviceGray /BitsPerComponent 8"), &tilted)
+        .stream("", format!("q {W} 0 0 {H} 0 0 cm /Im0 Do Q"))
+        .obj(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {W} {H}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 7 0 R >>"))
+        .stream("", "q 40 0 0 50 10 10 cm /Im0 Do Q")
+        .build();
+    let (mut s, id) = open(thumb_reuse);
+    let report = s.enhance_scanned_pages(id, &[], ScanCleanSettings::deskew_only()).unwrap();
+    assert_eq!(report.images, 0);
+    assert!(report.skipped.first().is_some_and(|k| k.reason.contains("reused elsewhere")), "{report:?}");
+
     // Soft-masked and explicit-masked images: refused in both deskew-only and combined modes.
     for (mask_key, expected_word) in [("/SMask 5 0 R", "soft mask"), ("/Mask 5 0 R", "image mask")] {
         let masked_pdf = Pdf::new()
