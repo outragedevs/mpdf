@@ -14250,3 +14250,54 @@ fn fill_sign_comb_text_end_to_end() {
     let conflict = err(&mut a, "comment_edit", json!({"doc": doc, "page": 1, "index": 1, "comb_pitch": 16.0, "rect": [60, 120, 160, 140]}));
     assert!(conflict.to_string().contains("comb_pitch"), "{conflict}");
 }
+
+#[test]
+fn fill_sign_detect_comb_and_auto_snap_end_to_end() {
+    let dir = workdir("fill-sign-comb-snap");
+    // Build a synthetic scanned form image (600 × 800 at 72 dpi = 600 × 800 pt) with a 6-cell
+    // printed comb row: view x in [80, 170] (pitch 15 pt), view y in [180, 200].
+    let (w, h) = (600u32, 800u32);
+    let mut gray = vec![245u8; (w * h) as usize];
+    for x in 80..=170usize {
+        gray[180 * w as usize + x] = 20;
+        gray[200 * w as usize + x] = 20;
+    }
+    for k in 0..=6usize {
+        let x = 80 + k * 15;
+        for y in 180..=200usize {
+            gray[y * w as usize + x] = 20;
+        }
+    }
+    let img = craft_image_codecs::Image::from_u8(w, h, craft_image_codecs::ChannelLayout::Gray, gray).unwrap();
+    std::fs::write(dir.join("boxes.png"), craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &Default::default()).unwrap()).unwrap();
+
+    let mut a = auto(&dir);
+    let doc = ok(&mut a, "doc_create", json!({"from": "images", "paths": ["boxes.png"], "dpi": 72}))["doc"].as_u64().unwrap();
+
+    // 1. Read-only detector finds the 6-cell row when clicked inside cell 1 (view coords [102, 190]).
+    let det = ok(&mut a, "fill_sign_detect_comb", json!({"doc": doc, "page": 1, "at": [102, 190]}));
+    assert_eq!(det["found"], json!(true), "{det}");
+    assert_eq!(det["total_cells"], json!(6), "{det}");
+    assert_eq!(det["cells_from_click"], json!(5), "{det}");
+    let pitch = det["comb_pitch"].as_f64().unwrap();
+    assert!((pitch - 15.0).abs() <= 0.6, "detected pitch {pitch} ({det})");
+    let snapped_x = det["at"][0].as_f64().unwrap();
+    assert!((snapped_x - 95.0).abs() <= 1.2, "snapped x {snapped_x} ({det})");
+
+    // 2. Clicking blank paper far below returns found: false.
+    let miss = ok(&mut a, "fill_sign_detect_comb", json!({"doc": doc, "page": 1, "at": [300, 500]}));
+    assert_eq!(miss["found"], json!(false), "{miss}");
+
+    // 3. fill_sign_add with auto_snap: true snaps position, comb_pitch and font_size automatically.
+    let added =
+        ok(&mut a, "fill_sign_add", json!({"doc": doc, "page": 1, "type": "comb_text", "at": [102, 190], "text": "12345", "auto_snap": true}));
+    assert_eq!(added["snapped"], json!(true), "{added}");
+    let list = ok(&mut a, "comment_list", json!({"doc": doc}));
+    let c = &list["comments"][0];
+    let cp = c["comb_pitch"].as_f64().unwrap();
+    assert!((cp - 15.0).abs() <= 0.6, "snapped comb_pitch {cp} ({list})");
+
+    // 4. auto_snap is refused for non-comb types.
+    let bad = err(&mut a, "fill_sign_add", json!({"doc": doc, "page": 1, "type": "text", "at": [100, 190], "text": "hi", "auto_snap": true}));
+    assert!(bad.to_string().contains("auto_snap"), "{bad}");
+}

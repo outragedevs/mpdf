@@ -564,11 +564,16 @@ impl Automation {
         let border_shape = border_shape(a)?;
         use pdfcraft_engine::FillMark;
         let page = self.page(a)?;
+        let doc_id = self.doc(a)?.id;
         let info = self.doc(a)?.info.pages[page].clone();
         let [x, y] = a.need::<2>("at", "Fill & Sign")?;
-        let at = to_user(&info, x, y);
+        let mut at = to_user(&info, x, y);
         let author = a.opt_str("author")?.unwrap_or(DEFAULT_AUTHOR).to_string();
         let kind = a.str("type")?;
+        let auto_snap = a.opt_bool("auto_snap")?.unwrap_or(false);
+        if auto_snap && kind != "comb_text" {
+            return Err(ToolError::InvalidArgs("auto_snap is only for type comb_text".into()));
+        }
         let scan = a.opt_bool("scan")?.unwrap_or(false);
         let sensitivity = a.opt_int("sensitivity")?;
         if (scan || sensitivity.is_some()) && a.opt_str("path")?.is_none() {
@@ -586,7 +591,7 @@ impl Automation {
         if requested_size.is_some() && !is_text_like {
             return Err(ToolError::InvalidArgs("font_size is only for type text, comb_text or date".into()));
         }
-        let size = requested_size.unwrap_or(10.0);
+        let mut size = requested_size.unwrap_or(10.0);
         if !(4.0..=300.0).contains(&size) {
             return Err(ToolError::InvalidArgs("font_size must be 4–300 pt".into()));
         }
@@ -594,13 +599,28 @@ impl Automation {
         if requested_pitch.is_some() && !matches!(kind, "text" | "comb_text") {
             return Err(ToolError::InvalidArgs("comb_pitch is only for type text or comb_text".into()));
         }
-        let comb_pitch = match requested_pitch {
+        let mut comb_pitch = match requested_pitch {
             Some(p) => Some(pdfcraft_engine::valid_comb_pitch(p).ok_or_else(|| {
                 ToolError::InvalidArgs(format!("comb_pitch must be {}–{} pt", pdfcraft_engine::MIN_COMB_PITCH, pdfcraft_engine::MAX_COMB_PITCH))
             })?),
             None if kind == "comb_text" => Some(pdfcraft_engine::DEFAULT_COMB_PITCH),
             None => None,
         };
+        let mut snapped = None;
+        if auto_snap {
+            if let Some(snap) = self.session.detect_comb_at(doc_id, page, at).map_err(failed)? {
+                at = snap.at;
+                if requested_pitch.is_none() {
+                    comb_pitch = Some(snap.comb_pitch);
+                }
+                if requested_size.is_none() {
+                    size = snap.font_size;
+                }
+                snapped = Some(true);
+            } else {
+                snapped = Some(false);
+            }
+        }
         let requested_border = a.opt_num("border")?;
         if requested_border.is_some() && !is_text_like {
             return Err(ToolError::InvalidArgs("border is only for type text, comb_text or date".into()));
@@ -712,7 +732,36 @@ impl Automation {
             style.border_shape = border_shape.unwrap_or_default();
             style.comb_pitch = comb_pitch;
         }
-        self.apply(a, Edit::AddAnnotation(NewAnnotation { page, shape, style, contents, author }))
+        let mut out = self.apply(a, Edit::AddAnnotation(NewAnnotation { page, shape, style, contents, author }))?;
+        if let Some(s) = snapped {
+            out["snapped"] = json!(s);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn fill_sign_detect_comb(&self, a: &Args) -> Result<Value> {
+        let page = self.page(a)?;
+        let doc = self.doc(a)?;
+        let doc_id = doc.id;
+        let info = doc.info.pages[page].clone();
+        let [x, y] = a.need::<2>("at", "comb detection")?;
+        let at_user = to_user(&info, x, y);
+        match self.session.detect_comb_at(doc_id, page, at_user).map_err(failed)? {
+            Some(snap) => {
+                let v = info.user_to_view(snap.at[0] as f32, snap.at[1] as f32);
+                let round2 = |n: f64| (n * 100.0).round() / 100.0;
+                Ok(json!({
+                    "found": true,
+                    "at": [round2(f64::from(v[0])), round2(f64::from(v[1]))],
+                    "comb_pitch": snap.comb_pitch,
+                    "font_size": snap.font_size,
+                    "box_height": snap.box_height,
+                    "cells_from_click": snap.cells_from_click,
+                    "total_cells": snap.total_cells,
+                }))
+            }
+            None => Ok(json!({ "found": false })),
+        }
     }
 
     pub(crate) fn comment_reply(&mut self, a: &Args) -> Result<Value> {

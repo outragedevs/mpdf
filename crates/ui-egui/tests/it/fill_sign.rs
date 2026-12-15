@@ -2963,3 +2963,30 @@ fn fill_sign_comb_box_spacing_button_keeps_open_draft_and_high_pitch() {
     fill_input(&mut h, [egui::Event::Text("CD".into())]);
     assert_eq!(h.state().views[0].fill_text.as_ref().map(|t| t.text.as_str()), Some("AB12CD"));
 }
+
+#[test]
+fn fill_sign_comb_text_auto_snaps_to_printed_boxes_on_click() {
+    // Build a synthetic scanned form image (300 × 400 at 72 dpi = 300 × 400 pt) with a 5-box row
+    // at view x = 100..180 (pitch 16 pt), view y = 140..160 (user y = 240..260).
+    let img = image::GrayImage::from_fn(300, 400, |x, y| {
+        let on_h = (100..=180).contains(&x) && (y == 140 || y == 160);
+        let on_v = (140..=160).contains(&y) && (100..=180).contains(&x) && (x - 100).is_multiple_of(16);
+        image::Luma([if on_h || on_v { 20 } else { 248 }])
+    });
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let pdf = pdfcraft_engine::Session::new().create_from_images(&[("boxes.png".into(), png)]).unwrap();
+    let mut h = harness_bytes(&pdf);
+    assert!(h.state_mut().execute("sign.fill.comb_text"));
+    // Click slightly off-center inside cell 0 (user x = 110, user y = 250 -> view x = 110, y = 150).
+    click(&mut h, 110.0, 250.0);
+    let tb = h.state().views[0].fill_text.clone().expect("comb draft should open");
+    let snapped_pitch = tb.comb_pitch.expect("comb pitch");
+    assert!((snapped_pitch - 16.0).abs() <= 0.6, "expected auto-snapped pitch ~16 pt, got {snapped_pitch}");
+    assert!((tb.at[0] - 100.0).abs() <= 1.2, "expected left edge snapped to x=100, got {:?}", tb.at);
+    // Clicking blank space elsewhere falls back to the remembered default pitch without false snap.
+    fill_key(&mut h, egui::Key::Escape);
+    click(&mut h, 110.0, 320.0);
+    let fallback = h.state().views[0].fill_text.as_ref().and_then(|t| t.comb_pitch).unwrap();
+    assert!((fallback - pdfcraft_engine::DEFAULT_COMB_PITCH).abs() < 1e-4, "blank area should keep default pitch, got {fallback}");
+}

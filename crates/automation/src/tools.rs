@@ -1519,6 +1519,7 @@ pub fn tools() -> Vec<ToolDef> {
                 "text": { "type": "string", "minLength": 1 },
                 "font_size": { "type": "number", "minimum": 4, "maximum": 300, "description": "For type text, comb_text or date (default 10 pt)." },
                 "comb_pitch": { "type": "number", "minimum": 4, "maximum": 120, "description": "For type comb_text (default 14.2 pt ≈ 5 mm) or text: cell width in points for placing each character centred in its own box." },
+                "auto_snap": { "type": "boolean", "description": "For type comb_text: detect a printed character-box row around `at` and snap position, comb_pitch (unless given) and font_size (unless given) to the detected boxes (default false)." },
                 "color": color(),
                 "border": { "type": "number", "minimum": 0, "maximum": 12, "description": "For type text or date: a border around it in points, in the text's colour (default 0, none)." },
                 "border_color": { "type": "string", "description": "With border: its own colour, #RRGGBB or a colour name." },
@@ -1531,6 +1532,20 @@ pub fn tools() -> Vec<ToolDef> {
                 "author": { "type": "string" },
             }),
             &["doc", "page", "type", "at"],
+        )),
+        t(
+            "fill_sign_detect_comb",
+            "Detect character boxes around a point",
+            "Inspect a small local strip around `at` [x, y] (points from top-left of `page`) to detect a printed row of character boxes (closed `[ ][ ][ ]` or open-top `|_|_|_|` combs, vector or scanned). Returns `{found: true, at, comb_pitch, font_size, box_height, cells_from_click, total_cells}` when a regular box row is found with high confidence, or `{found: false}` otherwise. Read-only.",
+        )
+        .ro()
+        .with(schema(
+            json!({
+                "doc": doc(),
+                "page": { "type": "integer", "minimum": 1 },
+                "at": point(),
+            }),
+            &["doc", "page", "at"],
         )),
         t("fill_sign_date_format", "Date format for Fill & Sign", "Preferences ▸ Date format: the pattern Fill & Sign dates use (default m/d/yyyy). Set it with `format` (Acrobat date codes yyyy yy mmmm mmm mm m dddd ddd dd d, other runs of y, m or d are refused; H h M s t are time letters and need \\ before them; \\ shows the next character as is), or read it. `language` sets the language of month and weekday names (a code from `languages`, or `auto` to follow the app's interface language; English headless). Returns the format, the language, today in them, `unwritable` (characters of today's date that Fill & Sign can't write into a PDF yet, Western European only; fill_sign_add refuses such a date), the ready-made presets and the languages.")
             .with(schema(json!({ "format": { "type": "string", "minLength": 1, "maxLength": 64 }, "language": { "type": "string" } }), &[])),

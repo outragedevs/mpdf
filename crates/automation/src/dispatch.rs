@@ -839,6 +839,7 @@ impl Automation {
             "doc_remove_hidden" => self.doc_remove_hidden(&a)?,
             "doc_audit_redactions" => self.doc_audit_redactions(&a)?,
             "fill_sign_add" => self.fill_sign_add(&a)?,
+            "fill_sign_detect_comb" => self.fill_sign_detect_comb(&a)?,
             "fill_sign_date_format" => self.fill_sign_date_format(&a)?,
             "comment_list" => self.comment_list(&a)?,
             "comment_add" => self.comment_add(&a)?,

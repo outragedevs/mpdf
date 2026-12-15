@@ -529,7 +529,7 @@ pub(crate) struct PageInput<'a> {
 
 /// Preview and clicks with a Fill & Sign tool on one page.
 pub(crate) fn page_input(cx: PageToolContext<'_>, input: PageInput<'_>, free: bool, view: &mut DocView) -> Option<FillAction> {
-    let PageToolContext { ui, resp, xf, ptr, page, info, .. } = cx;
+    let PageToolContext { ui, resp, xf, ptr, page, doc, info, .. } = cx;
     let PageInput { tool, text_size, text_color, text_border, comb_pitch, signature, initials, preview, author, date_text } = input;
     let pointer = ptr.within(xf.rect)?;
     let p = info.pages.get(page)?;
@@ -596,18 +596,22 @@ pub(crate) fn page_input(cx: PageToolContext<'_>, input: PageInput<'_>, free: bo
             }) {
                 return None;
             }
-            let (box_at, box_pitch) = if tool == FillTool::CombText {
-                let (_, box_h) = pdfcraft_engine::comb_box_size("A", text_size, pitch, 0.0);
-                // Place cell 1 centred on the clicked point.
-                (pdfcraft_engine::displayed_offset(rotation, at, -pitch * 0.5, box_h * 0.5), Some(pitch))
+            let (box_at, box_size, box_pitch) = if tool == FillTool::CombText {
+                if let Some(snap) = doc.detect_comb_at(page, at) {
+                    (snap.at, snap.font_size, Some(snap.comb_pitch))
+                } else {
+                    let (_, box_h) = pdfcraft_engine::comb_box_size("A", text_size, pitch, 0.0);
+                    // Place cell 1 centred on the clicked point.
+                    (pdfcraft_engine::displayed_offset(rotation, at, -pitch * 0.5, box_h * 0.5), text_size, Some(pitch))
+                }
             } else {
-                (top, None)
+                (top, text_size, None)
             };
             let open = view.fill_text.replace(TypeBox {
                 page,
                 at: box_at,
                 text: String::new(),
-                size: text_size,
+                size: box_size,
                 color: text_color,
                 border: if box_pitch.is_some() { TextBorder::NONE } else { text_border },
                 comb_pitch: box_pitch,
