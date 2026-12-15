@@ -607,15 +607,16 @@ impl Automation {
             None => None,
         };
         let mut snapped = None;
+        let mut snap_hit = None;
         if auto_snap {
             if let Some(snap) = self.session.detect_comb_at(doc_id, page, at).map_err(failed)? {
-                at = snap.at;
                 if requested_pitch.is_none() {
                     comb_pitch = Some(snap.comb_pitch);
                 }
                 if requested_size.is_none() {
                     size = snap.font_size;
                 }
+                snap_hit = Some(snap);
                 snapped = Some(true);
             } else {
                 snapped = Some(false);
@@ -639,6 +640,9 @@ impl Automation {
         // Without a border an oval or a circle would grow the box around nothing drawn.
         if border_shape.is_some_and(|s| s != BorderShape::Rectangle) && border <= 0.0 {
             return Err(ToolError::InvalidArgs("border_shape needs a border".into()));
+        }
+        if let (Some(snap), Some(pitch)) = (snap_hit, comb_pitch) {
+            at = snap.anchor_for(i64::from(info.rotation), size, pitch, border);
         }
         if let Some(path) = a.opt_str("path")? {
             if !matches!(kind, "signature" | "initials") || a.opt_str("text")?.is_some() {

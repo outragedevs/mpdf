@@ -199,3 +199,66 @@ fn detects_vector_comb_boxes_on_upright_rotated_and_user_unit_pages() {
         assert!((snap.at[0] - expected_x).abs() <= 1.2, "rot {rotation} uu {user_unit:?}: at {:?}", snap.at);
     }
 }
+
+#[test]
+fn rejects_irregular_interior_wall_handles_underline_above_open_comb_and_out_of_range_user_unit() {
+    // 1. Irregular row: 10 pt (20 px) pitch with an extra interior divider splitting cell 1 in half.
+    //    Must NOT skip the extra wall to claim a regular 10 pt grid!
+    let (w, h) = (320u32, 120u32);
+    let mut irreg = blank_rgba(w, h, 255);
+    draw_hline(&mut irreg, w, h, 40, 140, 40, 20);
+    draw_hline(&mut irreg, w, h, 40, 140, 68, 20);
+    for x in [40usize, 60, 70, 80, 100, 120, 140] {
+        draw_vline(&mut irreg, w, h, x, 40, 68, 20);
+    }
+    assert_eq!(detect_comb_in_rgba(&irreg, w, h, 64.0, 54.0, 2.0), None, "extra wall inside clicked cell must reject");
+    assert_eq!(detect_comb_in_rgba(&irreg, w, h, 90.0, 54.0, 2.0), None, "extra wall inside matched span must reject");
+
+    // 2. Open-top comb `|_|_|_|_|_|` with an unrelated label underline 18 pt (36 px) above its baseline.
+    //    Closed-box detection fails on that pair, so it must fall back to open-top comb detection!
+    let mut open_with_label = blank_rgba(320, 120, 255);
+    let (x0, base_y, pitch, tick_h) = (40usize, 82usize, 28usize, 14usize);
+    draw_hline(&mut open_with_label, 320, 120, 30, 260, base_y - 36, 20); // unrelated label line above
+    draw_hline(&mut open_with_label, 320, 120, x0, x0 + 5 * pitch, base_y, 20);
+    for k in 0..=5 {
+        draw_vline(&mut open_with_label, 320, 120, x0 + k * pitch, base_y - tick_h, base_y, 20);
+    }
+    let snap = detect_comb_in_rgba(&open_with_label, 320, 120, (x0 + pitch + 8) as f64, (base_y - 8) as f64, 2.0)
+        .expect("open-top comb below a label underline should still snap");
+    assert_eq!(snap.total_cells, 5);
+    assert!((snap.pitch_px - 28.0).abs() <= 0.8);
+
+    // 3. /UserUnit 4 page where 12 view-pt boxes are only 3 user-space units (< MIN_COMB_PITCH = 4):
+    //    must return None instead of clamping to 4.
+    let mut small_u = String::from("0.2 w 0 G 20 120 15 5 re S ");
+    for k in 1..5 {
+        let x = 20 + k * 3;
+        small_u.push_str(&format!("{x} 120 m {x} 125 l S "));
+    }
+    let pdf = Pdf::new()
+        .obj("<< /Type /Catalog /Pages 2 0 R >>")
+        .obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+        .obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /UserUnit 4 /Contents 4 0 R >>")
+        .stream("", &small_u)
+        .build();
+    let mut s = Session::new();
+    let id = s.open("uu4.pdf", None, Arc::new(pdf), None).unwrap();
+    assert_eq!(s.detect_comb_at(id, 0, [21.5, 122.5]).unwrap(), None, "pitch below MIN_COMB_PITCH must not clamp");
+
+    // 4. anchor_for adjusts cleanly for non-zero border and custom font size.
+    let sample = CombSnap {
+        at: [100.0, 520.0],
+        cell_top_left: [100.0, 520.0],
+        comb_pitch: 15.0,
+        font_size: 12.0,
+        box_height: 20.0,
+        cells_from_click: 5,
+        total_cells: 5,
+    };
+    let anchor = sample.anchor_for(0, 14.0, 15.0, 2.0);
+    // Border 2 shifts outer left edge left by 2 so inner cell 0 left wall stays at 100.
+    assert!((anchor[0] - 98.0).abs() < 1e-6, "anchor={anchor:?}");
+    let rect = crate::comb_box_at(0, anchor, "A", 14.0, 15.0, 2.0).unwrap();
+    let mid_y = (rect[1] + rect[3]) * 0.5;
+    assert!((mid_y - 510.0).abs() < 1e-6, "box should stay vertically centred around 510, got {mid_y} ({rect:?})");
+}

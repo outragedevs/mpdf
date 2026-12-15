@@ -220,6 +220,22 @@ impl FillTool {
     }
 }
 
+/// Background click-to-snap box detection attached to an open `CombText` draft so clicking a
+/// scanned page never blocks the UI thread while rendering the local detection strip.
+pub(crate) struct CombSnapRun {
+    pub page: usize,
+    pub initial_at: [f64; 2],
+    pub initial_size: f64,
+    pub initial_pitch: f64,
+    pub generation: u64,
+    pub state: CombSnapState,
+}
+
+pub(crate) enum CombSnapState {
+    Pending(pdfcraft_engine::CombSnapJob),
+    Running(std::sync::Arc<std::sync::Mutex<Option<Option<pdfcraft_engine::CombSnap>>>>),
+}
+
 /// Text being typed onto a page: (page, top-left in user space, text, focus requested).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypeBox {
@@ -597,14 +613,21 @@ pub(crate) fn page_input(cx: PageToolContext<'_>, input: PageInput<'_>, free: bo
                 return None;
             }
             let (box_at, box_size, box_pitch) = if tool == FillTool::CombText {
-                if let Some(snap) = doc.detect_comb_at(page, at) {
-                    (snap.at, snap.font_size, Some(snap.comb_pitch))
-                } else {
-                    let (_, box_h) = pdfcraft_engine::comb_box_size("A", text_size, pitch, 0.0);
-                    // Place cell 1 centred on the clicked point.
-                    (pdfcraft_engine::displayed_offset(rotation, at, -pitch * 0.5, box_h * 0.5), text_size, Some(pitch))
-                }
+                let (_, box_h) = pdfcraft_engine::comb_box_size("A", text_size, pitch, 0.0);
+                // Place cell 1 centred on the clicked point immediately (0 ms UI lag); queue a
+                // background job to snap to printed boxes without blocking the UI thread.
+                let initial_at = pdfcraft_engine::displayed_offset(rotation, at, -pitch * 0.5, box_h * 0.5);
+                view.comb_snap = doc.comb_snap_job(page, at).map(|job| CombSnapRun {
+                    page,
+                    initial_at,
+                    initial_size: text_size,
+                    initial_pitch: pitch,
+                    generation: doc.edit_generation(),
+                    state: CombSnapState::Pending(job),
+                });
+                (initial_at, text_size, Some(pitch))
             } else {
+                view.comb_snap = None;
                 (top, text_size, None)
             };
             let open = view.fill_text.replace(TypeBox {

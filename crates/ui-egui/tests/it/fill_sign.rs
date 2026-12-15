@@ -2977,6 +2977,7 @@ fn fill_sign_comb_text_auto_snaps_to_printed_boxes_on_click() {
     img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
     let pdf = pdfcraft_engine::Session::new().create_from_images(&[("boxes.png".into(), png)]).unwrap();
     let mut h = harness_bytes(&pdf);
+    h.state_mut().run_inline = true;
     assert!(h.state_mut().execute("sign.fill.comb_text"));
     // Click slightly off-center inside cell 0 (user x = 110, user y = 250 -> view x = 110, y = 150).
     click(&mut h, 110.0, 250.0);
@@ -2984,8 +2985,25 @@ fn fill_sign_comb_text_auto_snaps_to_printed_boxes_on_click() {
     let snapped_pitch = tb.comb_pitch.expect("comb pitch");
     assert!((snapped_pitch - 16.0).abs() <= 0.6, "expected auto-snapped pitch ~16 pt, got {snapped_pitch}");
     assert!((tb.at[0] - 100.0).abs() <= 1.2, "expected left edge snapped to x=100, got {:?}", tb.at);
+
+    // Background worker mode (`run_inline = false`) also snaps without blocking the UI thread.
+    fill_key(&mut h, egui::Key::Escape);
+    h.state_mut().run_inline = false;
+    click(&mut h, 126.0, 250.0);
+    for _ in 0..80 {
+        if h.state().views[0].fill_text.as_ref().and_then(|t| t.comb_pitch).is_some_and(|p| (p - 16.0).abs() <= 0.6) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.run_steps(2);
+    }
+    let async_tb = h.state().views[0].fill_text.clone().expect("async comb draft should stay open");
+    assert!((async_tb.comb_pitch.unwrap() - 16.0).abs() <= 0.6, "async snap pitch {:?}", async_tb.comb_pitch);
+    assert!((async_tb.at[0] - 116.0).abs() <= 1.2, "async snap cell 1 left wall {:?}", async_tb.at);
+
     // Clicking blank space elsewhere falls back to the remembered default pitch without false snap.
     fill_key(&mut h, egui::Key::Escape);
+    h.state_mut().run_inline = true;
     click(&mut h, 110.0, 320.0);
     let fallback = h.state().views[0].fill_text.as_ref().and_then(|t| t.comb_pitch).unwrap();
     assert!((fallback - pdfcraft_engine::DEFAULT_COMB_PITCH).abs() < 1e-4, "blank area should keep default pitch, got {fallback}");

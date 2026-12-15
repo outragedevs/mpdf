@@ -157,7 +157,7 @@ pub use pdfcraft_xfdf::{Outline as CommentOutline, comment_count, comment_outlin
 
 use bookmarks::outline_rows;
 pub use bookmarks::{BookmarkPage, BookmarkRow};
-pub use comb_snap::CombSnap;
+pub use comb_snap::{CombSnap, CombSnapJob};
 use comments::comment_list;
 pub use comments::{SummarySort, comment_kind, comment_summary, comment_type_name};
 #[cfg(test)]

@@ -14297,6 +14297,21 @@ fn fill_sign_detect_comb_and_auto_snap_end_to_end() {
     let cp = c["comb_pitch"].as_f64().unwrap();
     assert!((cp - 15.0).abs() <= 0.6, "snapped comb_pitch {cp} ({list})");
 
+    // 3b. auto_snap with explicit font_size and border keeps inner cell 0 aligned to the wall and
+    //     vertically centred in the detected 20 pt box (view y 180..200 -> centre 190).
+    let bordered = ok(
+        &mut a,
+        "fill_sign_add",
+        json!({"doc": doc, "page": 1, "type": "comb_text", "at": [102, 190], "text": "AB", "font_size": 14, "border": 2.0, "auto_snap": true}),
+    );
+    assert_eq!(bordered["snapped"], json!(true), "{bordered}");
+    let list_b = ok(&mut a, "comment_list", json!({"doc": doc}));
+    let ab = list_b["comments"].as_array().unwrap().iter().find(|c| c["contents"] == "AB").expect("AB comment");
+    let rect = ab["rect"].as_array().unwrap();
+    let (rx0, ry0, ry1) = (rect[0].as_f64().unwrap(), rect[1].as_f64().unwrap(), rect[3].as_f64().unwrap());
+    assert!((rx0 - 93.0).abs() <= 1.2, "outer left edge should be wall (95) - border (2) = 93, got {rx0} ({rect:?})");
+    assert!(((ry0 + ry1) * 0.5 - 190.0).abs() <= 1.2, "bordered box should remain centred at view y=190 ({rect:?})");
+
     // 4. auto_snap is refused for non-comb types.
     let bad = err(&mut a, "fill_sign_add", json!({"doc": doc, "page": 1, "type": "text", "at": [100, 190], "text": "hi", "auto_snap": true}));
     assert!(bad.to_string().contains("auto_snap"), "{bad}");

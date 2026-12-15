@@ -9,8 +9,10 @@
 //! barcodes, blank paper), it returns `None` so the caller falls back cleanly to the user's
 //! remembered spacing.
 
-use pdfcraft_annot::{MAX_COMB_PITCH, MIN_COMB_PITCH, comb_box_size, valid_comb_pitch};
-use pdfcraft_render::{PageRenderer, ReadingColors, RenderConfig, RenderRequest, Tile};
+use std::sync::Arc;
+
+use pdfcraft_annot::{comb_box_size, valid_comb_pitch};
+use pdfcraft_render::{PageInfo, PageRenderer, ReadingColors, RenderConfig, RenderRequest, Tile};
 
 use crate::{DocId, Document, EditError, Session, guard};
 
@@ -47,8 +49,11 @@ const MAX_SNAP_FONT_PT: f64 = 24.0;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CombSnap {
     /// Displayed top-left anchor of the clicked cell (in PDF user space, ready for `TypeBox::at`
-    /// and `comb_box_at`).
+    /// and `comb_box_at` with `font_size` and zero border).
     pub at: [f64; 2],
+    /// Exact displayed top-left corner of the printed cell itself (in PDF user space), used by
+    /// [`Self::anchor_for`] to re-centre when a caller overrides `font_size` or adds a `border`.
+    pub cell_top_left: [f64; 2],
     /// Detected horizontal spacing between neighbouring box walls (in PDF user-space points).
     pub comb_pitch: f64,
     /// Suggested font size (in PDF user-space points) fitting comfortably inside the box.
@@ -59,6 +64,35 @@ pub struct CombSnap {
     pub cells_from_click: usize,
     /// Total consecutive boxes detected in the row.
     pub total_cells: usize,
+}
+
+impl CombSnap {
+    /// Displayed top-left anchor (in PDF user space) for placing a comb annotation with the final
+    /// `font_size`, `comb_pitch` and `border` on a page rotated by `rotation` (`/Rotate`), keeping
+    /// cell 0's inner left edge aligned with the detected wall and vertically centred in the box.
+    pub fn anchor_for(&self, rotation: i64, font_size: f64, comb_pitch: f64, border: f64) -> [f64; 2] {
+        let bw = border.max(0.0);
+        let (_, dh) = comb_box_size("A", font_size, comb_pitch, bw);
+        crate::displayed_offset(rotation, self.cell_top_left, -bw, (dh - self.box_height) * 0.5)
+    }
+}
+
+/// Self-contained inputs for detecting a character-box row on a background worker thread without
+/// blocking the UI thread.
+pub struct CombSnapJob {
+    bytes: Arc<Vec<u8>>,
+    config: RenderConfig,
+    info: PageInfo,
+    page: usize,
+    at_user: [f64; 2],
+}
+
+impl CombSnapJob {
+    /// Render the local strip and detect a character-box row. Panic-safe (`guard`), returning
+    /// `None` if no regular box row is found or rendering fails.
+    pub fn run(self) -> Option<CombSnap> {
+        guard(move || detect_comb_job(self)).ok().flatten()
+    }
 }
 
 /// Raw detection result in strip pixel coordinates (independent of PDF coordinate transforms).
@@ -88,10 +122,10 @@ impl Session {
 }
 
 impl Document {
-    /// Detect a regular character-box row around `at_user` (PDF user space) on `page` (0-based)
-    /// by rendering a small local strip around the click point.
-    pub fn detect_comb_at(&self, page: usize, at_user: [f64; 2]) -> Option<CombSnap> {
-        let info = self.info.pages.get(page)?;
+    /// Prepare a self-contained [`CombSnapJob`] for `page` (0-based) around `at_user` (PDF user
+    /// space) that can run on a background worker thread.
+    pub fn comb_snap_job(&self, page: usize, at_user: [f64; 2]) -> Option<CombSnapJob> {
+        let info = self.info.pages.get(page)?.clone();
         if !at_user[0].is_finite() || !at_user[1].is_finite() || info.width <= 1.0 || info.height <= 1.0 {
             return None;
         }
@@ -99,81 +133,95 @@ impl Document {
         if !vx.is_finite() || !vy.is_finite() || vx < 0.0 || vy < 0.0 || vx > info.width || vy > info.height {
             return None;
         }
-
-        let x0 = (vx - HALF_WIDTH_PT).max(0.0);
-        let x1 = (vx + HALF_WIDTH_PT).min(info.width);
-        let y0 = (vy - HALF_HEIGHT_PT).max(0.0);
-        let y1 = (vy + HALF_HEIGHT_PT).min(info.height);
-        if x1 <= x0 + 8.0 || y1 <= y0 + 8.0 {
-            return None;
-        }
-
-        let raw_pixels = (x1 - x0) * (y1 - y0) * TARGET_SCALE * TARGET_SCALE;
-        let scale = if raw_pixels > MAX_STRIP_PIXELS { TARGET_SCALE * (MAX_STRIP_PIXELS / raw_pixels).sqrt() } else { TARGET_SCALE };
-        if !scale.is_finite() || scale < 0.5 {
-            return None;
-        }
-
-        let page_w_px = (info.width * scale).ceil().max(1.0);
-        let page_h_px = (info.height * scale).ceil().max(1.0);
-        let tx0 = (x0 * scale).floor().clamp(0.0, page_w_px - 1.0) as u32;
-        let ty0 = (y0 * scale).floor().clamp(0.0, page_h_px - 1.0) as u32;
-        let tx1 = (x1 * scale).ceil().clamp(tx0 as f32 + 1.0, page_w_px) as u32;
-        let ty1 = (y1 * scale).ceil().clamp(ty0 as f32 + 1.0, page_h_px) as u32;
-        let tile = Tile { x: tx0, y: ty0, w: tx1.saturating_sub(tx0), h: ty1.saturating_sub(ty0) };
-        if tile.w < 32 || tile.h < 16 {
-            return None;
-        }
-
         // Render with neutral reading colours so dark/sepia viewing modes don't invert box ink,
         // while keeping document password and OCG visibility from `self.config`.
         let config = RenderConfig { reading_colors: ReadingColors::default(), ..self.config.clone() };
-        let shot = PageRenderer::new(self.bytes.clone(), config).render(RenderRequest { page, scale, tile: Some(tile), ..Default::default() });
-        if shot.error.is_some() || shot.width == 0 || shot.height == 0 {
-            return None;
-        }
-
-        let click_x = f64::from(vx) * f64::from(scale) - f64::from(tx0);
-        let click_y = f64::from(vy) * f64::from(scale) - f64::from(ty0);
-        let snap = detect_comb_in_rgba(&shot.rgba, shot.width, shot.height, click_x, click_y, f64::from(scale))?;
-
-        let vx_left = (f64::from(tx0) + snap.left_px) / f64::from(scale);
-        let vy_top = (f64::from(ty0) + snap.top_px) / f64::from(scale);
-        let vy_bottom = (f64::from(ty0) + snap.bottom_px) / f64::from(scale);
-        let pitch_view = snap.pitch_px / f64::from(scale);
-        let box_h_view = (vy_bottom - vy_top).max(1.0);
-
-        // Convert pitch and box height into PDF user space using `view_to_user` so page `/Rotate`,
-        // `/CropBox` and `/UserUnit` are respected automatically.
-        let u0 = info.view_to_user(vx_left as f32, vy_top as f32);
-        let u_right = info.view_to_user((vx_left + pitch_view) as f32, vy_top as f32);
-        let u_bottom = info.view_to_user(vx_left as f32, (vy_top + box_h_view) as f32);
-        let pitch_user = f64::from(u_right[0] - u0[0]).hypot(f64::from(u_right[1] - u0[1]));
-        let box_h_user = f64::from(u_bottom[0] - u0[0]).hypot(f64::from(u_bottom[1] - u0[1]));
-        let pitch_rounded = (pitch_user * 100.0).round() / 100.0;
-        let comb_pitch = valid_comb_pitch(pitch_rounded.clamp(MIN_COMB_PITCH, MAX_COMB_PITCH))?;
-
-        let raw_size = (box_h_user / 1.35).min(box_h_user - 4.0).min(comb_pitch * 0.90).clamp(MIN_SNAP_FONT_PT, MAX_SNAP_FONT_PT);
-        let font_size = (raw_size * 2.0).round() / 2.0;
-
-        // Vertically centre the comb text box inside the detected printed box.
-        let (_, dh_user) = comb_box_size("A", font_size, comb_pitch, 0.0);
-        let dh_view = dh_user * (box_h_view / box_h_user.max(1e-6));
-        let vy_at = vy_top + ((box_h_view - dh_view) * 0.5).max(0.0);
-        let at_u = info.view_to_user(vx_left as f32, vy_at as f32);
-        if !at_u[0].is_finite() || !at_u[1].is_finite() {
-            return None;
-        }
-
-        Some(CombSnap {
-            at: [f64::from(at_u[0]), f64::from(at_u[1])],
-            comb_pitch,
-            font_size,
-            box_height: (box_h_user * 100.0).round() / 100.0,
-            cells_from_click: snap.cells_from_click,
-            total_cells: snap.total_cells,
-        })
+        Some(CombSnapJob { bytes: self.bytes.clone(), config, info, page, at_user })
     }
+
+    /// Detect a regular character-box row around `at_user` (PDF user space) on `page` (0-based)
+    /// by rendering a small local strip around the click point.
+    pub fn detect_comb_at(&self, page: usize, at_user: [f64; 2]) -> Option<CombSnap> {
+        self.comb_snap_job(page, at_user)?.run()
+    }
+}
+
+fn detect_comb_job(job: CombSnapJob) -> Option<CombSnap> {
+    let CombSnapJob { bytes, config, info, page, at_user } = job;
+    let [vx, vy] = info.user_to_view(at_user[0] as f32, at_user[1] as f32);
+
+    let x0 = (vx - HALF_WIDTH_PT).max(0.0);
+    let x1 = (vx + HALF_WIDTH_PT).min(info.width);
+    let y0 = (vy - HALF_HEIGHT_PT).max(0.0);
+    let y1 = (vy + HALF_HEIGHT_PT).min(info.height);
+    if x1 <= x0 + 8.0 || y1 <= y0 + 8.0 {
+        return None;
+    }
+
+    let raw_pixels = (x1 - x0) * (y1 - y0) * TARGET_SCALE * TARGET_SCALE;
+    let scale = if raw_pixels > MAX_STRIP_PIXELS { TARGET_SCALE * (MAX_STRIP_PIXELS / raw_pixels).sqrt() } else { TARGET_SCALE };
+    if !scale.is_finite() || scale < 0.5 {
+        return None;
+    }
+
+    let page_w_px = (info.width * scale).ceil().max(1.0);
+    let page_h_px = (info.height * scale).ceil().max(1.0);
+    let tx0 = (x0 * scale).floor().clamp(0.0, page_w_px - 1.0) as u32;
+    let ty0 = (y0 * scale).floor().clamp(0.0, page_h_px - 1.0) as u32;
+    let tx1 = (x1 * scale).ceil().clamp(tx0 as f32 + 1.0, page_w_px) as u32;
+    let ty1 = (y1 * scale).ceil().clamp(ty0 as f32 + 1.0, page_h_px) as u32;
+    let tile = Tile { x: tx0, y: ty0, w: tx1.saturating_sub(tx0), h: ty1.saturating_sub(ty0) };
+    if tile.w < 32 || tile.h < 16 {
+        return None;
+    }
+
+    let shot = PageRenderer::new(bytes, config).render(RenderRequest { page, scale, tile: Some(tile), ..Default::default() });
+    if shot.error.is_some() || shot.width == 0 || shot.height == 0 {
+        return None;
+    }
+
+    let click_x = f64::from(vx) * f64::from(scale) - f64::from(tx0);
+    let click_y = f64::from(vy) * f64::from(scale) - f64::from(ty0);
+    let snap = detect_comb_in_rgba(&shot.rgba, shot.width, shot.height, click_x, click_y, f64::from(scale))?;
+
+    let vx_left = (f64::from(tx0) + snap.left_px) / f64::from(scale);
+    let vy_top = (f64::from(ty0) + snap.top_px) / f64::from(scale);
+    let vy_bottom = (f64::from(ty0) + snap.bottom_px) / f64::from(scale);
+    let pitch_view = snap.pitch_px / f64::from(scale);
+    let box_h_view = (vy_bottom - vy_top).max(1.0);
+
+    // Convert pitch and box height into PDF user space using `view_to_user` so page `/Rotate`,
+    // `/CropBox` and `/UserUnit` are respected automatically. Reject pitches outside the supported
+    // `/PCCombPitch` range rather than clamping them to a misleading spacing.
+    let u0 = info.view_to_user(vx_left as f32, vy_top as f32);
+    let u_right = info.view_to_user((vx_left + pitch_view) as f32, vy_top as f32);
+    let u_bottom = info.view_to_user(vx_left as f32, (vy_top + box_h_view) as f32);
+    let pitch_user = f64::from(u_right[0] - u0[0]).hypot(f64::from(u_right[1] - u0[1]));
+    let box_h_user = f64::from(u_bottom[0] - u0[0]).hypot(f64::from(u_bottom[1] - u0[1]));
+    let pitch_rounded = (pitch_user * 100.0).round() / 100.0;
+    let comb_pitch = valid_comb_pitch(pitch_rounded)?;
+
+    let raw_size = (box_h_user / 1.35).min(box_h_user - 4.0).min(comb_pitch * 0.90).clamp(MIN_SNAP_FONT_PT, MAX_SNAP_FONT_PT);
+    let font_size = (raw_size * 2.0).round() / 2.0;
+
+    let cell_top_left = [f64::from(u0[0]), f64::from(u0[1])];
+    if !cell_top_left[0].is_finite() || !cell_top_left[1].is_finite() {
+        return None;
+    }
+    let out = CombSnap {
+        at: cell_top_left,
+        cell_top_left,
+        comb_pitch,
+        font_size,
+        box_height: (box_h_user * 100.0).round() / 100.0,
+        cells_from_click: snap.cells_from_click,
+        total_cells: snap.total_cells,
+    };
+    let at = out.anchor_for(i64::from(info.rotation), font_size, comb_pitch, 0.0);
+    if !at[0].is_finite() || !at[1].is_finite() {
+        return None;
+    }
+    Some(CombSnap { at, ..out })
 }
 
 /// Detect a regular character-box row around `(click_x, click_y)` inside an RGBA pixel strip
@@ -215,11 +263,12 @@ pub fn detect_comb_in_rgba(rgba: &[u8], width: u32, height: u32, click_x: f64, c
         })
         .max_by(|a, b| a.y_center.total_cmp(&b.y_center));
 
-    if let Some(top_rule) = top {
-        detect_closed_boxes(&ink, w, h, top_rule, bottom, click_x, px_per_pt)
-    } else {
-        detect_open_comb(&ink, w, h, bottom, click_x, click_y, px_per_pt)
+    if let Some(top_rule) = top
+        && let Some(snap) = detect_closed_boxes(&ink, w, h, top_rule, bottom, click_x, px_per_pt)
+    {
+        return Some(snap);
     }
+    detect_open_comb(&ink, w, h, bottom, click_x, click_y, px_per_pt)
 }
 
 /// Convert RGBA pixels to a boolean ink mask relative to the strip's 85th-percentile paper tone.
@@ -535,31 +584,30 @@ fn match_comb_chain(walls: &[f64], click_x: f64, px_per_pt: f64, min_cells: usiz
     let bounds = ChainBounds { min_pitch: MIN_PITCH_PT * px_per_pt, max_pitch: MAX_PITCH_PT * px_per_pt, tol: (0.85 * px_per_pt).max(1.5) };
     let mut best: Option<ChainMatch> = None;
 
-    for i in 0..walls.len() {
+    for i in 0..walls.len().saturating_sub(1) {
         let wl = walls[i];
         if wl > click_x + bounds.tol {
             break;
         }
-        for j in (i + 1)..walls.len().min(i + 4) {
-            let wr = walls[j];
-            if wr < click_x - bounds.tol {
-                continue;
-            }
-            let cand_pitch = wr - wl;
-            if !(bounds.min_pitch..=bounds.max_pitch).contains(&cand_pitch) {
-                continue;
-            }
-            let Some(m) = evaluate_chain(walls, i, j, &bounds) else { continue };
-            if m.total_cells < min_cells {
-                continue;
-            }
-            let better = match &best {
-                None => true,
-                Some(prev) => m.total_cells > prev.total_cells || (m.total_cells == prev.total_cells && m.rms < prev.rms),
-            };
-            if better {
-                best = Some(m);
-            }
+        let j = i + 1;
+        let wr = walls[j];
+        if wr < click_x - bounds.tol {
+            continue;
+        }
+        let cand_pitch = wr - wl;
+        if !(bounds.min_pitch..=bounds.max_pitch).contains(&cand_pitch) {
+            continue;
+        }
+        let Some(m) = evaluate_chain(walls, i, j, &bounds) else { continue };
+        if m.total_cells < min_cells {
+            continue;
+        }
+        let better = match &best {
+            None => true,
+            Some(prev) => m.total_cells > prev.total_cells || (m.total_cells == prev.total_cells && m.rms < prev.rms),
+        };
+        if better {
+            best = Some(m);
         }
     }
     best
@@ -640,7 +688,8 @@ fn evaluate_chain(walls: &[f64], left_idx: usize, right_idx: usize, bounds: &Cha
     }
     let left_px = mean_x - pitch_px * mean_k;
 
-    // Verify every matched wall fits the refined regular grid within `tol`.
+    // Verify every matched wall fits the refined regular grid within `tol`, and reject irregular
+    // rows that contain an extra unmatched wall strictly inside the matched span.
     let mut sq_err = 0.0f64;
     for (kk, _, x) in &pts {
         let err = (*x - (left_px + f64::from(*kk) * pitch_px)).abs();
@@ -649,10 +698,17 @@ fn evaluate_chain(walls: &[f64], left_idx: usize, right_idx: usize, bounds: &Cha
         }
         sq_err += err * err;
     }
+    let span_left = left_px + f64::from(k_min) * pitch_px + bounds.tol;
+    let span_right = left_px + f64::from(k_max) * pitch_px - bounds.tol;
+    let matched_indices: Vec<usize> = pts.iter().map(|(_, idx, _)| *idx).collect();
+    for (idx, &wx) in walls.iter().enumerate() {
+        if wx > span_left && wx < span_right && !matched_indices.contains(&idx) {
+            return None;
+        }
+    }
     let rms = (sq_err / n).sqrt();
     let total_cells = (k_max - k_min).max(1) as usize;
     let cells_from_click = k_max.max(1) as usize;
-    let matched_indices = pts.into_iter().map(|(_, idx, _)| idx).collect();
     Some(ChainMatch { left_px, pitch_px, cells_from_click, total_cells, matched_indices, rms })
 }
 

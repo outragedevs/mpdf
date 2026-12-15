@@ -1065,6 +1065,7 @@ impl PdfCraftApp {
         self.poll_ocr();
         self.poll_optimize();
         self.poll_scan_clean();
+        self.poll_comb_snap(ctx);
         self.poll_action();
         self.process_file_requests();
         self.process_picked();
@@ -1074,6 +1075,82 @@ impl PdfCraftApp {
         self.attend_save_prompt(ctx);
         self.sync_native_menu(ctx);
         self.sync_titles(ctx);
+    }
+
+    fn poll_comb_snap(&mut self, ctx: &egui::Context) {
+        use std::sync::{Arc, Mutex};
+
+        use crate::fill_sign::CombSnapState;
+
+        for view in &mut self.views {
+            if view.fill_text.is_none() {
+                view.comb_snap = None;
+                continue;
+            }
+            let Some(run) = view.comb_snap.take() else { continue };
+            let generation = self.session.get(view.id).map(|d| d.edit_generation());
+            let still_matches = |tb: &crate::fill_sign::TypeBox| {
+                generation == Some(run.generation)
+                    && tb.page == run.page
+                    && tb.at == run.initial_at
+                    && tb.size == run.initial_size
+                    && tb.comb_pitch == Some(run.initial_pitch)
+            };
+            if !view.fill_text.as_ref().is_some_and(still_matches) {
+                continue;
+            }
+            match run.state {
+                CombSnapState::Pending(job) => {
+                    if self.run_inline {
+                        if let Some(snap) = job.run()
+                            && let Some(tb) = view.fill_text.as_mut().filter(|tb| still_matches(tb))
+                        {
+                            tb.at = snap.at;
+                            tb.comb_pitch = Some(snap.comb_pitch);
+                            tb.size = snap.font_size;
+                        }
+                    } else {
+                        let slot = Arc::new(Mutex::new(None));
+                        let slot_bg = slot.clone();
+                        let wake = ctx.clone();
+                        let spawned = std::thread::Builder::new().name("pdfcraft-comb-snap".into()).spawn(move || {
+                            let detected = job.run();
+                            if let Ok(mut guard) = slot_bg.lock() {
+                                *guard = Some(detected);
+                            }
+                            wake.request_repaint();
+                        });
+                        if spawned.is_ok() {
+                            view.comb_snap = Some(crate::fill_sign::CombSnapRun { state: CombSnapState::Running(slot), ..run });
+                        }
+                    }
+                }
+                CombSnapState::Running(slot) => {
+                    let poll = match slot.try_lock() {
+                        Ok(mut guard) => Ok(guard.take()),
+                        Err(std::sync::TryLockError::WouldBlock) => Err(true),
+                        Err(std::sync::TryLockError::Poisoned(_)) => Err(false),
+                    };
+                    match poll {
+                        Ok(Some(Some(snap))) => {
+                            if let Some(tb) = view.fill_text.as_mut().filter(|tb| still_matches(tb)) {
+                                tb.at = snap.at;
+                                tb.comb_pitch = Some(snap.comb_pitch);
+                                tb.size = snap.font_size;
+                            }
+                        }
+                        Ok(Some(None)) | Err(false) => {}
+                        Ok(None) => {
+                            view.comb_snap = Some(crate::fill_sign::CombSnapRun { state: CombSnapState::Running(slot), ..run });
+                        }
+                        Err(true) => {
+                            view.comb_snap = Some(crate::fill_sign::CombSnapRun { state: CombSnapState::Running(slot), ..run });
+                            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn ui_unguarded(&mut self, ui: &mut egui::Ui) {
