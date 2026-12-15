@@ -138,8 +138,8 @@
            continues; Cancel ends setup. -->
       <Dialog Id="MsiRMFilesInUse" Width="370" Height="200" Title="[ProductName]-Setup" KeepModeless="yes">
         <Control Id="Title" Type="Text" X="20" Y="15" Width="330" Height="25" Text="{\InstallerTitle}Dateien in Verwendung" />
-        <Control Id="Description" Type="Text" X="20" Y="45" Width="330" Height="30" Text="Diese Programme verwenden Dateien, die das Setup aktualisieren muss. Klicke auf „OK“, um sie zu schließen und fortzufahren, oder auf „Abbrechen“, um das Setup zu beenden." />
-        <Control Id="List" Type="ListBox" X="20" Y="80" Width="330" Height="55" Property="FileInUseProcess" Sunken="yes" TabSkip="yes" />
+        <Control Id="Description" Type="Text" X="20" Y="42" Width="330" Height="42" Text="Diese Programme verwenden Dateien, die das Setup aktualisieren muss. Klicke auf „OK“ zum Schließen oder auf „Abbrechen“, um das Setup zu beenden." />
+        <Control Id="List" Type="ListBox" X="20" Y="90" Width="330" Height="58" Property="FileInUseProcess" Sunken="yes" TabSkip="yes" />
         <Control Id="OK" Type="PushButton" X="195" Y="165" Width="75" Height="23" Default="yes" Text="OK">
           <Publish Property="MSIRMSHUTDOWN" Value="2" Order="1" />
           <Publish Event="EndDialog" Value="Return" Order="2" />
