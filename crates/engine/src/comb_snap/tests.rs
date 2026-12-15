@@ -257,6 +257,39 @@ fn rejects_irregular_interior_wall_handles_underline_above_open_comb_and_out_of_
     let id = s.open("uu4.pdf", None, Arc::new(pdf), None).unwrap();
     assert_eq!(s.detect_comb_at(id, 0, [21.5, 122.5]).unwrap(), None, "pitch below MIN_COMB_PITCH must not clamp");
 
+    // 3b. /UserUnit 5 page with box_height = 3.6 user units (< MIN_SNAP_FONT_PT * 1.35):
+    //     must return None rather than inflating font_size above the box height.
+    let mut short_u = String::from("0.16 w 0 G 30 100 30 3.6 re S ");
+    for x in [36, 42, 48, 54] {
+        short_u.push_str(&format!("{x} 100 m {x} 103.6 l S "));
+    }
+    let short_pdf = Pdf::new()
+        .obj("<< /Type /Catalog /Pages 2 0 R >>")
+        .obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+        .obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /UserUnit 5 /Contents 4 0 R >>")
+        .stream("", &short_u)
+        .build();
+    let sid = s.open("uu5-short.pdf", None, Arc::new(short_pdf), None).unwrap();
+    assert_eq!(s.detect_comb_at(sid, 0, [33.0, 101.8]).unwrap(), None, "box shorter than minimum font height must not inflate");
+
+    // 3c. Full 22-box IBAN row across an A4 page: clicking Box 1 detects all 22 cells without truncation.
+    let mut iban = String::from("0.8 w 0 G 40 500 312.4 18 re S ");
+    for k in 1..22 {
+        let x = 40.0 + k as f64 * 14.2;
+        iban.push_str(&format!("{x:.2} 500 m {x:.2} 518 l S "));
+    }
+    let iban_pdf = Pdf::new()
+        .obj("<< /Type /Catalog /Pages 2 0 R >>")
+        .obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+        .obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R >>")
+        .stream("", &iban)
+        .build();
+    let iid = s.open("iban.pdf", None, Arc::new(iban_pdf), None).unwrap();
+    let iban_snap = s.detect_comb_at(iid, 0, [47.0, 509.0]).unwrap().expect("22-cell IBAN should snap");
+    assert_eq!(iban_snap.total_cells, 22);
+    assert_eq!(iban_snap.cells_from_click, 22);
+    assert!((iban_snap.comb_pitch - 14.2).abs() <= 0.15, "pitch {}", iban_snap.comb_pitch);
+
     // 4. anchor_for adjusts cleanly for non-zero border and custom font size.
     let sample = CombSnap {
         at: [100.0, 520.0],

@@ -16,8 +16,9 @@ use pdfcraft_render::{PageInfo, PageRenderer, ReadingColors, RenderConfig, Rende
 
 use crate::{DocId, Document, EditError, Session, guard};
 
-/// Half-width (view points) of the rendered strip around the click point (~183 mm total width).
-const HALF_WIDTH_PT: f32 = 260.0;
+/// Half-width (view points) of the rendered strip around the click point (wide enough to cover a
+/// full A4 portrait or landscape row even when clicking the first box at the left margin).
+const HALF_WIDTH_PT: f32 = 560.0;
 /// Half-height (view points) of the rendered strip around the click point (~28 mm total height).
 const HALF_HEIGHT_PT: f32 = 40.0;
 /// Target rendering resolution in device pixels per view point (144 DPI).
@@ -42,7 +43,7 @@ const MIN_PAPER_LUMA: u8 = 100;
 /// Maximum allowed interior ink density inside the clicked cell (rejects barcodes / solid fills).
 const MAX_INTERIOR_INK: f64 = 0.35;
 /// Suggested font size clamp (in PDF user-space points).
-const MIN_SNAP_FONT_PT: f64 = 7.0;
+const MIN_SNAP_FONT_PT: f64 = 4.0;
 const MAX_SNAP_FONT_PT: f64 = 24.0;
 
 /// A character-box row detected around a click point, in PDF user space.
@@ -88,10 +89,15 @@ pub struct CombSnapJob {
 }
 
 impl CombSnapJob {
-    /// Render the local strip and detect a character-box row. Panic-safe (`guard`), returning
-    /// `None` if no regular box row is found or rendering fails.
+    /// Render the local strip and detect a character-box row, propagating any page rendering error.
+    pub fn run_checked(self) -> Result<Option<CombSnap>, String> {
+        guard(move || detect_comb_job(self)).map_err(|m| format!("box detection failed unexpectedly ({m})"))?
+    }
+
+    /// Render the local strip and detect a character-box row. Panic-safe, returning `None` if no
+    /// regular box row is found or rendering fails (for best-effort UI snapping).
     pub fn run(self) -> Option<CombSnap> {
-        guard(move || detect_comb_job(self)).ok().flatten()
+        self.run_checked().ok().flatten()
     }
 }
 
@@ -108,7 +114,8 @@ pub struct StripSnap {
 
 impl Session {
     /// Detect a regular character-box row around `at_user` (PDF user space) on `page` (0-based).
-    /// Returns `Ok(None)` when no high-confidence box grid lies under the point.
+    /// Returns `Ok(None)` when no high-confidence box grid lies under the point, or `Err` if the
+    /// document/page is invalid or rendering the page strip fails.
     pub fn detect_comb_at(&self, id: DocId, page: usize, at_user: [f64; 2]) -> Result<Option<CombSnap>, EditError> {
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
         if page >= doc.info.pages.len() {
@@ -117,7 +124,8 @@ impl Session {
         if !at_user[0].is_finite() || !at_user[1].is_finite() {
             return Err(EditError::Invalid("at coordinates must be finite".into()));
         }
-        guard(|| doc.detect_comb_at(page, at_user)).map_err(|m| EditError::Invalid(format!("box detection failed unexpectedly ({m})")))
+        let Some(job) = doc.comb_snap_job(page, at_user) else { return Ok(None) };
+        job.run_checked().map_err(EditError::Invalid)
     }
 }
 
@@ -146,7 +154,7 @@ impl Document {
     }
 }
 
-fn detect_comb_job(job: CombSnapJob) -> Option<CombSnap> {
+fn detect_comb_job(job: CombSnapJob) -> Result<Option<CombSnap>, String> {
     let CombSnapJob { bytes, config, info, page, at_user } = job;
     let [vx, vy] = info.user_to_view(at_user[0] as f32, at_user[1] as f32);
 
@@ -155,13 +163,13 @@ fn detect_comb_job(job: CombSnapJob) -> Option<CombSnap> {
     let y0 = (vy - HALF_HEIGHT_PT).max(0.0);
     let y1 = (vy + HALF_HEIGHT_PT).min(info.height);
     if x1 <= x0 + 8.0 || y1 <= y0 + 8.0 {
-        return None;
+        return Ok(None);
     }
 
     let raw_pixels = (x1 - x0) * (y1 - y0) * TARGET_SCALE * TARGET_SCALE;
     let scale = if raw_pixels > MAX_STRIP_PIXELS { TARGET_SCALE * (MAX_STRIP_PIXELS / raw_pixels).sqrt() } else { TARGET_SCALE };
     if !scale.is_finite() || scale < 0.5 {
-        return None;
+        return Ok(None);
     }
 
     let page_w_px = (info.width * scale).ceil().max(1.0);
@@ -172,17 +180,22 @@ fn detect_comb_job(job: CombSnapJob) -> Option<CombSnap> {
     let ty1 = (y1 * scale).ceil().clamp(ty0 as f32 + 1.0, page_h_px) as u32;
     let tile = Tile { x: tx0, y: ty0, w: tx1.saturating_sub(tx0), h: ty1.saturating_sub(ty0) };
     if tile.w < 32 || tile.h < 16 {
-        return None;
+        return Ok(None);
     }
 
     let shot = PageRenderer::new(bytes, config).render(RenderRequest { page, scale, tile: Some(tile), ..Default::default() });
-    if shot.error.is_some() || shot.width == 0 || shot.height == 0 {
-        return None;
+    if let Some(err) = shot.error {
+        return Err(err);
+    }
+    if shot.width == 0 || shot.height == 0 {
+        return Ok(None);
     }
 
     let click_x = f64::from(vx) * f64::from(scale) - f64::from(tx0);
     let click_y = f64::from(vy) * f64::from(scale) - f64::from(ty0);
-    let snap = detect_comb_in_rgba(&shot.rgba, shot.width, shot.height, click_x, click_y, f64::from(scale))?;
+    let Some(snap) = detect_comb_in_rgba(&shot.rgba, shot.width, shot.height, click_x, click_y, f64::from(scale)) else {
+        return Ok(None);
+    };
 
     let vx_left = (f64::from(tx0) + snap.left_px) / f64::from(scale);
     let vy_top = (f64::from(ty0) + snap.top_px) / f64::from(scale);
@@ -191,22 +204,27 @@ fn detect_comb_job(job: CombSnapJob) -> Option<CombSnap> {
     let box_h_view = (vy_bottom - vy_top).max(1.0);
 
     // Convert pitch and box height into PDF user space using `view_to_user` so page `/Rotate`,
-    // `/CropBox` and `/UserUnit` are respected automatically. Reject pitches outside the supported
-    // `/PCCombPitch` range rather than clamping them to a misleading spacing.
+    // `/CropBox` and `/UserUnit` are respected automatically. Reject pitches or box heights
+    // outside the supported range rather than clamping them to a misleading size.
     let u0 = info.view_to_user(vx_left as f32, vy_top as f32);
     let u_right = info.view_to_user((vx_left + pitch_view) as f32, vy_top as f32);
     let u_bottom = info.view_to_user(vx_left as f32, (vy_top + box_h_view) as f32);
     let pitch_user = f64::from(u_right[0] - u0[0]).hypot(f64::from(u_right[1] - u0[1]));
     let box_h_user = f64::from(u_bottom[0] - u0[0]).hypot(f64::from(u_bottom[1] - u0[1]));
     let pitch_rounded = (pitch_user * 100.0).round() / 100.0;
-    let comb_pitch = valid_comb_pitch(pitch_rounded)?;
+    let Some(comb_pitch) = valid_comb_pitch(pitch_rounded) else { return Ok(None) };
 
-    let raw_size = (box_h_user / 1.35).min(box_h_user - 4.0).min(comb_pitch * 0.90).clamp(MIN_SNAP_FONT_PT, MAX_SNAP_FONT_PT);
+    // Refuse boxes too short in PDF user space to fit even the minimum supported font size.
+    if box_h_user < MIN_SNAP_FONT_PT * 1.35 {
+        return Ok(None);
+    }
+    let height_fit = (box_h_user / 1.35).min((box_h_user - 4.0).max(MIN_SNAP_FONT_PT));
+    let raw_size = height_fit.min(comb_pitch * 0.90).clamp(MIN_SNAP_FONT_PT, MAX_SNAP_FONT_PT);
     let font_size = (raw_size * 2.0).round() / 2.0;
 
     let cell_top_left = [f64::from(u0[0]), f64::from(u0[1])];
     if !cell_top_left[0].is_finite() || !cell_top_left[1].is_finite() {
-        return None;
+        return Ok(None);
     }
     let out = CombSnap {
         at: cell_top_left,
@@ -219,9 +237,9 @@ fn detect_comb_job(job: CombSnapJob) -> Option<CombSnap> {
     };
     let at = out.anchor_for(i64::from(info.rotation), font_size, comb_pitch, 0.0);
     if !at[0].is_finite() || !at[1].is_finite() {
-        return None;
+        return Ok(None);
     }
-    Some(CombSnap { at, ..out })
+    Ok(Some(CombSnap { at, ..out }))
 }
 
 /// Detect a regular character-box row around `(click_x, click_y)` inside an RGBA pixel strip

@@ -518,12 +518,14 @@ pub(crate) fn active_tool_controls(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: 
         if resp.clicked() || resp.has_focus() {
             keep_comb_open = true;
         }
+        let open_draft_size = app.active_ids().and_then(|(i, _)| app.views.get(i)).and_then(|v| v.fill_text.as_ref()).map(|tb| tb.size);
+        let mut shown_size = open_draft_size.unwrap_or(app.fill_text_size);
         let size_popup =
             egui::Popup::menu(&resp).align(egui::RectAlign::RIGHT_START).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                 ui.set_min_width(180.0);
                 ui.label(egui::RichText::new(tl!("Font size")).font(theme::semibold(12.0)));
                 let size = ui.add(
-                    egui::Slider::new(&mut app.fill_text_size, crate::fill_sign::MIN_TEXT_SIZE..=crate::fill_sign::MAX_TEXT_SIZE)
+                    egui::Slider::new(&mut shown_size, crate::fill_sign::MIN_TEXT_SIZE..=crate::fill_sign::MAX_TEXT_SIZE)
                         .logarithmic(true)
                         .suffix(" pt"),
                 );
@@ -538,10 +540,13 @@ pub(crate) fn active_tool_controls(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: 
             keep_comb_open = true;
         }
         let (size_changed, resized) = size_popup.map_or((false, false), |popup| popup.inner);
-        let size = app.fill_text_size;
-        if size_changed && let Some(tb) = app.active_ids().and_then(|(i, _)| app.views.get_mut(i)).and_then(|v| v.fill_text.as_mut()) {
-            tb.size = size;
+        if size_changed {
+            app.fill_text_size = shown_size;
+            if let Some(tb) = app.active_ids().and_then(|(i, _)| app.views.get_mut(i)).and_then(|v| v.fill_text.as_mut()) {
+                tb.size = shown_size;
+            }
         }
+        let size = app.fill_text_size;
         if resized
             && let Some((page, index)) = selected_fill_text(app)
             && app
