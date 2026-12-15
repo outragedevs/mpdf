@@ -849,6 +849,9 @@ pub const DEFAULT_COMB_PITCH: f64 = 14.2;
 /// Maximum number of grapheme cells a comb text annotation can hold and draw.
 pub const MAX_COMB_CELLS: usize = 4096;
 
+/// Maximum UTF-8 byte length a comb text annotation can hold and draw.
+pub const MAX_COMB_BYTES: usize = 64 * 1024;
+
 /// Valid comb cell pitch in points, or `None` when non-finite or out of range.
 pub fn valid_comb_pitch(pitch: f64) -> Option<f64> {
     (pitch.is_finite() && (MIN_COMB_PITCH..=MAX_COMB_PITCH).contains(&pitch)).then_some(pitch)

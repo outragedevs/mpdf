@@ -2908,9 +2908,9 @@ fn fill_sign_comb_text_places_remembers_pitch_and_survives_save() {
     fill_input(&mut h, [egui::Event::Text("DE89 01".into())]);
     assert_eq!(h.state().views[0].fill_text.as_ref().map(|t| t.text.as_str()), Some("DE89 01"));
 
-    // Adjust pitch on the live comb box; the remembered app pitch follows it.
-    let wider = pdfcraft_engine::DEFAULT_COMB_PITCH + 3.0;
-    h.state_mut().views[0].fill_text.as_mut().unwrap().comb_pitch = Some(wider);
+    // Widen pitch via the live "+" control button; the remembered app pitch follows the user's change.
+    let wider = pdfcraft_engine::DEFAULT_COMB_PITCH + 0.5;
+    h.get_by_label("+").click();
     h.run_steps(2);
     assert!((h.state().fill_comb_pitch - wider).abs() < 1e-4, "app remembers dialed-in comb pitch");
 

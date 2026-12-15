@@ -556,7 +556,17 @@ pub(crate) fn active_tool_controls(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: 
             });
             let open_draft_pitch =
                 app.active_ids().and_then(|(i, _)| app.views.get(i)).and_then(|v| v.fill_text.as_ref()).and_then(|tb| tb.comb_pitch);
-            let initial_pitch = open_draft_pitch.or(selected_comb.map(|(_, _, p)| p)).unwrap_or(app.fill_comb_pitch);
+            let drag_id = egui::Id::unique("fill-comb-slider-drag");
+            let pending_drag: Option<(usize, usize, f64)> = ui.ctx().data(|d| d.get_temp(drag_id));
+            let initial_pitch = open_draft_pitch
+                .or_else(|| {
+                    let (page, index, stored) = selected_comb?;
+                    Some(match pending_drag {
+                        Some((p, i, v)) if (p, i) == (page, index) => v,
+                        _ => stored,
+                    })
+                })
+                .unwrap_or(app.fill_comb_pitch);
             let mut slider_pitch = initial_pitch;
             let pitch_btn = icons::button(ui, "move-horizontal", 32.0, false, tl!("Box spacing"));
             if pitch_btn.clicked() || pitch_btn.has_focus() {
@@ -574,12 +584,19 @@ pub(crate) fn active_tool_controls(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: 
                             .step_by(0.1)
                             .suffix(" pt"),
                     );
-                    (slider.changed(), (slider.changed() && !slider.dragged()) || slider.drag_stopped())
+                    (slider.changed(), slider.dragged(), (slider.changed() && !slider.dragged()) || slider.drag_stopped())
                 });
             if pitch_popup.is_some() {
                 keep_comb_open = true;
             }
-            let (live_changed, pitch_committed) = pitch_popup.map_or((false, false), |popup| popup.inner);
+            let (live_changed, dragging, pitch_committed) = pitch_popup.as_ref().map_or((false, false, false), |popup| popup.inner);
+            if let Some((page, index, _)) = selected_comb
+                && dragging
+            {
+                ui.ctx().data_mut(|d| d.insert_temp(drag_id, (page, index, slider_pitch)));
+            } else if pitch_committed || pitch_popup.is_none() {
+                ui.ctx().data_mut(|d| d.remove::<(usize, usize, f64)>(drag_id));
+            }
             if live_changed || pitch_committed {
                 app.fill_comb_pitch = slider_pitch;
                 if let Some(tb) = app.active_ids().and_then(|(i, _)| app.views.get_mut(i)).and_then(|v| v.fill_text.as_mut())

@@ -563,7 +563,8 @@ pub fn undrawable_text(d: &Dict) -> Option<(&'static str, char)> {
             let contents = text(b"Contents")?;
             let checked = if comb_pitch_of(d).is_some() {
                 use unicode_normalization::UnicodeNormalization;
-                std::borrow::Cow::Owned(contents.nfc().collect())
+                let end = contents.floor_char_boundary(crate::MAX_COMB_BYTES.min(contents.len()));
+                std::borrow::Cow::Owned(contents[..end].nfc().collect())
             } else {
                 std::borrow::Cow::Borrowed(contents.as_str())
             };
@@ -1458,7 +1459,6 @@ fn shaped_border(
 }
 
 fn draw_comb_text(out: &mut Vec<u8>, fonts: &mut Dict, style: crate::text_style::TextStyle, text: &str, rect: [f64; 4], bw: f64, pitch: f64) {
-    const MAX_DRAWN_COMB_BYTES: usize = 64 * 1024;
     let crate::text_style::TextStyle { face, size, .. } = style;
     let visible = (((rect[2] - rect[0] - 2.0 * bw).max(0.0) / pitch).ceil().max(0.0) as usize).saturating_add(1).min(crate::MAX_COMB_CELLS);
     let cells = crate::comb_cells_limited(text, visible);
@@ -1468,7 +1468,7 @@ fn draw_comb_text(out: &mut Vec<u8>, fonts: &mut Dict, style: crate::text_style:
     for &g in &cells {
         // Cap total copied bytes so a malicious combining-mark bomb in a single grapheme can't
         // allocate unbounded memory when building a missing appearance.
-        if copied_bytes.saturating_add(g.len()) > MAX_DRAWN_COMB_BYTES {
+        if copied_bytes.saturating_add(g.len()) > crate::MAX_COMB_BYTES {
             break;
         }
         copied_bytes = copied_bytes.saturating_add(g.len());

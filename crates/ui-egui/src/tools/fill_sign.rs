@@ -667,14 +667,15 @@ pub enum FillAction {
     Refused(String),
 }
 
-/// The in-place editor for typed text. Returns the edit once committed.
-pub(crate) fn type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info: &DocInfo, author: &str) -> Option<Edit> {
-    let tb = view.fill_text.clone()?;
+/// The in-place editor for typed text. Returns the committed edit and any box spacing the user
+/// adjusted in this frame (so the app remembers it without overwriting from an idle split pane).
+pub(crate) fn type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info: &DocInfo, author: &str) -> (Option<Edit>, Option<f64>) {
+    let Some(tb) = view.fill_text.clone() else { return (None, None) };
     if tb.comb_pitch.is_some() {
         return comb_type_box(ctx, keys, view, info, author);
     }
-    let xf = view.page_xform(tb.page)?;
-    let v = info.pages.get(tb.page)?.user_to_view(tb.at[0] as f32, tb.at[1] as f32);
+    let Some(xf) = view.page_xform(tb.page) else { return (None, None) };
+    let Some(v) = info.pages.get(tb.page).map(|p| p.user_to_view(tb.at[0] as f32, tb.at[1] as f32)) else { return (None, None) };
     let pos = xf.norm_to_screen(v[0] / xf.pw, v[1] / xf.ph);
     let zoom = xf.zoom();
     let mut commit = false;
@@ -755,26 +756,26 @@ pub(crate) fn type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, 
         });
     if cancel {
         view.fill_text = None;
-        return None;
+        return (None, None);
     }
     if commit {
-        let tb = view.fill_text.take()?;
+        let Some(tb) = view.fill_text.take() else { return (None, None) };
         if !tb.text.trim().is_empty() {
             let look = TypedLook { color: tb.color, border: tb.border, comb_pitch: tb.comb_pitch };
-            return Some(typed_with(tb.page, tb.at, &tb.text, tb.size, crate::comments::page_rotation(info, tb.page), author, look));
+            return (Some(typed_with(tb.page, tb.at, &tb.text, tb.size, crate::comments::page_rotation(info, tb.page), author, look)), None);
         }
     }
-    None
+    (None, None)
 }
 
 /// Live in-place editor for boxed / comb text: draws translucent cells directly over the scan
 /// at the exact PDF box position with a 1:1 right-edge drag handle to align cell spacing, plus a
 /// compact floating input & spacing bar right above (or below when near the top of the viewport).
-fn comb_type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info: &DocInfo, author: &str) -> Option<Edit> {
-    let tb = view.fill_text.clone()?;
+fn comb_type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info: &DocInfo, author: &str) -> (Option<Edit>, Option<f64>) {
+    let Some(tb) = view.fill_text.clone() else { return (None, None) };
     let pitch = tb.comb_pitch.and_then(pdfcraft_engine::valid_comb_pitch).unwrap_or(pdfcraft_engine::DEFAULT_COMB_PITCH);
-    let xf = view.page_xform(tb.page)?;
-    let page_info = info.pages.get(tb.page)?;
+    let Some(xf) = view.page_xform(tb.page) else { return (None, None) };
+    let Some(page_info) = info.pages.get(tb.page) else { return (None, None) };
     let page_rot = i64::from(page_info.rotation);
     let to_scr = |u: [f64; 2]| {
         let v = page_info.user_to_view(u[0] as f32, u[1] as f32);
@@ -878,6 +879,7 @@ fn comb_type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info: 
             ui.painter().rect_filled(pill, CornerRadius::same(3), accent);
         });
 
+    let mut changed_pitch = None;
     // 2. Compact floating input & spacing bar directly above (or below) the cells.
     let edit_w = (step_r.length() * shown_cells as f32).clamp(120.0, 260.0);
     egui::Area::new(egui::Id::unique(("fill-comb-bar", view.view_key())))
@@ -932,6 +934,7 @@ fn comb_type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info: 
                 .inner;
             if (next_pitch - pitch).abs() > 1e-6 {
                 t.comb_pitch = Some(next_pitch);
+                changed_pitch = Some(next_pitch);
             }
             if t.focus || keep_focus {
                 r.request_focus();
@@ -955,7 +958,7 @@ fn comb_type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info: 
     if cancel {
         view.fill_text = None;
         view.fill_comb_pending_commit = false;
-        return None;
+        return (None, changed_pitch);
     }
     if commit {
         view.fill_comb_pending_commit = false;
@@ -963,15 +966,15 @@ fn comb_type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info: 
             pdfcraft_engine::comb_cell_count_limited(&tb.text, pdfcraft_engine::MAX_COMB_CELLS + 1) > pdfcraft_engine::MAX_COMB_CELLS
         });
         if too_long {
-            return None;
+            return (None, changed_pitch);
         }
-        let tb = view.fill_text.take()?;
+        let Some(tb) = view.fill_text.take() else { return (None, changed_pitch) };
         if !tb.text.trim().is_empty() {
             let look = TypedLook { color: tb.color, border: tb.border, comb_pitch: tb.comb_pitch };
-            return Some(typed_with(tb.page, tb.at, &tb.text, tb.size, crate::comments::page_rotation(info, tb.page), author, look));
+            return (Some(typed_with(tb.page, tb.at, &tb.text, tb.size, crate::comments::page_rotation(info, tb.page), author, look)), changed_pitch);
         }
     }
-    None
+    (None, changed_pitch)
 }
 
 /// The signature pad: type, draw, import an image or scan a photo. Returns Apply, Cancel and

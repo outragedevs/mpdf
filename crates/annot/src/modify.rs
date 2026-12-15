@@ -302,7 +302,10 @@ pub fn set_contents(doc: &mut Document, page: usize, index: usize, text: &str, m
     let before = annot_dict(doc, r);
     let free_text = before.name(b"Subtype") == Some(b"FreeText");
     refuse_undrawable_thai(free_text, text)?;
-    if free_text && comb_pitch_in(doc, &before).is_some() && crate::comb_cell_count_limited(text, crate::MAX_COMB_CELLS + 1) > crate::MAX_COMB_CELLS {
+    if free_text
+        && comb_pitch_in(doc, &before).is_some()
+        && (text.len() > crate::MAX_COMB_BYTES || crate::comb_cell_count_limited(text, crate::MAX_COMB_CELLS + 1) > crate::MAX_COMB_CELLS)
+    {
         return Err(AnnotError::Invalid(format!("boxed text can hold at most {} characters", crate::MAX_COMB_CELLS)));
     }
     let snug = free_text && is_snug(&before);
@@ -1395,8 +1398,11 @@ pub fn set_comb_pitch(doc: &mut Document, page: usize, index: usize, pitch: Opti
         return Ok(());
     }
     if pitch.is_some() {
+        if d.contains(b"BE") {
+            return Err(AnnotError::Invalid("boxed text does not support cloudy borders".into()));
+        }
         let cur_text = text_value(doc, &d, b"Contents").unwrap_or_default();
-        if crate::comb_cell_count_limited(&cur_text, crate::MAX_COMB_CELLS + 1) > crate::MAX_COMB_CELLS {
+        if cur_text.len() > crate::MAX_COMB_BYTES || crate::comb_cell_count_limited(&cur_text, crate::MAX_COMB_CELLS + 1) > crate::MAX_COMB_CELLS {
             return Err(AnnotError::Invalid(format!("boxed text can hold at most {} characters", crate::MAX_COMB_CELLS)));
         }
     }

@@ -3042,13 +3042,19 @@ fn scroll_direction(dir: i8, dy: f32, resized: bool) -> i8 {
 
 /// The hover tip, find bar, size hint and the in-place editors drawn over the pages. Whether the
 /// text editor was finished.
-fn sync_comb_pitch(view: &DocView, remembered: &mut f64) {
-    if let Some(p) = view.fill_text.as_ref().and_then(|t| t.comb_pitch).and_then(pdfcraft_engine::valid_comb_pitch) {
+fn remember_comb_pitch(changed: Option<f64>, remembered: &mut f64) {
+    if let Some(p) = changed.and_then(pdfcraft_engine::valid_comb_pitch) {
         *remembered = p;
     }
 }
 
-fn frame_overlays(ui: &mut egui::Ui, view: &mut DocView, env: &PageEnv<'_>, primary_down: bool, hover_text: Option<(Pos2, String)>) -> bool {
+fn frame_overlays(
+    ui: &mut egui::Ui,
+    view: &mut DocView,
+    env: &PageEnv<'_>,
+    primary_down: bool,
+    hover_text: Option<(Pos2, String)>,
+) -> (bool, Option<f64>) {
     let PageEnv {
         added, allowed, author, avail, can_modify, comments_hidden, doc, form, info, keys, prefs, t, today, tool, units, unobstructed, ..
     } = *env;
@@ -3083,14 +3089,15 @@ fn frame_overlays(ui: &mut egui::Ui, view: &mut DocView, env: &PageEnv<'_>, prim
     if let Some(e) = crate::forms_ui::overlay(ui.ctx(), keys, view, info, form, primary_down, text_box.as_ref(), today) {
         queue(&mut view.pending_edit, e);
     }
-    if let Some(e) = crate::fill_sign::type_box(ui.ctx(), keys, view, info, author) {
+    let (fill_edit, comb_pitch_changed) = crate::fill_sign::type_box(ui.ctx(), keys, view, info, author);
+    if let Some(e) = fill_edit {
         queue(&mut view.pending_edit, e);
     }
     let (typed, text_done) = crate::content_ui::editor(ui.ctx(), keys, view, info, added);
     if let Some(typed) = typed {
         queue(&mut view.pending_edit, typed);
     }
-    text_done
+    (text_done, comb_pitch_changed)
 }
 
 /// Full screen: the click turns the page unless it did something else first. It waits out the
@@ -3810,8 +3817,8 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     let pan_held = track_scroll(ui, view, &out, glide);
     plan_renders(ui, view, info, out.inner, &RenderPlan { visible_pages: &visible_pages, tag, scale, sharp_held, pan_held, zoom_shows_paper, hand });
 
-    let text_done = frame_overlays(ui, view, &env, primary_down, hover_text);
-    sync_comb_pitch(view, &mut app.fill_comb_pitch);
+    let (text_done, comb_pitch_changed) = frame_overlays(ui, view, &env, primary_down, hover_text);
+    remember_comb_pitch(comb_pitch_changed, &mut app.fill_comb_pitch);
     if let Some(why) = view.objects.notice.take() {
         refused = Some(why);
     }
