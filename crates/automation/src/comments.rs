@@ -778,6 +778,34 @@ impl Automation {
         let (page, index) = self.comment_target(a)?;
         let info = self.doc(a)?.info.pages[page].clone();
         let mut edits = Vec::new();
+        // Parse comb_pitch upfront: clearing comb mode ("none") runs before `contents` so a
+        // simultaneous edit that switches to flowing text and writes >4096 graphemes succeeds.
+        let comb_pitch_edit = match a.get("comb_pitch") {
+            Some(raw_pitch) => {
+                let pitch = if raw_pitch.as_str().is_some_and(|s| s.eq_ignore_ascii_case("none")) {
+                    None
+                } else {
+                    let p = raw_pitch.as_f64().and_then(pdfcraft_engine::valid_comb_pitch).ok_or_else(|| {
+                        ToolError::InvalidArgs(format!(
+                            "comb_pitch must be {}–{} pt or \"none\"",
+                            pdfcraft_engine::MIN_COMB_PITCH,
+                            pdfcraft_engine::MAX_COMB_PITCH
+                        ))
+                    })?;
+                    Some(p)
+                };
+                if pitch.is_some() && a.get("rect").is_some() {
+                    return Err(ToolError::InvalidArgs(
+                        "pass either comb_pitch or rect, not both (resizing a boxed comment recalculates its comb_pitch)".into(),
+                    ));
+                }
+                Some(pitch)
+            }
+            None => None,
+        };
+        if comb_pitch_edit == Some(None) {
+            edits.push(Edit::CombPitchAnnotation { page, index, pitch: None });
+        }
         if let Some(text) = a.opt_str("contents")? {
             edits.push(Edit::SetAnnotationContents { page, index, text: text.to_string() });
         }
@@ -810,25 +838,8 @@ impl Automation {
             }
             edits.push(Edit::FontSizeAnnotation { page, index, size });
         }
-        if let Some(raw_pitch) = a.get("comb_pitch") {
-            let pitch = if raw_pitch.as_str().is_some_and(|s| s.eq_ignore_ascii_case("none")) {
-                None
-            } else {
-                let p = raw_pitch.as_f64().and_then(pdfcraft_engine::valid_comb_pitch).ok_or_else(|| {
-                    ToolError::InvalidArgs(format!(
-                        "comb_pitch must be {}–{} pt or \"none\"",
-                        pdfcraft_engine::MIN_COMB_PITCH,
-                        pdfcraft_engine::MAX_COMB_PITCH
-                    ))
-                })?;
-                Some(p)
-            };
-            if pitch.is_some() && a.get("rect").is_some() {
-                return Err(ToolError::InvalidArgs(
-                    "pass either comb_pitch or rect, not both (resizing a boxed comment recalculates its comb_pitch)".into(),
-                ));
-            }
-            edits.push(Edit::CombPitchAnnotation { page, index, pitch });
+        if let Some(Some(pitch)) = comb_pitch_edit {
+            edits.push(Edit::CombPitchAnnotation { page, index, pitch: Some(pitch) });
         }
         if let Some(r) = a.nums::<4>("rect")? {
             // The rectangle as comment_list reports it: where the comment is drawn.

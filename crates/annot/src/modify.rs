@@ -1422,12 +1422,14 @@ pub fn set_comb_pitch(doc: &mut Document, page: usize, index: usize, pitch: Opti
             let TextStyle { face, size, .. } = text_style::text_style(&cur, text_style::dr_face(doc, &cur));
             let measure = |s: &str, sz: f64| appearance::text_width_in(face, s, sz);
             let pad = 2.0 + border_width_of(&cur);
+            let widest_char = text.chars().filter(|c| !matches!(c, '\r' | '\n')).map(|c| measure(&c.to_string(), size)).fold(0.0_f64, f64::max);
+            let min_dw = widest_char + 2.0 * pad + 2.0;
             let (old_dw, _) = displayed_sides(&cur, tb);
             let dw = if old_dw.is_finite() && old_dw >= 1.0 {
-                old_dw
+                old_dw.max(min_dw)
             } else {
                 let longest = text.lines().map(|l| measure(l, size)).fold(0.0, f64::max);
-                (longest + 2.0 * pad + 4.0).clamp(40.0, 300.0)
+                (longest + 2.0 * pad + 4.0).clamp(40.0, 300.0).max(min_dw)
             };
             let dh =
                 appearance::text_lines_height(&pdfcraft_fonts::wrap_with(&text, size, (dw - 2.0 * pad).max(1.0), measure), size) + 2.0 * pad + 2.0;

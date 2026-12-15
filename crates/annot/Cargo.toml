@@ -15,6 +15,7 @@ pdfcraft-fonts = { workspace = true }
 pdfcraft-geom = { workspace = true }
 pdfcraft-model = { workspace = true }
 thiserror = { workspace = true }
+unicode-normalization = "0.1"
 unicode-segmentation = "1.13"
 
 [dev-dependencies]

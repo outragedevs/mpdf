@@ -558,8 +558,17 @@ pub(crate) fn inset(d: &Dict) -> Option<[f64; 4]> {
 pub fn undrawable_text(d: &Dict) -> Option<(&'static str, char)> {
     let text = |key: &[u8]| d.get(key).and_then(Object::as_string).map(PdfString::to_text);
     let (what, text) = match d.name(b"Subtype")? {
-        // A text box draws Thai too.
-        b"FreeText" => return Some(("the comment's text", shaped_text::first_undrawable(&text(b"Contents")?)?)),
+        // A text box draws Thai too; comb text normalises decomposed marks (NFC) before drawing.
+        b"FreeText" => {
+            let contents = text(b"Contents")?;
+            let checked = if comb_pitch_of(d).is_some() {
+                use unicode_normalization::UnicodeNormalization;
+                std::borrow::Cow::Owned(contents.nfc().collect())
+            } else {
+                std::borrow::Cow::Borrowed(contents.as_str())
+            };
+            return Some(("the comment's text", shaped_text::first_undrawable(&checked)?));
+        }
         b"Line" if !d.contains(b"PCMeasureValue") => ("the line's caption", line_caption(d)?),
         b"Line" | b"PolyLine" | b"Polygon" => ("the measurement label", text(b"PCMeasureValue")?),
         b"Stamp" if matches!(d.get(b"PCStamp"), Some(Object::Bool(true))) || d.contains(b"PCPicture") => {
@@ -1449,10 +1458,22 @@ fn shaped_border(
 }
 
 fn draw_comb_text(out: &mut Vec<u8>, fonts: &mut Dict, style: crate::text_style::TextStyle, text: &str, rect: [f64; 4], bw: f64, pitch: f64) {
+    const MAX_DRAWN_COMB_BYTES: usize = 64 * 1024;
     let crate::text_style::TextStyle { face, size, .. } = style;
     let visible = (((rect[2] - rect[0] - 2.0 * bw).max(0.0) / pitch).ceil().max(0.0) as usize).saturating_add(1).min(crate::MAX_COMB_CELLS);
     let cells = crate::comb_cells_limited(text, visible);
-    let cell_strs: Vec<String> = cells.iter().map(|&g| g.to_owned()).collect();
+    use unicode_normalization::UnicodeNormalization;
+    let mut cell_strs: Vec<String> = Vec::with_capacity(cells.len());
+    let mut copied_bytes = 0usize;
+    for &g in &cells {
+        // Cap total copied bytes so a malicious combining-mark bomb in a single grapheme can't
+        // allocate unbounded memory when building a missing appearance.
+        if copied_bytes.saturating_add(g.len()) > MAX_DRAWN_COMB_BYTES {
+            break;
+        }
+        copied_bytes = copied_bytes.saturating_add(g.len());
+        cell_strs.push(g.nfc().collect());
+    }
     let (pieces_per_cell, shaped) = shaped_text::appearance_lines(&cell_strs, fonts);
     let inner_h = (rect[3] - rect[1] - 2.0 * bw).max(1.0);
     // Scale the row uniformly down when any glyph is wider than its cell or taller than the box

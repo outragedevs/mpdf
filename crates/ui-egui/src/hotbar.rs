@@ -550,6 +550,14 @@ pub(crate) fn active_tool_controls(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: 
             app.apply_edit(Edit::FontSizeAnnotation { page, index, size });
         }
         if current_fill == Some(crate::fill_sign::FillTool::CombText) {
+            let selected_comb = selected_fill_text(app).and_then(|(page, index)| {
+                let stored = app.active_ids().and_then(|(_, id)| app.session.get(id)?.comment_props(page, index)?.comb_pitch)?;
+                Some((page, index, stored))
+            });
+            let open_draft_pitch =
+                app.active_ids().and_then(|(i, _)| app.views.get(i)).and_then(|v| v.fill_text.as_ref()).and_then(|tb| tb.comb_pitch);
+            let initial_pitch = open_draft_pitch.or(selected_comb.map(|(_, _, p)| p)).unwrap_or(app.fill_comb_pitch);
+            let mut slider_pitch = initial_pitch;
             let pitch_btn = icons::button(ui, "move-horizontal", 32.0, false, tl!("Box spacing"));
             if pitch_btn.clicked() || pitch_btn.has_focus() {
                 keep_comb_open = true;
@@ -559,33 +567,32 @@ pub(crate) fn active_tool_controls(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: 
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
                     ui.set_min_width(200.0);
-                    let mm = app.fill_comb_pitch * 25.4 / 72.0;
+                    let mm = slider_pitch * 25.4 / 72.0;
                     ui.label(egui::RichText::new(format!("{} ({mm:.1} mm)", tl!("Box spacing"))).font(theme::semibold(12.0)));
                     let slider = ui.add(
-                        egui::Slider::new(&mut app.fill_comb_pitch, pdfcraft_engine::MIN_COMB_PITCH..=pdfcraft_engine::MAX_COMB_PITCH)
+                        egui::Slider::new(&mut slider_pitch, pdfcraft_engine::MIN_COMB_PITCH..=pdfcraft_engine::MAX_COMB_PITCH)
                             .step_by(0.1)
                             .suffix(" pt"),
                     );
-                    (slider.changed() && !slider.dragged()) || slider.drag_stopped()
+                    (slider.changed(), (slider.changed() && !slider.dragged()) || slider.drag_stopped())
                 });
             if pitch_popup.is_some() {
                 keep_comb_open = true;
             }
-            let pitch_changed = pitch_popup.is_some_and(|popup| popup.inner);
-            let pitch = app.fill_comb_pitch;
-            if let Some(tb) = app.active_ids().and_then(|(i, _)| app.views.get_mut(i)).and_then(|v| v.fill_text.as_mut())
-                && tb.comb_pitch.is_some()
-            {
-                tb.comb_pitch = Some(pitch);
+            let (live_changed, pitch_committed) = pitch_popup.map_or((false, false), |popup| popup.inner);
+            if live_changed || pitch_committed {
+                app.fill_comb_pitch = slider_pitch;
+                if let Some(tb) = app.active_ids().and_then(|(i, _)| app.views.get_mut(i)).and_then(|v| v.fill_text.as_mut())
+                    && tb.comb_pitch.is_some()
+                {
+                    tb.comb_pitch = Some(slider_pitch);
+                }
             }
-            if pitch_changed
-                && let Some((page, index)) = selected_fill_text(app)
-                && app
-                    .active_ids()
-                    .and_then(|(_, id)| app.session.get(id)?.comment_props(page, index)?.comb_pitch)
-                    .is_some_and(|stored| format!("{stored:.2}") != format!("{pitch:.2}"))
+            if pitch_committed
+                && let Some((page, index, stored)) = selected_comb
+                && format!("{stored:.2}") != format!("{slider_pitch:.2}")
             {
-                app.apply_edit(Edit::CombPitchAnnotation { page, index, pitch: Some(pitch) });
+                app.apply_edit(Edit::CombPitchAnnotation { page, index, pitch: Some(slider_pitch) });
             }
         } else {
             // After the text's own controls, so they keep their place in a bar that scrolls.
