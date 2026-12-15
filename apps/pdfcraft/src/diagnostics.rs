@@ -2,10 +2,10 @@
 //! performance report from a machine we can't measure on (a terminal server without a
 //! graphics processor). What goes into it and what never does: `logging`.
 //!
-//! This build keeps it by default on Windows, where those machines are;
-//! `PDFCRAFT_DIAGNOSTICS=0` turns it off and `1` turns it on elsewhere. It needs no rights
-//! beyond the user's own: the Desktop is theirs, and when it can't be written the file goes
-//! beside the ordinary log.
+//! Off by default so regular users never get an `mpdf.log` file on their Desktop;
+//! `PDFCRAFT_DIAGNOSTICS=1` turns it on when collecting a report and `0` forces it off.
+//! It needs no rights beyond the user's own: the Desktop is theirs, and when it can't be
+//! written the file goes beside the ordinary log.
 
 use std::path::{Path, PathBuf};
 
@@ -47,7 +47,7 @@ pub fn enabled(value: Option<&str>, default: bool) -> bool {
 
 /// Whether this build keeps the diagnostics log unless told otherwise.
 pub const fn by_default() -> bool {
-    cfg!(target_os = "windows")
+    false
 }
 
 /// The user's Desktop folder, wherever the system keeps it (a redirected or roaming profile
@@ -164,7 +164,7 @@ mod tests {
                 assert_eq!(enabled(other, default), default, "{other:?}");
             }
         }
-        assert_eq!(by_default(), cfg!(target_os = "windows"));
+        assert!(!by_default());
     }
 
     #[test]

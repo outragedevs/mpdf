@@ -583,7 +583,7 @@ fn write_identity(job: &Job, out: &Path) -> Result<(), String> {
             exe: job.exe.to_string_lossy().into_owned(),
             exe_sha256: identity::sha256_file(&job.exe)?,
             args: job.args.clone(),
-            env: identity::effective_env(std::env::vars_os(), &job.env),
+            env: identity::effective_env(std::env::vars_os(), &identity::launch_env(&job.app, &job.env)),
             pdf: job.pdf.to_string_lossy().into_owned(),
             pdf_sha256: identity::sha256_file(&job.pdf)?,
             plan: job.plan,
@@ -1035,7 +1035,7 @@ fn launch(job: &Job, extra: &[String]) -> Result<App, String> {
         .args(&job.args)
         .args(extra)
         .arg(&job.pdf)
-        .envs(&job.env)
+        .envs(identity::launch_env(&job.app, &job.env))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
