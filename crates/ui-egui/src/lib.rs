@@ -471,6 +471,9 @@ pub struct PdfCraftApp {
     pub fill_text_size: f64,
     /// Remembered box spacing (pt) for Fill & Sign boxed / comb text.
     pub fill_comb_pitch: f64,
+    /// Single bounded background worker and monotonic token for click-to-snap box detection.
+    pub(crate) comb_snap_worker: Option<fill_sign::CombSnapWorker>,
+    pub(crate) comb_snap_seq: u64,
     pub fill_tool: fill_sign::FillTool,
     /// Colour for new Fill & Sign text and dates, kept across launches.
     pub fill_text_color: [f64; 3],

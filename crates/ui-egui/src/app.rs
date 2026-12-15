@@ -132,6 +132,8 @@ impl PdfCraftApp {
             lock_remember: false,
             fill_text_size: fill_sign::TEXT_SIZE,
             fill_comb_pitch: pdfcraft_engine::DEFAULT_COMB_PITCH,
+            comb_snap_worker: None,
+            comb_snap_seq: 0,
             fill_tool: fill_sign::FillTool::Signature,
             fill_text_color: [0.0; 3],
             fill_text_border: 0.0,
@@ -1078,9 +1080,7 @@ impl PdfCraftApp {
     }
 
     fn poll_comb_snap(&mut self, ctx: &egui::Context) {
-        use std::sync::{Arc, Mutex};
-
-        use crate::fill_sign::CombSnapState;
+        use crate::fill_sign::{CombSnapRun, CombSnapState, CombSnapWorker};
 
         for view in &mut self.views {
             if view.fill_text.is_none() {
@@ -1088,19 +1088,17 @@ impl PdfCraftApp {
                 continue;
             }
             let Some(run) = view.comb_snap.take() else { continue };
-            let generation = self.session.get(view.id).map(|d| d.edit_generation());
+            let Some(doc) = self.session.get(view.id) else { continue };
+            let (edit_now, layers_now) = (doc.edit_generation(), doc.layers_generation());
             let still_matches = |tb: &crate::fill_sign::TypeBox| {
-                generation == Some(run.generation)
-                    && tb.page == run.page
-                    && tb.at == run.initial_at
-                    && tb.size == run.initial_size
-                    && tb.comb_pitch == Some(run.initial_pitch)
+                tb.page == run.page && tb.at == run.initial_at && tb.size == run.initial_size && tb.comb_pitch == Some(run.initial_pitch)
             };
             if !view.fill_text.as_ref().is_some_and(still_matches) {
                 continue;
             }
             match run.state {
-                CombSnapState::Pending(job) => {
+                CombSnapState::Requested { at_user } => {
+                    let Some(job) = doc.comb_snap_job(run.page, at_user) else { continue };
                     if self.run_inline {
                         if let Some(snap) = job.run()
                             && let Some(tb) = view.fill_text.as_mut().filter(|tb| still_matches(tb))
@@ -1110,42 +1108,34 @@ impl PdfCraftApp {
                             tb.size = snap.font_size;
                         }
                     } else {
-                        let slot = Arc::new(Mutex::new(None));
-                        let slot_bg = slot.clone();
-                        let wake = ctx.clone();
-                        let spawned = std::thread::Builder::new().name("pdfcraft-comb-snap".into()).spawn(move || {
-                            let detected = job.run();
-                            if let Ok(mut guard) = slot_bg.lock() {
-                                *guard = Some(detected);
-                            }
-                            wake.request_repaint();
-                        });
-                        if spawned.is_ok() {
-                            view.comb_snap = Some(crate::fill_sign::CombSnapRun { state: CombSnapState::Running(slot), ..run });
+                        if self.comb_snap_worker.is_none() {
+                            self.comb_snap_worker = CombSnapWorker::spawn();
+                        }
+                        if let Some(worker) = &self.comb_snap_worker {
+                            self.comb_snap_seq = self.comb_snap_seq.wrapping_add(1).max(1);
+                            let token = self.comb_snap_seq;
+                            worker.submit(token, job, ctx.clone());
+                            view.comb_snap =
+                                Some(CombSnapRun { state: CombSnapState::Submitted { token, edit_gen: edit_now, layers_gen: layers_now }, ..run });
                         }
                     }
                 }
-                CombSnapState::Running(slot) => {
-                    let poll = match slot.try_lock() {
-                        Ok(mut guard) => Ok(guard.take()),
-                        Err(std::sync::TryLockError::WouldBlock) => Err(true),
-                        Err(std::sync::TryLockError::Poisoned(_)) => Err(false),
-                    };
-                    match poll {
-                        Ok(Some(Some(snap))) => {
+                CombSnapState::Submitted { token, edit_gen, layers_gen } => {
+                    if edit_now != edit_gen || layers_now != layers_gen {
+                        continue;
+                    }
+                    let Some(worker) = &self.comb_snap_worker else { continue };
+                    match worker.take_done(token) {
+                        Some(Some(snap)) => {
                             if let Some(tb) = view.fill_text.as_mut().filter(|tb| still_matches(tb)) {
                                 tb.at = snap.at;
                                 tb.comb_pitch = Some(snap.comb_pitch);
                                 tb.size = snap.font_size;
                             }
                         }
-                        Ok(Some(None)) | Err(false) => {}
-                        Ok(None) => {
-                            view.comb_snap = Some(crate::fill_sign::CombSnapRun { state: CombSnapState::Running(slot), ..run });
-                        }
-                        Err(true) => {
-                            view.comb_snap = Some(crate::fill_sign::CombSnapRun { state: CombSnapState::Running(slot), ..run });
-                            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                        Some(None) => {}
+                        None => {
+                            view.comb_snap = Some(CombSnapRun { state: CombSnapState::Submitted { token, edit_gen, layers_gen }, ..run });
                         }
                     }
                 }

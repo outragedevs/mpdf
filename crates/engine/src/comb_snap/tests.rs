@@ -73,6 +73,18 @@ fn detects_22_cell_closed_iban_row_and_2_cell_date_row() {
     assert_eq!(snap.total_cells, 2);
     assert!((snap.pitch_px - 24.0).abs() <= 0.5);
     assert!((snap.left_px - 50.0).abs() <= 0.5);
+
+    // Click just 1 px to the right of a divider (x = 71, divider at x = 70, pitch 30 px) must
+    // snap to the cell on the right (left_px = 70), never the cell to the left (40).
+    let mut div = blank_rgba(300, 100, 255);
+    draw_hline(&mut div, 300, 100, 40, 160, 30, 20);
+    draw_hline(&mut div, 300, 100, 40, 160, 64, 20);
+    for x in [40usize, 70, 100, 130, 160] {
+        draw_vline(&mut div, 300, 100, x, 30, 64, 20);
+    }
+    let right_of_div = detect_comb_in_rgba(&div, 300, 100, 71.0, 47.0, 2.0).expect("right of divider should snap");
+    assert!((right_of_div.left_px - 70.0).abs() <= 0.5, "expected left_px 70, got {}", right_of_div.left_px);
+    assert_eq!(right_of_div.cells_from_click, 3);
 }
 
 #[test]

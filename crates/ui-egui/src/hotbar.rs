@@ -529,15 +529,17 @@ pub(crate) fn active_tool_controls(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: 
                 );
                 // #1274: the size also applies to the Fill & Sign text that is selected,
                 // once per change (a typed value, or the end of a drag), so a drag adds
-                // one undo step and not one per frame.
-                (size.changed() && !size.dragged()) || size.drag_stopped()
+                // one undo step and not one per frame. Return `(live_changed, committed)` so
+                // an open draft only updates when the user actually moves the slider (preserving
+                // an auto-snapped boxed-text font size otherwise).
+                (size.changed(), (size.changed() && !size.dragged()) || size.drag_stopped())
             });
         if size_popup.is_some() {
             keep_comb_open = true;
         }
-        let resized = size_popup.is_some_and(|popup| popup.inner);
+        let (size_changed, resized) = size_popup.map_or((false, false), |popup| popup.inner);
         let size = app.fill_text_size;
-        if let Some(tb) = app.active_ids().and_then(|(i, _)| app.views.get_mut(i)).and_then(|v| v.fill_text.as_mut()) {
+        if size_changed && let Some(tb) = app.active_ids().and_then(|(i, _)| app.views.get_mut(i)).and_then(|v| v.fill_text.as_mut()) {
             tb.size = size;
         }
         if resized

@@ -586,12 +586,12 @@ fn match_comb_chain(walls: &[f64], click_x: f64, px_per_pt: f64, min_cells: usiz
 
     for i in 0..walls.len().saturating_sub(1) {
         let wl = walls[i];
-        if wl > click_x + bounds.tol {
-            break;
-        }
         let j = i + 1;
         let wr = walls[j];
-        if wr < click_x - bounds.tol {
+        // Pick the actual cell containing `click_x` strictly by wall side (never crossing a
+        // divider into the neighbouring cell via grid-matching tolerance).
+        let on_last_wall = j + 1 == walls.len() && (click_x - wr).abs() <= 0.5;
+        if click_x < wl || (click_x >= wr && !on_last_wall) {
             continue;
         }
         let cand_pitch = wr - wl;
