@@ -788,6 +788,12 @@ pub struct DocView {
     pub area_choice: Option<crate::zoom_snap::AreaChoice>,
     /// Fill & Sign text being typed.
     pub fill_text: Option<crate::fill_sign::TypeBox>,
+    /// Last egui pass in which Fill & Sign hotbar controls were active, keeping an open comb
+    /// draft alive while the user adjusts spacing/font/colour.
+    pub(crate) fill_comb_controls_pass: u64,
+    /// Pending one-frame deferred commit after the comb text input lost focus, cancelled if a
+    /// hotbar control took the click later in the same frame.
+    pub(crate) fill_comb_pending_commit: bool,
     /// A queued Fill & Sign signature: select it after its edit succeeds, then leave placement.
     pub(crate) fill_signature_page: Option<usize>,
     /// The "Signature added … Lock now" notice was dismissed; placing another signature shows it
@@ -1236,6 +1242,8 @@ impl DocView {
             area_pick: None,
             area_choice: None,
             fill_text: None,
+            fill_comb_controls_pass: 0,
+            fill_comb_pending_commit: false,
             fill_signature_page: None,
             lock_offer_dismissed: false,
             signature_drag: Default::default(),
@@ -1245,6 +1253,13 @@ impl DocView {
             press_cancelled: false,
             presses_cancelled: 0,
         }
+    }
+
+    /// Mark Fill & Sign toolbar controls as active on `pass` so an open comb text draft is not
+    /// committed while the user adjusts box spacing, font size or colour.
+    pub(crate) fn keep_comb_draft_open(&mut self, pass: u64) {
+        self.fill_comb_controls_pass = pass;
+        self.fill_comb_pending_commit = false;
     }
 
     /// The document's content or page list changed (an edit, undo or redo): drop caches and
@@ -1484,6 +1499,7 @@ struct PageEnv<'a> {
     fill_text_size: f64,
     fill_text_color: [f64; 3],
     fill_text_border: crate::fill_sign::TextBorder,
+    fill_comb_pitch: f64,
     today: (i64, u32, u32),
     can_paste_image: bool,
 }
@@ -3026,7 +3042,19 @@ fn scroll_direction(dir: i8, dy: f32, resized: bool) -> i8 {
 
 /// The hover tip, find bar, size hint and the in-place editors drawn over the pages. Whether the
 /// text editor was finished.
-fn frame_overlays(ui: &mut egui::Ui, view: &mut DocView, env: &PageEnv<'_>, primary_down: bool, hover_text: Option<(Pos2, String)>) -> bool {
+fn remember_comb_pitch(changed: Option<f64>, remembered: &mut f64) {
+    if let Some(p) = changed.and_then(pdfcraft_engine::valid_comb_pitch) {
+        *remembered = p;
+    }
+}
+
+fn frame_overlays(
+    ui: &mut egui::Ui,
+    view: &mut DocView,
+    env: &PageEnv<'_>,
+    primary_down: bool,
+    hover_text: Option<(Pos2, String)>,
+) -> (bool, Option<f64>) {
     let PageEnv {
         added, allowed, author, avail, can_modify, comments_hidden, doc, form, info, keys, prefs, t, today, tool, units, unobstructed, ..
     } = *env;
@@ -3061,14 +3089,15 @@ fn frame_overlays(ui: &mut egui::Ui, view: &mut DocView, env: &PageEnv<'_>, prim
     if let Some(e) = crate::forms_ui::overlay(ui.ctx(), keys, view, info, form, primary_down, text_box.as_ref(), today) {
         queue(&mut view.pending_edit, e);
     }
-    if let Some(e) = crate::fill_sign::type_box(ui.ctx(), keys, view, info, author) {
+    let (fill_edit, comb_pitch_changed) = crate::fill_sign::type_box(ui.ctx(), keys, view, info, author);
+    if let Some(e) = fill_edit {
         queue(&mut view.pending_edit, e);
     }
     let (typed, text_done) = crate::content_ui::editor(ui.ctx(), keys, view, info, added);
     if let Some(typed) = typed {
         queue(&mut view.pending_edit, typed);
     }
-    text_done
+    (text_done, comb_pitch_changed)
 }
 
 /// Full screen: the click turns the page unless it did something else first. It waits out the
@@ -3699,6 +3728,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
             color: app.fill_text_border_color,
             shape: app.fill_text_border_shape,
         },
+        fill_comb_pitch: app.fill_comb_pitch,
         today,
         can_paste_image,
     };
@@ -3787,7 +3817,8 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     let pan_held = track_scroll(ui, view, &out, glide);
     plan_renders(ui, view, info, out.inner, &RenderPlan { visible_pages: &visible_pages, tag, scale, sharp_held, pan_held, zoom_shows_paper, hand });
 
-    let text_done = frame_overlays(ui, view, &env, primary_down, hover_text);
+    let (text_done, comb_pitch_changed) = frame_overlays(ui, view, &env, primary_down, hover_text);
+    remember_comb_pitch(comb_pitch_changed, &mut app.fill_comb_pitch);
     if let Some(why) = view.objects.notice.take() {
         refused = Some(why);
     }

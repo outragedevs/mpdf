@@ -204,6 +204,7 @@ const PAGES: &[&str] = &[
 /// Sign ▸ Fill & Sign, with the short labels of the Fill & Sign toolbar.
 const FILL: &[(&str, &str)] = &[
     ("sign.fill.text", "Add text"),
+    ("sign.fill.comb_text", "Boxed text"),
     ("sign.fill.check", "Checkmark"),
     ("sign.fill.cross", "Cross"),
     ("sign.fill.dot", "Dot"),

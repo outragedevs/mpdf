@@ -215,6 +215,9 @@ impl Automation {
             {
                 v["border_shape"] = json!(shape.name().to_ascii_lowercase());
             }
+            if let Some(pitch) = c.comb_pitch {
+                v["comb_pitch"] = json!((f64::from(pitch) * 100.0).round() / 100.0);
+            }
             // How opaque it is drawn: as a whole, or its fill and text each at their own.
             // Not for replies, which are drawn with the comment they answer.
             if !c.is_reply()
@@ -574,21 +577,33 @@ impl Automation {
         if sensitivity.is_some() && !scan {
             return Err(ToolError::InvalidArgs("sensitivity is only for scan: true".into()));
         }
+        let is_text_like = matches!(kind, "text" | "comb_text" | "date");
         let requested_color = a.color("color")?;
-        if requested_color.is_some() && !matches!(kind, "text" | "date") {
-            return Err(ToolError::InvalidArgs("color is only for type text or date".into()));
+        if requested_color.is_some() && !is_text_like {
+            return Err(ToolError::InvalidArgs("color is only for type text, comb_text or date".into()));
         }
         let requested_size = a.opt_num("font_size")?;
-        if requested_size.is_some() && !matches!(kind, "text" | "date") {
-            return Err(ToolError::InvalidArgs("font_size is only for type text or date".into()));
+        if requested_size.is_some() && !is_text_like {
+            return Err(ToolError::InvalidArgs("font_size is only for type text, comb_text or date".into()));
         }
         let size = requested_size.unwrap_or(10.0);
         if !(4.0..=300.0).contains(&size) {
             return Err(ToolError::InvalidArgs("font_size must be 4–300 pt".into()));
         }
+        let requested_pitch = a.opt_num("comb_pitch")?;
+        if requested_pitch.is_some() && !matches!(kind, "text" | "comb_text") {
+            return Err(ToolError::InvalidArgs("comb_pitch is only for type text or comb_text".into()));
+        }
+        let comb_pitch = match requested_pitch {
+            Some(p) => Some(pdfcraft_engine::valid_comb_pitch(p).ok_or_else(|| {
+                ToolError::InvalidArgs(format!("comb_pitch must be {}–{} pt", pdfcraft_engine::MIN_COMB_PITCH, pdfcraft_engine::MAX_COMB_PITCH))
+            })?),
+            None if kind == "comb_text" => Some(pdfcraft_engine::DEFAULT_COMB_PITCH),
+            None => None,
+        };
         let requested_border = a.opt_num("border")?;
-        if requested_border.is_some() && !matches!(kind, "text" | "date") {
-            return Err(ToolError::InvalidArgs("border is only for type text or date".into()));
+        if requested_border.is_some() && !is_text_like {
+            return Err(ToolError::InvalidArgs("border is only for type text, comb_text or date".into()));
         }
         let border = requested_border.unwrap_or(0.0);
         if !(0.0..=12.0).contains(&border) {
@@ -598,8 +613,8 @@ impl Automation {
         if border_color.is_some() && border <= 0.0 {
             return Err(ToolError::InvalidArgs("border_color needs a border".into()));
         }
-        if border_shape.is_some() && !matches!(kind, "text" | "date") {
-            return Err(ToolError::InvalidArgs("border_shape is only for type text or date".into()));
+        if border_shape.is_some() && !is_text_like {
+            return Err(ToolError::InvalidArgs("border_shape is only for type text, comb_text or date".into()));
         }
         // Without a border an oval or a circle would grow the box around nothing drawn.
         if border_shape.is_some_and(|s| s != BorderShape::Rectangle) && border <= 0.0 {
@@ -640,9 +655,17 @@ impl Automation {
             Shape::Typewriter { rect: [x0 - border, y0 - border, x1 + border, y1 + border], font_size: size }
         };
         let (shape, contents) = match kind {
-            "text" => {
+            "text" | "comb_text" => {
                 let t = a.str("text")?.to_string();
-                (text_at(&t), t)
+                let shape = match comb_pitch {
+                    Some(pitch) => {
+                        let rect = pdfcraft_engine::comb_box_at(i64::from(info.rotation), at, &t, size, pitch, border)
+                            .ok_or_else(|| ToolError::InvalidArgs("at must be finite".into()))?;
+                        Shape::Typewriter { rect, font_size: size }
+                    }
+                    None => text_at(&t),
+                };
+                (shape, t)
             }
             "date" => {
                 let lang = a.opt_str("language")?;
@@ -687,6 +710,7 @@ impl Automation {
             style.width = border;
             style.border_color = border_color;
             style.border_shape = border_shape.unwrap_or_default();
+            style.comb_pitch = comb_pitch;
         }
         self.apply(a, Edit::AddAnnotation(NewAnnotation { page, shape, style, contents, author }))
     }
@@ -754,6 +778,34 @@ impl Automation {
         let (page, index) = self.comment_target(a)?;
         let info = self.doc(a)?.info.pages[page].clone();
         let mut edits = Vec::new();
+        // Parse comb_pitch upfront: clearing comb mode ("none") runs before `contents` so a
+        // simultaneous edit that switches to flowing text and writes >4096 graphemes succeeds.
+        let comb_pitch_edit = match a.get("comb_pitch") {
+            Some(raw_pitch) => {
+                let pitch = if raw_pitch.as_str().is_some_and(|s| s.eq_ignore_ascii_case("none")) {
+                    None
+                } else {
+                    let p = raw_pitch.as_f64().and_then(pdfcraft_engine::valid_comb_pitch).ok_or_else(|| {
+                        ToolError::InvalidArgs(format!(
+                            "comb_pitch must be {}–{} pt or \"none\"",
+                            pdfcraft_engine::MIN_COMB_PITCH,
+                            pdfcraft_engine::MAX_COMB_PITCH
+                        ))
+                    })?;
+                    Some(p)
+                };
+                if pitch.is_some() && a.get("rect").is_some() {
+                    return Err(ToolError::InvalidArgs(
+                        "pass either comb_pitch or rect, not both (resizing a boxed comment recalculates its comb_pitch)".into(),
+                    ));
+                }
+                Some(pitch)
+            }
+            None => None,
+        };
+        if comb_pitch_edit == Some(None) {
+            edits.push(Edit::CombPitchAnnotation { page, index, pitch: None });
+        }
         if let Some(text) = a.opt_str("contents")? {
             edits.push(Edit::SetAnnotationContents { page, index, text: text.to_string() });
         }
@@ -786,6 +838,9 @@ impl Automation {
             }
             edits.push(Edit::FontSizeAnnotation { page, index, size });
         }
+        if let Some(Some(pitch)) = comb_pitch_edit {
+            edits.push(Edit::CombPitchAnnotation { page, index, pitch: Some(pitch) });
+        }
         if let Some(r) = a.nums::<4>("rect")? {
             // The rectangle as comment_list reports it: where the comment is drawn.
             let doc = self.doc(a)?;
@@ -813,7 +868,7 @@ impl Automation {
         }
         if edits.is_empty() {
             return Err(ToolError::InvalidArgs(
-                "nothing to change: pass contents, color, opacity, fill_opacity, text_opacity, width, fill, border_color, border_shape, font_size, rect, move or points".into(),
+                "nothing to change: pass contents, color, opacity, fill_opacity, text_opacity, width, fill, border_color, border_shape, font_size, comb_pitch, rect, move or points".into(),
             ));
         }
         let edit = if edits.len() == 1 { edits.remove(0) } else { Edit::Batch { label: "Edit comment".into(), edits } };

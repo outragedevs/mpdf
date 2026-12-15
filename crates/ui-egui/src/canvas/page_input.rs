@@ -347,6 +347,7 @@ fn tool_input(ui: &egui::Ui, view: &mut DocView, frame: &mut PageFrame<'_>, slot
         fill_text_size,
         fill_text_color,
         fill_text_border,
+        fill_comb_pitch,
         ..
     } = frame.env;
     let PageSlot { i, xf, .. } = *slot;
@@ -374,6 +375,7 @@ fn tool_input(ui: &egui::Ui, view: &mut DocView, frame: &mut PageFrame<'_>, slot
             text_size: fill_text_size,
             text_color: fill_text_color,
             text_border: fill_text_border,
+            comb_pitch: fill_comb_pitch,
             signature: signature.as_ref(),
             initials: initials.as_ref(),
             preview: frame.signature_preview,

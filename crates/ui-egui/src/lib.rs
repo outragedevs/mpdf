@@ -469,6 +469,8 @@ pub struct PdfCraftApp {
     pub(crate) lock_remember: bool,
     /// Point size for new Fill & Sign text and dates, kept across launches.
     pub fill_text_size: f64,
+    /// Remembered box spacing (pt) for Fill & Sign boxed / comb text.
+    pub fill_comb_pitch: f64,
     pub fill_tool: fill_sign::FillTool,
     /// Colour for new Fill & Sign text and dates, kept across launches.
     pub fill_text_color: [f64; 3],

@@ -14163,3 +14163,46 @@ fn mcp_refuses_removed_options_by_name_and_keeps_unknown_keys_invalid() {
     let unknown = rpc(&mut s, 5, "tools/call", json!({"name": "doc_print", "arguments": {"doc": doc, "path": "p.pdf", "colour": 1}}));
     assert_eq!(unknown["error"]["code"], -32602, "{unknown}");
 }
+
+#[test]
+fn fill_sign_comb_text_end_to_end() {
+    let dir = workdir("fill-sign-comb-text");
+    let mut a = auto(&dir);
+    let doc = ok(&mut a, "doc_open", json!({"path": "a.pdf"}))["doc"].as_u64().unwrap();
+
+    // Place boxed / comb text via fill_sign_add with custom pitch.
+    ok(
+        &mut a,
+        "fill_sign_add",
+        json!({"doc": doc, "page": 1, "type": "comb_text", "at": [60, 120], "text": "DE89 12", "font_size": 12, "comb_pitch": 16.0}),
+    );
+    let list = ok(&mut a, "comment_list", json!({"doc": doc}));
+    let c = &list["comments"][0];
+    assert_eq!(c["contents"], "DE89 12", "{list}");
+    assert_eq!(c["comb_pitch"], 16.0, "{list}");
+
+    // Change box spacing via comment_edit, verify width updates, then save & reopen.
+    ok(&mut a, "comment_edit", json!({"doc": doc, "page": 1, "index": 1, "comb_pitch": 20.0}));
+    let list2 = ok(&mut a, "comment_list", json!({"doc": doc}));
+    assert_eq!(list2["comments"][0]["comb_pitch"], 20.0, "{list2}");
+    let r = list2["comments"][0]["rect"].as_array().unwrap();
+    let w = r[2].as_f64().unwrap() - r[0].as_f64().unwrap();
+    assert!((w - 7.0 * 20.0).abs() < 0.5, "expected width ~140 pt for 7 cells at 20 pt, got {w} ({r:?})");
+
+    // Save and reopen: comb_pitch survives round-trip through PDF inspector.
+    ok(&mut a, "doc_save", json!({"doc": doc, "path": "comb.pdf"}));
+    let reopened = ok(&mut a, "doc_open", json!({"path": "comb.pdf"}))["doc"].as_u64().unwrap();
+    let list3 = ok(&mut a, "comment_list", json!({"doc": reopened}));
+    assert_eq!(list3["comments"][0]["comb_pitch"], 20.0, "{list3}");
+
+    // Clearing comb_pitch to "none" reverts to regular flowing text.
+    ok(&mut a, "comment_edit", json!({"doc": doc, "page": 1, "index": 1, "comb_pitch": "none"}));
+    let list4 = ok(&mut a, "comment_list", json!({"doc": doc}));
+    assert!(list4["comments"][0].get("comb_pitch").is_none(), "{list4}");
+
+    // Out-of-range comb_pitch and conflicting comb_pitch + rect are refused with helpful messages.
+    let bad = err(&mut a, "fill_sign_add", json!({"doc": doc, "page": 1, "type": "comb_text", "at": [60, 200], "text": "123", "comb_pitch": 1.0}));
+    assert!(bad.to_string().contains("comb_pitch"), "{bad}");
+    let conflict = err(&mut a, "comment_edit", json!({"doc": doc, "page": 1, "index": 1, "comb_pitch": 16.0, "rect": [60, 120, 160, 140]}));
+    assert!(conflict.to_string().contains("comb_pitch"), "{conflict}");
+}

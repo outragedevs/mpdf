@@ -527,6 +527,14 @@ fn stamp_turn(d: &Dict) -> i64 {
     d.get(b"PCStampRotate").and_then(Object::as_int).unwrap_or(0).rem_euclid(360) / 90 * 90
 }
 
+/// Comb cell pitch in points (`/PCCombPitch`) on a non-callout FreeText annotation, or `None`.
+pub fn comb_pitch_of(d: &Dict) -> Option<f64> {
+    if d.name(b"Subtype") != Some(b"FreeText") || d.contains(b"CL") {
+        return None;
+    }
+    d.get(b"PCCombPitch").and_then(Object::as_f64).and_then(crate::valid_comb_pitch)
+}
+
 /// The page `/Rotate` a text box's or Fill & Sign text's lines are turned back by
 /// (`/PCTextRotate`, written when it is added to a turned page).
 pub(crate) fn text_turn(d: &Dict) -> i64 {
@@ -550,8 +558,18 @@ pub(crate) fn inset(d: &Dict) -> Option<[f64; 4]> {
 pub fn undrawable_text(d: &Dict) -> Option<(&'static str, char)> {
     let text = |key: &[u8]| d.get(key).and_then(Object::as_string).map(PdfString::to_text);
     let (what, text) = match d.name(b"Subtype")? {
-        // A text box draws Thai too.
-        b"FreeText" => return Some(("the comment's text", shaped_text::first_undrawable(&text(b"Contents")?)?)),
+        // A text box draws Thai too; comb text normalises decomposed marks (NFC) before drawing.
+        b"FreeText" => {
+            let contents = text(b"Contents")?;
+            let checked = if comb_pitch_of(d).is_some() {
+                use unicode_normalization::UnicodeNormalization;
+                let end = contents.floor_char_boundary(crate::MAX_COMB_BYTES.min(contents.len()));
+                std::borrow::Cow::Owned(contents[..end].nfc().collect())
+            } else {
+                std::borrow::Cow::Borrowed(contents.as_str())
+            };
+            return Some(("the comment's text", shaped_text::first_undrawable(&checked)?));
+        }
         b"Line" if !d.contains(b"PCMeasureValue") => ("the line's caption", line_caption(d)?),
         b"Line" | b"PolyLine" | b"Polygon" => ("the measurement label", text(b"PCMeasureValue")?),
         b"Stamp" if matches!(d.get(b"PCStamp"), Some(Object::Bool(true))) || d.contains(b"PCPicture") => {
@@ -1440,6 +1458,54 @@ fn shaped_border(
     Some(rect)
 }
 
+fn draw_comb_text(out: &mut Vec<u8>, fonts: &mut Dict, style: crate::text_style::TextStyle, text: &str, rect: [f64; 4], bw: f64, pitch: f64) {
+    let crate::text_style::TextStyle { face, size, .. } = style;
+    let visible = (((rect[2] - rect[0] - 2.0 * bw).max(0.0) / pitch).ceil().max(0.0) as usize).saturating_add(1).min(crate::MAX_COMB_CELLS);
+    let cells = crate::comb_cells_limited(text, visible);
+    use unicode_normalization::UnicodeNormalization;
+    let mut cell_strs: Vec<String> = Vec::with_capacity(cells.len());
+    let mut copied_bytes = 0usize;
+    for &g in &cells {
+        // Cap total copied bytes so a malicious combining-mark bomb in a single grapheme can't
+        // allocate unbounded memory when building a missing appearance.
+        if copied_bytes.saturating_add(g.len()) > crate::MAX_COMB_BYTES {
+            break;
+        }
+        copied_bytes = copied_bytes.saturating_add(g.len());
+        cell_strs.push(g.nfc().collect());
+    }
+    let (pieces_per_cell, shaped) = shaped_text::appearance_lines(&cell_strs, fonts);
+    let inner_h = (rect[3] - rect[1] - 2.0 * bw).max(1.0);
+    // Scale the row uniformly down when any glyph is wider than its cell or taller than the box
+    // height so narrow/short boxes never overlap neighbours or clip glyphs at the edges.
+    let widest = pieces_per_cell
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| !p.is_empty() && cells.get(*i) != Some(&" "))
+        .map(|(_, p)| shaped_text::pieces_width(p, size, 0.0, |s, sz| face.text_width(s, sz)))
+        .fold(0.0_f64, f64::max);
+    let width_fit = crate::comb_fit_font_size(size, pitch, widest);
+    let height_fit = (inner_h / 0.925).max(1.0);
+    let draw_size = width_fit.min(height_fit);
+    let res_name = crate::text_style::resource_name(face);
+    if (draw_size - size).abs() > 1e-3 {
+        out.extend_from_slice(format!("/{res_name} {} Tf\n", n(draw_size)).as_bytes());
+    }
+    // Centre Helvetica's ascent (0.718) and descent (0.207) vertically inside the cell,
+    // matching `pdfcraft_forms::appearance`.
+    let y = rect[1] + bw + (inner_h - 0.925 * draw_size) / 2.0 + 0.207 * draw_size;
+    let x_start = rect[0] + bw;
+    let mut current = None;
+    for (i, pieces) in pieces_per_cell.iter().enumerate() {
+        if pieces.is_empty() || cells.get(i) == Some(&" ") {
+            continue;
+        }
+        let cw = shaped_text::pieces_width(pieces, draw_size, 0.0, |s, sz| face.text_width(s, sz));
+        let x = x_start + i as f64 * pitch + (pitch - cw) / 2.0;
+        shaped.show_line(out, pieces, x, y, draw_size, res_name, win_ansi, |s| face.text_width(s, draw_size), &mut current);
+    }
+}
+
 fn draw_free_text(context: &AppearanceContext<'_>, mut drawing: AppearanceDrawing, dr_face: Option<pdfcraft_fonts::Std14>) -> Option<Stream> {
     let d = context.dict;
     let parts = context.parts;
@@ -1561,29 +1627,43 @@ fn draw_free_text(context: &AppearanceContext<'_>, mut drawing: AppearanceDrawin
         rg(text_color)
     ));
     let mut out = c.into_bytes();
-    let lines = pdfcraft_fonts::wrap_with(&text, size, width, |s, size| text_width_in(face, s, size));
-    let mut y = rect[3] - pad - size * reach(&lines)[0];
-    if round {
-        y -= ((rect[3] - rect[1] - 2.0 * pad - text_lines_height(&lines, size)) / 2.0).max(0.0);
-    }
-    // Thai is shaped and drawn from the Thai face (Type 3 fonts in the form's resources, whose
-    // streams `apply_appearance` stores in the document); the rest, and Thai it can't draw (as
-    // `?`, which `undrawable_text` reports), in the box's standard face.
     let mut fonts = font_resources(face);
-    let (pieces, shaped) = shaped_text::appearance_lines(&lines, &mut fonts);
-    let mut current = None;
-    for pieces in &pieces {
-        if y < rect[1] - size {
-            break;
+    if let Some(pitch) = comb_pitch_of(d) {
+        draw_comb_text(&mut out, &mut fonts, crate::text_style::TextStyle { face, size, color: text_color }, &text, rect, bw, pitch);
+    } else {
+        let lines = pdfcraft_fonts::wrap_with(&text, size, width, |s, size| text_width_in(face, s, size));
+        let mut y = rect[3] - pad - size * reach(&lines)[0];
+        if round {
+            y -= ((rect[3] - rect[1] - 2.0 * pad - text_lines_height(&lines, size)) / 2.0).max(0.0);
         }
-        let lw = shaped_text::pieces_width(pieces, size, 0.0, |s, size| face.text_width(s, size));
-        let x = match q {
-            1 => rect[0] + pad + (width - lw) / 2.0,
-            2 => rect[2] - pad - lw,
-            _ => rect[0] + pad,
-        };
-        shaped.show_line(&mut out, pieces, x, y, size, crate::text_style::resource_name(face), win_ansi, |s| face.text_width(s, size), &mut current);
-        y -= size * 1.2;
+        // Thai is shaped and drawn from the Thai face (Type 3 fonts in the form's resources, whose
+        // streams `apply_appearance` stores in the document); the rest, and Thai it can't draw (as
+        // `?`, which `undrawable_text` reports), in the box's standard face.
+        let (pieces, shaped) = shaped_text::appearance_lines(&lines, &mut fonts);
+        let mut current = None;
+        for pieces in &pieces {
+            if y < rect[1] - size {
+                break;
+            }
+            let lw = shaped_text::pieces_width(pieces, size, 0.0, |s, size| face.text_width(s, size));
+            let x = match q {
+                1 => rect[0] + pad + (width - lw) / 2.0,
+                2 => rect[2] - pad - lw,
+                _ => rect[0] + pad,
+            };
+            shaped.show_line(
+                &mut out,
+                pieces,
+                x,
+                y,
+                size,
+                crate::text_style::resource_name(face),
+                win_ansi,
+                |s| face.text_width(s, size),
+                &mut current,
+            );
+            y -= size * 1.2;
+        }
     }
     out.extend_from_slice(b"ET\n");
     res.set(b"Font".to_vec(), Object::Dict(fonts));

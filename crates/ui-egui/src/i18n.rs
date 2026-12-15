@@ -1188,6 +1188,14 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Einstellungen konnten nicht gesperrt werden ({e}); Einstellungen sind in diesem Fenster schreibgeschützt.",
     ),
     ("Couldn't save settings: {e}", "Einstellungen konnten nicht gespeichert werden: {e}"),
+    ("Boxed text", "Kästchentext"),
+    ("Fill & Sign: boxed text", "Ausfüllen und unterschreiben: Kästchentext"),
+    ("Box spacing", "Kästchenabstand"),
+    ("Drag to match box width", "Ziehen, um die Kästchenbreite anzupassen"),
+    ("Type boxed text", "Text für Kästchen eingeben"),
+    ("Narrower boxes", "Kästchen schmaler"),
+    ("Wider boxes", "Kästchen breiter"),
+    ("Place boxed text", "Kästchentext übernehmen"),
 ];
 
 /// This fork's German for plural wordings ([`trn`]) no catalog has as a plural: the English

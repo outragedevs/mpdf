@@ -82,6 +82,7 @@ pub static TOOL_GROUPS: &[ToolGroup] = &[
             title: "Fill",
             items: &[
                 item("Add text", "type", "sign.fill.text"),
+                item("Boxed text", "columns-3", "sign.fill.comb_text"),
                 item("Checkmark", "check", "sign.fill.check"),
                 item("Cross", "x", "sign.fill.cross"),
                 item("Dot", "circle-dot", "sign.fill.dot"),

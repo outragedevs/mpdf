@@ -311,6 +311,24 @@ pub(crate) fn on_side(rect: [f64; 4], side: Side, end: [f64; 2]) -> bool {
     }
 }
 
+fn apply_comb_pitch(d: &mut Dict, shape: &Shape, pitch: Option<f64>, contents: &str) -> Result<(), AnnotError> {
+    let Some(p) = pitch else { return Ok(()) };
+    if !matches!(shape, Shape::TextBox { .. } | Shape::Typewriter { .. }) {
+        return Err(AnnotError::Invalid("comb pitch applies only to text boxes and typewriter text".into()));
+    }
+    let p = crate::valid_comb_pitch(p)
+        .ok_or_else(|| AnnotError::Invalid(format!("comb pitch must be {}\u{2013}{} pt", crate::MIN_COMB_PITCH, crate::MAX_COMB_PITCH)))?;
+    if contents.len() > crate::MAX_COMB_BYTES || crate::comb_cell_count_limited(contents, crate::MAX_COMB_CELLS + 1) > crate::MAX_COMB_CELLS {
+        return Err(AnnotError::Invalid(format!("boxed text can hold at most {} characters", crate::MAX_COMB_CELLS)));
+    }
+    d.set(b"PCCombPitch".to_vec(), Object::Real(p));
+    Ok(())
+}
+
+fn free_text_rect(rect: [f64; 4], turn: i64, text: &str, size: f64, pad: f64, comb: bool) -> [f64; 4] {
+    if comb { rect } else { fit_thai_ink(rect, turn, text, size, pad) }
+}
+
 /// Add a comment; returns its index in the page's `/Annots`.
 pub fn add_annotation(doc: &mut Document, new: &NewAnnotation, meta: &Meta) -> Result<usize, AnnotError> {
     let page = page_ref(doc, new.page)?;
@@ -489,6 +507,7 @@ pub fn add_annotation(doc: &mut Document, new: &NewAnnotation, meta: &Meta) -> R
         }
         _ => {}
     }
+    apply_comb_pitch(&mut d, &new.shape, style.comb_pitch, &new.contents)?;
     match &new.shape {
         Shape::TextBox { font_size, .. } | Shape::Typewriter { font_size, .. } | Shape::Callout { font_size, .. } => {
             if matches!(new.shape, Shape::Typewriter { .. }) {
@@ -508,7 +527,7 @@ pub fn add_annotation(doc: &mut Document, new: &NewAnnotation, meta: &Meta) -> R
                 if matches!(turn, 90 | 180 | 270) {
                     d.set(b"PCTextRotate".to_vec(), Object::Int(turn));
                 }
-                let rect = fit_thai_ink(rect, turn, &new.contents, size, 2.0 + appearance::border_width(&d));
+                let rect = free_text_rect(rect, turn, &new.contents, size, 2.0 + appearance::border_width(&d), style.comb_pitch.is_some());
                 // An oval or a circle goes around the text box, its text wrapped as displayed:
                 // after `/PCTextRotate`, which swaps the box's sides on a quarter-turned page.
                 shape_text_box(&mut d, rect, style.border_shape, style.width);

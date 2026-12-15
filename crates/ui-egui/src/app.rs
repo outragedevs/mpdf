@@ -131,6 +131,7 @@ impl PdfCraftApp {
             lock_answered: None,
             lock_remember: false,
             fill_text_size: fill_sign::TEXT_SIZE,
+            fill_comb_pitch: pdfcraft_engine::DEFAULT_COMB_PITCH,
             fill_tool: fill_sign::FillTool::Signature,
             fill_text_color: [0.0; 3],
             fill_text_border: 0.0,

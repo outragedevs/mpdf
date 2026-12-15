@@ -200,6 +200,7 @@ fn revert_discards_the_typing_in_every_tab_of_the_document() {
                 size: 10.0,
                 color: [0.0; 3],
                 border: Default::default(),
+                comb_pitch: None,
                 focus: false,
             });
             strand(&mut view.stranded, "set aside");

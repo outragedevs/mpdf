@@ -290,6 +290,12 @@ pub enum Edit {
         index: usize,
         shape: BorderShape,
     },
+    /// Set or clear a text box's or typewriter text's comb cell pitch (`/PCCombPitch`, pt).
+    CombPitchAnnotation {
+        page: usize,
+        index: usize,
+        pitch: Option<f64>,
+    },
     /// Comment properties ▸ General / note icon.
     SetAnnotationInfo {
         page: usize,

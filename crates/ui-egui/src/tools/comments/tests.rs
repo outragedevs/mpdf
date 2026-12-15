@@ -88,6 +88,7 @@ fn an_upright_note_on_a_turned_page_is_in_view_where_it_is_drawn() {
         points: Vec::new(),
         text_box: None,
         popup: None,
+        comb_pitch: None,
     };
     let page = PageInfo { width: 140.0, height: 200.0, label: String::new(), crop: [0.0, 0.0, 200.0, 140.0], rotation: 90 };
     let xf = PageXform { rect: Rect::from_min_size(Pos2::ZERO, vec2(140.0, 200.0)), rot: 0, pw: 140.0, ph: 200.0 };
@@ -136,6 +137,7 @@ fn listed(page: usize, index: usize, contents: &str, parent: Option<(usize, usiz
         points: Vec::new(),
         text_box: None,
         popup: None,
+        comb_pitch: None,
     }
 }
 
@@ -233,6 +235,7 @@ fn annotation(subtype: &str, contents: Option<&str>, fill_sign: bool) -> Annotat
         points: Vec::new(),
         text_box: None,
         popup: None,
+        comb_pitch: None,
     }
 }
 
@@ -439,6 +442,7 @@ fn context_menu_colour_submenu_keeps_its_picker_open_and_a_swatch_closes_the_men
             points: Vec::new(),
             text_box: None,
             popup: None,
+            comb_pitch: None,
             no_rotate: false,
         }],
         ..Default::default()
@@ -641,6 +645,7 @@ fn markup_comment_markers_stay_inside_turned_and_zoomed_pages() {
                     points: Vec::new(),
                     text_box: None,
                     popup: None,
+                    comb_pitch: None,
                 };
                 let marker = cx.comment_marker_rect(&a).expect("commented markup has a marker");
                 assert!((marker.width() - 12.0).abs() < 0.001 && (marker.height() - 12.0).abs() < 0.001, "{marker:?}");
@@ -686,6 +691,7 @@ fn stale_comment_state_is_cleared_and_delete_never_hits_non_comment_slots() {
         points: Vec::new(),
         text_box: None,
         popup: None,
+        comb_pitch: None,
     };
     // Page 0 has a Widget at index 0 (not in `info.annotations`), and Text comments at 1 and 2.
     let info = DocInfo {
@@ -770,6 +776,7 @@ fn an_unnamed_shift_clears_state_for_the_old_index() {
         points: Vec::new(),
         text_box: None,
         popup: None,
+        comb_pitch: None,
     };
     let info = DocInfo {
         pages: vec![
@@ -820,6 +827,7 @@ fn a_replace_text_group_makes_replace_text_defaults() {
         points: Vec::new(),
         text_box: None,
         popup: None,
+        comb_pitch: None,
     };
     let all =
         vec![annot(0, "Caret", Some("Replace"), None), annot(1, "StrikeOut", Some("StrikeOutTextEdit"), Some((0, 0))), annot(2, "Caret", None, None)];

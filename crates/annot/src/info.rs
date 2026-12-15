@@ -45,6 +45,8 @@ pub struct Summary {
     pub text_box: Option<[f32; 4]>,
     /// The comment's pop-up window (`/Popup`), when it has one.
     pub popup: Option<PopupInfo>,
+    /// Boxed / comb text cell pitch in points (`/PCCombPitch`), when set on a FreeText comment.
+    pub comb_pitch: Option<f32>,
 }
 
 impl Summary {
@@ -221,6 +223,9 @@ pub fn summaries(doc: &Document) -> Vec<Summary> {
             let grouped = d.name(b"RT") == Some(b"Group");
             let cross_page = grouped && parent.is_some_and(|(p, _)| p != page);
             let (parent, in_reply_to) = if cross_page { (None, None) } else { (parent, in_reply_to) };
+            let comb_pitch = (subtype == "FreeText" && !d.contains(b"CL"))
+                .then(|| d.get(b"PCCombPitch").and_then(|o| doc.resolve(o).as_f64()).and_then(crate::valid_comb_pitch).map(|p| p as f32))
+                .flatten();
             out.push(Summary {
                 page,
                 index,
@@ -251,6 +256,7 @@ pub fn summaries(doc: &Document) -> Vec<Summary> {
                 points,
                 text_box,
                 popup: popup_info(doc, entry.as_ref().map(|r| final_ref(doc, r)), d),
+                comb_pitch,
             });
         }
     }
@@ -328,6 +334,8 @@ pub struct Props {
     pub fill_opacity: Option<f64>,
     /// How opaque a text box's, typewriter text's or callout's text is drawn.
     pub text_opacity: Option<f64>,
+    /// Text boxes and typewriter text: comb cell pitch in points (`/PCCombPitch`), when set.
+    pub comb_pitch: Option<f64>,
 }
 
 /// The current properties of the comment at `(page, index)`.
@@ -373,6 +381,7 @@ pub fn props(doc: &Document, page: usize, index: usize) -> Option<Props> {
         border_shape: (subtype == "FreeText" && !d.contains(b"CL")).then(|| BorderShape::of(d)),
         fill_opacity: fillable(&subtype).then(|| appearance::part_opacity(d).fill),
         text_opacity: (subtype == "FreeText").then(|| appearance::part_opacity(d).text),
+        comb_pitch: appearance::comb_pitch_of(d),
         subtype,
         endings: line_endings_of(d),
     })

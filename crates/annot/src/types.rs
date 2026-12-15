@@ -609,6 +609,9 @@ pub struct Style {
     pub fill_opacity: Option<f64>,
     /// A text box's text's own opacity, 0–1 (`/PCTextOpacity`); `None`: as the fill's.
     pub text_opacity: Option<f64>,
+    /// Fill & Sign boxed / comb text: cell pitch in points (`/PCCombPitch`), placing each
+    /// character centred in its own fixed-width box. `None` for normal flowing text.
+    pub comb_pitch: Option<f64>,
 }
 
 /// The style properties changed by one annotation edit. `None` leaves a property unchanged.
@@ -649,6 +652,7 @@ impl Default for Style {
             text_opacity: None,
             border_color: None,
             border_shape: BorderShape::Rectangle,
+            comb_pitch: None,
         }
     }
 }
@@ -832,3 +836,64 @@ pub(crate) const FLAG_LOCKED: i64 = 128;
 
 /// Size of a note icon (points, unscaled by zoom).
 pub const NOTE_SIZE: f64 = 20.0;
+
+/// Smallest cell pitch (pt) allowed for boxed / comb text (`/PCCombPitch`).
+pub const MIN_COMB_PITCH: f64 = 4.0;
+
+/// Largest cell pitch (pt) allowed for boxed / comb text (`/PCCombPitch`).
+pub const MAX_COMB_PITCH: f64 = 120.0;
+
+/// Default cell pitch (pt) for boxed / comb text (~5.0 mm, standard DIN 5008 form box width).
+pub const DEFAULT_COMB_PITCH: f64 = 14.2;
+
+/// Maximum number of grapheme cells a comb text annotation can hold and draw.
+pub const MAX_COMB_CELLS: usize = 4096;
+
+/// Maximum UTF-8 byte length a comb text annotation can hold and draw.
+pub const MAX_COMB_BYTES: usize = 64 * 1024;
+
+/// Valid comb cell pitch in points, or `None` when non-finite or out of range.
+pub fn valid_comb_pitch(pitch: f64) -> Option<f64> {
+    (pitch.is_finite() && (MIN_COMB_PITCH..=MAX_COMB_PITCH).contains(&pitch)).then_some(pitch)
+}
+
+/// Grapheme clusters laid out in a single-line comb row: line breaks are dropped while spaces
+/// advance one box so a user can skip a printed divider cell, and combining marks stay attached
+/// to their base letter in the same cell.
+pub fn comb_cells(text: &str) -> Vec<&str> {
+    use unicode_segmentation::UnicodeSegmentation;
+    text.graphemes(true).filter(|&g| !matches!(g, "\r" | "\n" | "\r\n")).collect()
+}
+
+/// First `limit` comb cells of `text`, bounding work and allocations for untrusted PDF streams.
+pub fn comb_cells_limited(text: &str, limit: usize) -> Vec<&str> {
+    use unicode_segmentation::UnicodeSegmentation;
+    text.graphemes(true).filter(|&g| !matches!(g, "\r" | "\n" | "\r\n")).take(limit).collect()
+}
+
+/// Count comb cells in `text` up to `limit` without allocating.
+pub fn comb_cell_count_limited(text: &str, limit: usize) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    text.graphemes(true).filter(|&g| !matches!(g, "\r" | "\n" | "\r\n")).take(limit).count()
+}
+
+/// Displayed `(width, height)` in points for a comb text box holding `text` at `font_size` and
+/// cell `pitch`, with border width `border_width` (>= 0).
+pub fn comb_box_size(text: &str, font_size: f64, pitch: f64, border_width: f64) -> (f64, f64) {
+    let bw = border_width.max(0.0);
+    let cells = comb_cell_count_limited(text, MAX_COMB_CELLS).max(1);
+    let dw = cells as f64 * pitch + 2.0 * bw;
+    let dh = (font_size * 1.35 + 2.0 * bw).max(font_size + 4.0 + 2.0 * bw);
+    (dw, dh)
+}
+
+/// Effective font size (pt) for drawing comb cells of width `pitch` so the widest glyph fits
+/// cleanly inside its cell without overlapping neighbours or clipping at the edges.
+pub fn comb_fit_font_size(size: f64, pitch: f64, max_glyph_width_at_size: f64) -> f64 {
+    let max_allowed = (pitch * 0.92).max(1.0);
+    if max_glyph_width_at_size > max_allowed && max_glyph_width_at_size.is_finite() {
+        (size * (max_allowed / max_glyph_width_at_size)).max(1.0)
+    } else {
+        size
+    }
+}

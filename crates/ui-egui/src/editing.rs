@@ -1147,8 +1147,7 @@ impl PdfCraftApp {
     /// the file (and can be flattened) instead of being left on the screen.
     fn commit_open_fill_text(&mut self, i: usize, id: pdfcraft_engine::DocId) -> bool {
         let Some(tb) = self.views.get(i).and_then(|v| v.fill_text.clone()) else { return true };
-        let text = tb.text.trim().to_string();
-        if text.is_empty() {
+        if tb.text.trim().is_empty() {
             if let Some(view) = self.views.get_mut(i) {
                 view.fill_text = None;
             }
@@ -1156,8 +1155,8 @@ impl PdfCraftApp {
         }
         let author = self.comment_prefs.author.clone();
         let rotation = self.session.get(id).map_or(0, |doc| crate::comments::page_rotation(&doc.info, tb.page));
-        let look = crate::fill_sign::TypedLook { color: tb.color, border: tb.border };
-        let edit = crate::fill_sign::typed_with(tb.page, tb.at, &text, tb.size, rotation, &author, look);
+        let look = crate::fill_sign::TypedLook { color: tb.color, border: tb.border, comb_pitch: tb.comb_pitch };
+        let edit = crate::fill_sign::typed_with(tb.page, tb.at, &tb.text, tb.size, rotation, &author, look);
         if self.apply_edit(edit) {
             if let Some(view) = self.views.get_mut(i) {
                 view.fill_text = None;
@@ -1345,6 +1344,7 @@ fn comment_page(edit: &Edit) -> Option<usize> {
         | Edit::FontSizeAnnotation { page, .. }
         | Edit::BorderColorAnnotation { page, .. }
         | Edit::BorderShapeAnnotation { page, .. }
+        | Edit::CombPitchAnnotation { page, .. }
         | Edit::SetAnnotationInfo { page, .. } => Some(*page),
         _ => None,
     }

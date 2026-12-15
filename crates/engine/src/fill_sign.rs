@@ -39,6 +39,13 @@ pub fn text_box_at(rotation: i64, at: [f64; 2], width: f64, height: f64) -> Opti
     signature_image::upright_box(rotation, displayed_offset(rotation, at, 0.0, -height / 2.0), width, height)
 }
 
+/// The user-space box for comb / boxed text on a page turned by `rotation`, with its displayed
+/// top-left corner at `at`, holding `text` at `font_size` and cell `pitch` (with optional border).
+pub fn comb_box_at(rotation: i64, at: [f64; 2], text: &str, font_size: f64, pitch: f64, border: f64) -> Option<[f64; 4]> {
+    let (w, h) = pdfcraft_annot::comb_box_size(text, font_size, pitch, border);
+    text_box_at(rotation, at, w, h)
+}
+
 /// `text` in the script font as the graphic of a visible digital signature, as Fill & Sign types
 /// it. `None` for text with no outlines.
 pub fn typed_signature_graphic(text: &str) -> Option<pdfcraft_sign::Graphic> {

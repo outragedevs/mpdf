@@ -177,6 +177,7 @@ const CASES: &[Case] = &[
                 size: 12.0,
                 color: [0.0, 0.0, 0.0],
                 border: crate::fill_sign::TextBorder::NONE,
+                comb_pitch: None,
                 focus: true,
             });
         },

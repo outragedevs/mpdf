@@ -5581,3 +5581,173 @@ fn ortho_holds_a_vertex_level_or_plumb_with_the_last() {
     assert_eq!(ortho(last, [30.0, 40.0]), [30.0, 20.0], "a tie stays level");
     assert_eq!(ortho(last, last), last);
 }
+
+#[test]
+fn comb_text_draws_centered_cells_respects_spaces_and_rotations() {
+    let pitch = 15.0;
+    for turn in [0i64, 90, 180, 270] {
+        let page_dict = format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Rotate {turn} >>");
+        let mut doc = document_of(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
+            page_dict.as_bytes(),
+        ]);
+        let (dw, dh) = comb_box_size("DE 12", 12.0, pitch, 0.0);
+        let rect = if matches!(turn, 90 | 270) { [100.0, 200.0, 100.0 + dh, 200.0 + dw] } else { [100.0, 200.0, 100.0 + dw, 200.0 + dh] };
+        let shape = Shape::Typewriter { rect, font_size: 12.0 };
+        let mut style = Style::default_for(&shape);
+        style.comb_pitch = Some(pitch);
+        let idx =
+            add_annotation(&mut doc, &NewAnnotation { page: 0, shape, style, contents: "DE 12".into(), author: "Ada".into() }, &meta("c1")).unwrap();
+        let d = &list(&doc, 0)[idx];
+        assert_eq!(comb_pitch_of(d), Some(pitch), "turn={turn}");
+        let ap = ap_content(&doc, d);
+        // Five cells: 'D'(0), 'E'(1), ' '(2 skipped), '1'(3), '2'(4) -> 4 Tj calls.
+        assert_eq!(ap.matches("Tj").count(), 4, "turn={turn}: {ap}");
+        let sum = summaries(&doc);
+        assert_eq!(sum[0].comb_pitch, Some(pitch as f32), "turn={turn}");
+        let p = props(&doc, 0, idx).unwrap();
+        assert_eq!(p.comb_pitch, Some(pitch), "turn={turn}");
+
+        // Changing contents keeps pitch & displayed top-left anchored and grows box width cleanly.
+        set_contents(&mut doc, 0, idx, "DE89 123", &meta("c2")).unwrap();
+        let after = &list(&doc, 0)[idx];
+        assert_eq!(comb_pitch_of(after), Some(pitch), "turn={turn}");
+        assert_eq!(ap_content(&doc, after).matches("Tj").count(), 7, "turn={turn}");
+        let r2: Vec<f64> = after.get(b"Rect").unwrap().as_array().unwrap().iter().filter_map(Object::as_f64).collect();
+        let (got_dw, _) = if matches!(turn, 90 | 270) { (r2[3] - r2[1], r2[2] - r2[0]) } else { (r2[2] - r2[0], r2[3] - r2[1]) };
+        assert!((got_dw - 8.0 * pitch).abs() < 0.05, "turn={turn}: width {got_dw} != {}", 8.0 * pitch);
+    }
+}
+
+#[test]
+fn comb_text_resize_set_pitch_and_validation() {
+    let mut doc = document_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+    ]);
+    let shape = Shape::Typewriter { rect: [100.0, 700.0, 160.0, 718.0], font_size: 12.0 };
+    let mut style = Style::default_for(&shape);
+    style.comb_pitch = Some(15.0);
+    let idx = add_annotation(&mut doc, &NewAnnotation { page: 0, shape, style, contents: "1234".into(), author: "Ada".into() }, &meta("c1")).unwrap();
+
+    // Resizing horizontally updates /PCCombPitch proportionally (80 pt / 4 cells = 20 pt).
+    set_rect(&mut doc, 0, idx, [100.0, 700.0, 180.0, 718.0], &meta("c2")).unwrap();
+    let p = comb_pitch_of(&list(&doc, 0)[idx]).unwrap();
+    assert!((p - 20.0).abs() < 0.01, "expected 20.0, got {p}");
+
+    // set_comb_pitch updates pitch and refits box width (4 * 12 = 48 pt).
+    set_comb_pitch(&mut doc, 0, idx, Some(12.0), &meta("c3")).unwrap();
+    assert_eq!(comb_pitch_of(&list(&doc, 0)[idx]), Some(12.0));
+    let r: Vec<f64> = list(&doc, 0)[idx].get(b"Rect").unwrap().as_array().unwrap().iter().filter_map(Object::as_f64).collect();
+    assert!((r[2] - r[0] - 48.0).abs() < 0.05, "rect={r:?}");
+
+    // Clearing comb pitch switches back to flowing text.
+    set_comb_pitch(&mut doc, 0, idx, None, &meta("c4")).unwrap();
+    assert_eq!(comb_pitch_of(&list(&doc, 0)[idx]), None);
+
+    // Invalid pitch values and unsupported shapes are rejected cleanly.
+    assert!(set_comb_pitch(&mut doc, 0, idx, Some(1.0), &meta("bad1")).is_err());
+    assert!(set_comb_pitch(&mut doc, 0, idx, Some(500.0), &meta("bad2")).is_err());
+    assert!(set_comb_pitch(&mut doc, 0, idx, Some(f64::NAN), &meta("bad3")).is_err());
+
+    let note_idx = add_annotation(&mut doc, &new(0, Shape::Note { at: [50.0, 50.0], icon: NoteIcon::Note }), &meta("n1")).unwrap();
+    assert!(set_comb_pitch(&mut doc, 0, note_idx, Some(14.0), &meta("bad4")).is_err());
+}
+
+#[test]
+fn comb_text_narrow_resize_glyph_fit_circle_border_graphemes_and_rotated_clear() {
+    // 1. Narrowing a 10-cell comb box below 10 * MIN_COMB_PITCH keeps the box wide enough for all 10 cells.
+    let mut doc = document_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+    ]);
+    let shape = Shape::Typewriter { rect: [100.0, 700.0, 250.0, 718.0], font_size: 12.0 };
+    let mut style = Style::default_for(&shape);
+    style.comb_pitch = Some(15.0);
+    let idx =
+        add_annotation(&mut doc, &NewAnnotation { page: 0, shape, style, contents: "WWWWWWWWWW".into(), author: "Ada".into() }, &meta("g1")).unwrap();
+    set_rect(&mut doc, 0, idx, [100.0, 700.0, 130.0, 718.0], &meta("g2")).unwrap();
+    let d = &list(&doc, 0)[idx];
+    assert_eq!(comb_pitch_of(d), Some(MIN_COMB_PITCH));
+    let r: Vec<f64> = d.get(b"Rect").unwrap().as_array().unwrap().iter().filter_map(Object::as_f64).collect();
+    assert!(r[2] - r[0] >= 10.0 * MIN_COMB_PITCH - 0.05, "box widened to hold clamped cells: {r:?}");
+    // Wide 'W' at 12 pt in a 4 pt cell scales down so glyphs do not overlap.
+    let ap = ap_content(&doc, d);
+    assert!(ap.contains(" Tf\n") && ap.matches("Tf").count() >= 2, "expected scaled Tf in narrow cell: {ap}");
+
+    // 2. Circle border wraps the full comb width (not narrow flowing text).
+    set_comb_pitch(&mut doc, 0, idx, Some(16.0), &meta("g3")).unwrap();
+    set_style(&mut doc, 0, idx, StyleChange { color: None, opacity: None, width: Some(1.0), endings: None }, &meta("g4")).unwrap();
+    set_border_shape(&mut doc, 0, idx, BorderShape::Circle, &meta("g5")).unwrap();
+    let rc: Vec<f64> = list(&doc, 0)[idx].get(b"Rect").unwrap().as_array().unwrap().iter().filter_map(Object::as_f64).collect();
+    assert!(rc[2] - rc[0] >= 10.0 * 16.0, "circle must wrap full 160 pt comb row: {rc:?}");
+
+    // 3. Combining marks stay in one grapheme cell; creating > MAX_COMB_CELLS is rejected, while
+    // an externally authored PDF with huge /Contents stays bounded when generating its appearance.
+    assert_eq!(comb_cells("a\u{0308}b"), vec!["a\u{0308}", "b"]);
+    let huge = "X".repeat(MAX_COMB_CELLS + 5);
+    let shape2 = Shape::Typewriter { rect: [50.0, 500.0, 110.0, 518.0], font_size: 10.0 };
+    let mut style2 = Style::default_for(&shape2);
+    style2.comb_pitch = Some(10.0);
+    assert!(
+        add_annotation(&mut doc, &NewAnnotation { page: 0, shape: shape2, style: style2, contents: huge.clone(), author: "Ada".into() }, &meta("g6"))
+            .is_err()
+    );
+    // Externally authored comb annotation with indirect /PCCombPitch and huge /Contents.
+    let mut ext = document_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [4 0 R] >>",
+        format!(
+            "<< /Type /Annot /Subtype /FreeText /IT /FreeTextTypeWriter /Rect [50 500 110 518] /DA (/Helv 10 Tf 0 0 0 rg) /PCCombPitch 5 0 R /Contents ({huge}) >>"
+        )
+        .as_bytes(),
+        b"10.0",
+    ]);
+    let ext_r = ObjRef::new(4, 0);
+    set_appearance(&mut ext, ext_r).unwrap();
+    let ap2 = ap_content(&ext, &list(&ext, 0)[0]);
+    assert!(ap2.matches("Tj").count() <= 10, "huge comb contents bounded to visible cells: {}", ap2.matches("Tj").count());
+    // Indirect /PCCombPitch is also recognised during set_rect (4 chars at 20 pt).
+    let mut ext2 = document_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [4 0 R] >>",
+        b"<< /Type /Annot /Subtype /FreeText /IT /FreeTextTypeWriter /Border [0 0 0] /Rect [50 500 110 518] /DA (/Helv 10 Tf 0 0 0 rg) /PCCombPitch 5 0 R /Contents (1234) >>",
+        b"15.0",
+    ]);
+    set_rect(&mut ext2, 0, 0, [50.0, 500.0, 130.0, 518.0], &meta("e1")).unwrap();
+    assert!((comb_pitch_of(&list(&ext2, 0)[0]).unwrap() - 20.0).abs() < 0.05);
+
+    // 4. Clearing comb_pitch on a normal TextBox without comb_pitch is a no-op (keeps manual rect).
+    let tb_shape = Shape::TextBox { rect: [40.0, 400.0, 200.0, 480.0], font_size: 12.0 };
+    let tb_idx = add_annotation(&mut doc, &new(0, tb_shape), &meta("tb1")).unwrap();
+    let before_rect = list(&doc, 0)[tb_idx].get(b"Rect").cloned();
+    set_comb_pitch(&mut doc, 0, tb_idx, None, &meta("tb2")).unwrap();
+    assert_eq!(list(&doc, 0)[tb_idx].get(b"Rect"), before_rect.as_ref());
+
+    // 5. Clearing comb_pitch on a 90°-rotated page keeps displayed top-left and displayed width.
+    let mut rot = document_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Rotate 90 >>",
+    ]);
+    let (dw, dh) = comb_box_size("DE891234", 12.0, 15.0, 0.0);
+    let srot = Shape::Typewriter { rect: [100.0, 200.0, 100.0 + dh, 200.0 + dw], font_size: 12.0 };
+    let mut strot = Style::default_for(&srot);
+    strot.comb_pitch = Some(15.0);
+    let ridx = add_annotation(
+        &mut rot,
+        &NewAnnotation { page: 0, shape: srot, style: strot, contents: "DE891234".into(), author: "Ada".into() },
+        &meta("r1"),
+    )
+    .unwrap();
+    set_comb_pitch(&mut rot, 0, ridx, None, &meta("r2")).unwrap();
+    let rr: Vec<f64> = list(&rot, 0)[ridx].get(b"Rect").unwrap().as_array().unwrap().iter().filter_map(Object::as_f64).collect();
+    // Displayed top-left on a 90° page is (x0, y0) = (100, 200), displayed width is y1 - y0 = dw.
+    assert!((rr[0] - 100.0).abs() < 0.05 && (rr[1] - 200.0).abs() < 0.05, "kept displayed top-left on 90° page: {rr:?}");
+    assert!((rr[3] - rr[1] - dw).abs() < 0.5, "kept displayed width on 90° page: {rr:?}");
+}

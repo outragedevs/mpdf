@@ -113,6 +113,7 @@ impl PdfCraftApp {
             "flatten_fill_sign": self.flatten_fill_sign_on_save,
             "ask_to_lock_signatures": self.ask_to_lock_signatures,
             "fill_text_size": self.fill_text_size,
+            "fill_comb_pitch": self.fill_comb_pitch,
             "fill_text_border": self.fill_text_default.width,
             "fill_text_border_color": self.fill_text_default.color,
             "fill_text_border_shape": self.fill_text_default.shape.name(),
@@ -432,6 +433,9 @@ impl PdfCraftApp {
         }
         if let Some(size) = v["fill_text_size"].as_f64().and_then(fill_sign::valid_text_size) {
             self.fill_text_size = size;
+        }
+        if let Some(pitch) = v["fill_comb_pitch"].as_f64().and_then(pdfcraft_engine::valid_comb_pitch) {
+            self.fill_comb_pitch = pitch;
         }
         if let Ok(color) = serde_json::from_value::<[f64; 3]>(v["fill_text_color"].clone())
             && let Some(color) = fill_sign::valid_text_color(color)
