@@ -548,12 +548,12 @@ pub(crate) fn page_input(cx: PageToolContext<'_>, input: PageInput<'_>, free: bo
         }
     } else {
         if tool == FillTool::CombText && view.fill_text.is_none() {
-            // Subtle 5-cell guide preview with cell 1 centred on the cursor so the user can aim
-            // straight into the first printed box before clicking.
+            // Subtle 5-cell guide preview with cell 1 centred on the cursor at true PDF scale so
+            // the user can aim straight into the first printed box before clicking.
             let zoom = xf.zoom();
             let (_, box_h) = pdfcraft_engine::comb_box_size("A", text_size, pitch, 0.0);
-            let cell_w = (pitch as f32 * zoom).max(4.0);
-            let cell_h = (box_h as f32 * zoom).max(12.0);
+            let cell_w = (pitch as f32 * zoom).max(0.5);
+            let cell_h = (box_h as f32 * zoom).max(0.5);
             let origin = pos2(pointer.x - cell_w * 0.5, pointer.y - cell_h * 0.5);
             let guide = egui::Rect::from_min_size(origin, vec2(cell_w * 5.0, cell_h));
             let painter = ui.painter().with_clip_rect(xf.rect);
@@ -766,8 +766,9 @@ fn comb_type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info: 
     let pos = xf.norm_to_screen(v[0] / xf.pw, v[1] / xf.ph);
     let zoom = xf.zoom().max(0.05);
     let (_, box_h) = pdfcraft_engine::comb_box_size(&tb.text, tb.size, pitch, 0.0);
-    let cell_w = (pitch as f32 * zoom).max(4.0);
-    let cell_h = (box_h as f32 * zoom).max(16.0);
+    // Keep true PDF cell scale in the live grid so guides never drift relative to the committed PDF.
+    let cell_w = (pitch as f32 * zoom).max(0.5);
+    let cell_h = (box_h as f32 * zoom).max(0.5);
     let cells = pdfcraft_engine::comb_cells(&tb.text);
     let shown_cells = cells.len().max(4);
     let row_w = shown_cells as f32 * cell_w;
@@ -775,10 +776,19 @@ fn comb_type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info: 
     let viewport = view.viewport_rect();
     let bar_pos = if pos.y - bar_h - 4.0 >= viewport.top() { pos2(pos.x, pos.y - bar_h - 4.0) } else { pos2(pos.x, pos.y + cell_h + 4.0) };
 
+    let pass = ctx.cumulative_pass_nr();
+    let controls_open = egui::Popup::is_any_open(ctx) || view.fill_comb_controls_pass >= pass.saturating_sub(1);
     let mut commit = false;
+    let mut defer_commit = false;
     let mut cancel = false;
     let mut keep_focus = false;
     let mut next_pitch = pitch;
+    if controls_open {
+        view.fill_comb_pending_commit = false;
+    } else if view.fill_comb_pending_commit {
+        view.fill_comb_pending_commit = false;
+        commit = true;
+    }
     let accent = Color32::from_rgb(0, 120, 214);
 
     // 1. Live translucent cells & 1:1 right-edge drag handle, fixed at the exact PDF top-left `pos`.
@@ -790,7 +800,7 @@ fn comb_type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info: 
         .constrain(false)
         .show(ctx, |ui| {
             let Some(t) = view.fill_text.as_ref() else { return };
-            let (alloc_rect, _) = ui.allocate_exact_size(vec2(row_w + 12.0, cell_h), Sense::hover());
+            let (alloc_rect, _) = ui.allocate_exact_size(vec2(row_w + 12.0, cell_h.max(20.0)), Sense::hover());
             let row_rect = egui::Rect::from_min_size(alloc_rect.min, vec2(row_w, cell_h));
             let painter = ui.painter();
             painter.rect_filled(row_rect, 0.0, Color32::from_rgba_unmultiplied(255, 255, 255, 115));
@@ -800,14 +810,20 @@ fn comb_type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info: 
                 let x = row_rect.left() + k as f32 * cell_w;
                 painter.line_segment([pos2(x, row_rect.top()), pos2(x, row_rect.bottom())], line);
             }
-            let font = egui::FontId::proportional((t.size as f32 * zoom).max(8.0));
+            let widest = cells
+                .iter()
+                .filter(|&&g| g != " ")
+                .map(|g| pdfcraft_engine::annot_text::text_width(g, t.size))
+                .fold(0.0_f64, f64::max);
+            let draw_size = pdfcraft_engine::comb_fit_font_size(t.size, pitch, widest);
+            let font = egui::FontId::proportional((draw_size as f32 * zoom).max(1.0));
             let text_col = crate::comments::color32(t.color);
-            for (i, ch) in cells.iter().enumerate() {
-                if *ch == ' ' {
+            for (i, &g) in cells.iter().enumerate() {
+                if g == " " {
                     continue;
                 }
                 let center = pos2(row_rect.left() + (i as f32 + 0.5) * cell_w, row_rect.center().y);
-                painter.text(center, egui::Align2::CENTER_CENTER, ch.to_string(), font.clone(), text_col);
+                painter.text(center, egui::Align2::CENTER_CENTER, g, font.clone(), text_col);
             }
             // 1:1 right-edge drag handle: dragging it left/right stretches or shrinks cell pitch
             // so the last character lands squarely inside the last printed box on the scan.
@@ -888,16 +904,26 @@ fn comb_type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info: 
             }
             if keys.take(ui.ctx(), egui::Key::Escape) {
                 cancel = true;
-            } else if keys.take(ui.ctx(), egui::Key::Enter) || (r.lost_focus() && !keep_focus && !commit) {
+            } else if keys.take(ui.ctx(), egui::Key::Enter) {
                 commit = true;
+            } else if r.lost_focus() && !keep_focus && !commit && !controls_open {
+                // Defer lost-focus commit by one frame so toolbar controls rendered later in this
+                // frame (modern hotbar) can claim the click and keep the comb draft open.
+                defer_commit = true;
+                ui.ctx().request_repaint();
             }
         });
+    if defer_commit {
+        view.fill_comb_pending_commit = true;
+    }
 
     if cancel {
         view.fill_text = None;
+        view.fill_comb_pending_commit = false;
         return None;
     }
     if commit {
+        view.fill_comb_pending_commit = false;
         let tb = view.fill_text.take()?;
         if !tb.text.trim().is_empty() {
             let look = TypedLook { color: tb.color, border: tb.border, comb_pitch: tb.comb_pitch };

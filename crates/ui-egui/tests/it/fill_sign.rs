@@ -2939,3 +2939,21 @@ fn fill_sign_comb_text_places_remembers_pitch_and_survives_save() {
     assert_eq!(annot.contents.as_deref(), Some("DE89 01"));
     assert!(annot.comb_pitch.is_some_and(|p| (f64::from(p) - wider).abs() < 0.05));
 }
+
+#[test]
+fn fill_sign_comb_box_spacing_button_keeps_open_draft_and_high_pitch() {
+    let mut h = harness();
+    h.state_mut().fill_comb_pitch = 90.0;
+    assert!(h.state_mut().execute("sign.fill.comb_text"));
+    click(&mut h, 120.0, 240.0);
+    fill_input(&mut h, [egui::Event::Text("AB12".into())]);
+    assert!(h.state().views[0].fill_text.is_some());
+
+    // Clicking the Box spacing button on the toolbar must keep the comb draft open and must not
+    // clamp a remembered pitch above 72 pt down to 72 pt.
+    h.get_by_label("Box spacing").click();
+    h.run_steps(3);
+    assert!(h.state().views[0].fill_text.is_some(), "opening Box spacing popup must not commit/close comb draft");
+    assert!((h.state().fill_comb_pitch - 90.0).abs() < 1e-4, "slider range must preserve pitch > 72 pt");
+    assert!(h.state().session.get(h.state().views[0].id).unwrap().info.annotations.is_empty());
+}

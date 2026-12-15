@@ -5656,3 +5656,62 @@ fn comb_text_resize_set_pitch_and_validation() {
     let note_idx = add_annotation(&mut doc, &new(0, Shape::Note { at: [50.0, 50.0], icon: NoteIcon::Note }), &meta("n1")).unwrap();
     assert!(set_comb_pitch(&mut doc, 0, note_idx, Some(14.0), &meta("bad4")).is_err());
 }
+
+#[test]
+fn comb_text_narrow_resize_glyph_fit_circle_border_graphemes_and_rotated_clear() {
+    // 1. Narrowing a 10-cell comb box below 10 * MIN_COMB_PITCH keeps the box wide enough for all 10 cells.
+    let mut doc = document_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+    ]);
+    let shape = Shape::Typewriter { rect: [100.0, 700.0, 250.0, 718.0], font_size: 12.0 };
+    let mut style = Style::default_for(&shape);
+    style.comb_pitch = Some(15.0);
+    let idx = add_annotation(&mut doc, &NewAnnotation { page: 0, shape, style, contents: "WWWWWWWWWW".into(), author: "Ada".into() }, &meta("g1"))
+        .unwrap();
+    set_rect(&mut doc, 0, idx, [100.0, 700.0, 130.0, 718.0], &meta("g2")).unwrap();
+    let d = &list(&doc, 0)[idx];
+    assert_eq!(comb_pitch_of(d), Some(MIN_COMB_PITCH));
+    let r: Vec<f64> = d.get(b"Rect").unwrap().as_array().unwrap().iter().filter_map(Object::as_f64).collect();
+    assert!(r[2] - r[0] >= 10.0 * MIN_COMB_PITCH - 0.05, "box widened to hold clamped cells: {r:?}");
+    // Wide 'W' at 12 pt in a 4 pt cell scales down so glyphs do not overlap.
+    let ap = ap_content(&doc, d);
+    assert!(ap.contains(" Tf\n") && ap.matches("Tf").count() >= 2, "expected scaled Tf in narrow cell: {ap}");
+
+    // 2. Circle border wraps the full comb width (not narrow flowing text).
+    set_comb_pitch(&mut doc, 0, idx, Some(16.0), &meta("g3")).unwrap();
+    set_style(&mut doc, 0, idx, StyleChange { color: None, opacity: None, width: Some(1.0), endings: None }, &meta("g4")).unwrap();
+    set_border_shape(&mut doc, 0, idx, BorderShape::Circle, &meta("g5")).unwrap();
+    let rc: Vec<f64> = list(&doc, 0)[idx].get(b"Rect").unwrap().as_array().unwrap().iter().filter_map(Object::as_f64).collect();
+    assert!(rc[2] - rc[0] >= 10.0 * 16.0, "circle must wrap full 160 pt comb row: {rc:?}");
+
+    // 3. Combining marks stay in one grapheme cell, and huge /Contents inside a small rect is bounded.
+    assert_eq!(comb_cells("a\u{0308}b"), vec!["a\u{0308}", "b"]);
+    let huge = "X".repeat(20_000);
+    let shape2 = Shape::Typewriter { rect: [50.0, 500.0, 110.0, 518.0], font_size: 10.0 };
+    let mut style2 = Style::default_for(&shape2);
+    style2.comb_pitch = Some(10.0);
+    let idx2 = add_annotation(&mut doc, &NewAnnotation { page: 0, shape: shape2, style: style2, contents: huge, author: "Ada".into() }, &meta("g6"))
+        .unwrap();
+    let ap2 = ap_content(&doc, &list(&doc, 0)[idx2]);
+    assert!(ap2.matches("Tj").count() <= 10, "huge comb contents bounded to visible cells: {}", ap2.matches("Tj").count());
+
+    // 4. Clearing comb_pitch on a 90°-rotated page keeps displayed top-left and displayed width.
+    let mut rot = document_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Rotate 90 >>",
+    ]);
+    let (dw, dh) = comb_box_size("DE891234", 12.0, 15.0, 0.0);
+    let srot = Shape::Typewriter { rect: [100.0, 200.0, 100.0 + dh, 200.0 + dw], font_size: 12.0 };
+    let mut strot = Style::default_for(&srot);
+    strot.comb_pitch = Some(15.0);
+    let ridx = add_annotation(&mut rot, &NewAnnotation { page: 0, shape: srot, style: strot, contents: "DE891234".into(), author: "Ada".into() }, &meta("r1"))
+        .unwrap();
+    set_comb_pitch(&mut rot, 0, ridx, None, &meta("r2")).unwrap();
+    let rr: Vec<f64> = list(&rot, 0)[ridx].get(b"Rect").unwrap().as_array().unwrap().iter().filter_map(Object::as_f64).collect();
+    // Displayed top-left on a 90° page is (x0, y0) = (100, 200), displayed width is y1 - y0 = dw.
+    assert!((rr[0] - 100.0).abs() < 0.05 && (rr[1] - 200.0).abs() < 0.05, "kept displayed top-left on 90° page: {rr:?}");
+    assert!((rr[3] - rr[1] - dw).abs() < 0.5, "kept displayed width on 90° page: {rr:?}");
+}

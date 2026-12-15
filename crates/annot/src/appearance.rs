@@ -1457,23 +1457,40 @@ fn draw_comb_text(
     bw: f64,
     pitch: f64,
 ) {
+    const MAX_DRAWN_COMB_CELLS: usize = 4096;
     let crate::text_style::TextStyle { face, size, .. } = style;
-    let cells = crate::comb_cells(text);
-    let cell_strs: Vec<String> = cells.iter().map(char::to_string).collect();
+    let visible = (((rect[2] - rect[0] - 2.0 * bw).max(0.0) / pitch).ceil().max(0.0) as usize)
+        .saturating_add(1)
+        .min(MAX_DRAWN_COMB_CELLS);
+    let cells = crate::comb_cells_limited(text, visible);
+    let cell_strs: Vec<String> = cells.iter().map(|&g| g.to_owned()).collect();
     let (pieces_per_cell, shaped) = shaped_text::appearance_lines(&cell_strs, fonts);
+    // Scale the row uniformly down when any glyph is wider than its cell so narrow boxes never
+    // overlap neighbours or clip glyphs at the edges.
+    let widest = pieces_per_cell
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| !p.is_empty() && cells.get(*i) != Some(&" "))
+        .map(|(_, p)| shaped_text::pieces_width(p, size, 0.0, |s, sz| face.text_width(s, sz)))
+        .fold(0.0_f64, f64::max);
+    let draw_size = crate::comb_fit_font_size(size, pitch, widest);
+    let res_name = crate::text_style::resource_name(face);
+    if (draw_size - size).abs() > 1e-3 {
+        out.extend_from_slice(format!("/{res_name} {} Tf\n", n(draw_size)).as_bytes());
+    }
     let inner_h = (rect[3] - rect[1] - 2.0 * bw).max(1.0);
     // Centre Helvetica's ascent (0.718) and descent (0.207) vertically inside the cell,
     // matching `pdfcraft_forms::appearance`.
-    let y = rect[1] + bw + (inner_h - 0.925 * size) / 2.0 + 0.207 * size;
+    let y = rect[1] + bw + (inner_h - 0.925 * draw_size) / 2.0 + 0.207 * draw_size;
     let x_start = rect[0] + bw;
     let mut current = None;
     for (i, pieces) in pieces_per_cell.iter().enumerate() {
-        if pieces.is_empty() || cells.get(i) == Some(&' ') {
+        if pieces.is_empty() || cells.get(i) == Some(&" ") {
             continue;
         }
-        let cw = shaped_text::pieces_width(pieces, size, 0.0, |s, size| face.text_width(s, size));
+        let cw = shaped_text::pieces_width(pieces, draw_size, 0.0, |s, sz| face.text_width(s, sz));
         let x = x_start + i as f64 * pitch + (pitch - cw) / 2.0;
-        shaped.show_line(out, pieces, x, y, size, crate::text_style::resource_name(face), win_ansi, |s| face.text_width(s, size), &mut current);
+        shaped.show_line(out, pieces, x, y, draw_size, res_name, win_ansi, |s| face.text_width(s, draw_size), &mut current);
     }
 }
 

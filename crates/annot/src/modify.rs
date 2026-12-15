@@ -372,6 +372,18 @@ fn fitted_box(doc: &Document, r: ObjRef, text: &str) -> Option<[f64; 4]> {
     Some([x0, top - height - 2.0 * pad - 2.0, x0 + w, top])
 }
 
+/// Build a user-space rect of displayed `(dw, dh)` anchored at the displayed top-left corner of
+/// `tb` for page rotation `turn` (`/PCTextRotate`).
+fn rect_from_displayed_top_left(turn: i64, tb: [f64; 4], dw: f64, dh: f64) -> [f64; 4] {
+    let [x0, y0, x1, y1] = normalize(tb);
+    match turn {
+        90 => [x0, y0, x0 + dh, y0 + dw],
+        180 => [x1 - dw, y0, x1, y0 + dh],
+        270 => [x1 - dh, y1 - dw, x1, y1],
+        _ => [x0, y1 - dh, x0 + dw, y1],
+    }
+}
+
 /// Refit a comb FreeText's text box to hold `text` at `size` and `pitch`, keeping its displayed
 /// top-left corner fixed across all page rotations (`/PCTextRotate`). When `keep_height` is true,
 /// the displayed height never shrinks below the box's existing displayed height.
@@ -385,13 +397,7 @@ fn comb_fitted_rect(d: &Dict, tb: [f64; 4], text: &str, size: f64, pitch: f64, k
             dh = dh.max(old_dh);
         }
     }
-    let [x0, y0, x1, y1] = tb;
-    match appearance::text_turn(d) {
-        90 => [x0, y0, x0 + dh, y0 + dw],
-        180 => [x1 - dw, y0, x1, y0 + dh],
-        270 => [x1 - dh, y1 - dw, x1, y1],
-        _ => [x0, y1 - dh, x0 + dw, y1],
-    }
+    rect_from_displayed_top_left(appearance::text_turn(d), tb, dw, dh)
 }
 
 /// Reply to a comment; returns the reply's index in the page's `/Annots`.
@@ -723,14 +729,21 @@ pub fn set_rect(doc: &mut Document, page: usize, index: usize, rect: [f64; 4], m
         }
         let text = text_value(doc, &d, b"Contents").unwrap_or_default();
         let cells = crate::comb_cells(&text).len().max(1);
-        let (new_dw, _) = displayed_sides(&d, norm);
+        let (new_dw, new_dh) = displayed_sides(&d, norm);
         let bw = border_width_of(&d);
         let new_pitch = ((new_dw - 2.0 * bw) / cells as f64).clamp(crate::MIN_COMB_PITCH, crate::MAX_COMB_PITCH);
+        // Never leave the box narrower than its clamped cells need, or trailing characters clip.
+        let min_dw = cells as f64 * new_pitch + 2.0 * bw;
+        let fitted = if new_dw + 1e-4 < min_dw {
+            rect_from_displayed_top_left(appearance::text_turn(&d), norm, min_dw, new_dh)
+        } else {
+            norm
+        };
         let before = d;
         doc.update_dict(r, |d| {
             d.set(b"PCCombPitch".to_vec(), Object::Real(new_pitch));
         })?;
-        let res = apply_text_box(doc, r, norm, meta, false);
+        let res = apply_text_box(doc, r, fitted, meta, false);
         if res.is_err() {
             doc.set(r, Object::Dict(before));
         }
@@ -777,6 +790,10 @@ pub(crate) fn shape_text_box(d: &mut Dict, tb: [f64; 4], shape: BorderShape, wid
 fn text_extent(d: &Dict, wrap: f64) -> [f64; 2] {
     let text = d.get(b"Contents").and_then(|o| o.as_string()).map(PdfString::to_text).unwrap_or_default();
     let (_, size) = appearance::parse_da(d);
+    if let Some(pitch) = appearance::comb_pitch_of(d) {
+        let (dw, dh) = crate::comb_box_size(&text, size, pitch, 0.0);
+        return [dw, dh];
+    }
     let lines = appearance::wrap(&text, size, wrap.max(1.0));
     let widest = lines.iter().map(|l| appearance::text_width(l, size)).fold(0.0, f64::max);
     [widest, appearance::text_lines_height(&lines, size)]
@@ -1380,7 +1397,20 @@ pub fn set_comb_pitch(doc: &mut Document, page: usize, index: usize, pitch: Opti
             let TextStyle { size, .. } = text_style::text_style(&cur, text_style::dr_face(doc, &cur));
             Some(comb_fitted_rect(&cur, tb, &text, size, p, false))
         }
-        (None, _) => fitted_box(doc, r, &text),
+        (None, Some(tb)) => {
+            let TextStyle { face, size, .. } = text_style::text_style(&cur, text_style::dr_face(doc, &cur));
+            let measure = |s: &str, sz: f64| appearance::text_width_in(face, s, sz);
+            let pad = 2.0 + border_width_of(&cur);
+            let (old_dw, _) = displayed_sides(&cur, tb);
+            let dw = if old_dw.is_finite() && old_dw >= 1.0 {
+                old_dw
+            } else {
+                let longest = text.lines().map(|l| measure(l, size)).fold(0.0, f64::max);
+                (longest + 2.0 * pad + 4.0).clamp(40.0, 300.0)
+            };
+            let dh = appearance::text_lines_height(&pdfcraft_fonts::wrap_with(&text, size, (dw - 2.0 * pad).max(1.0), measure), size) + 2.0 * pad + 2.0;
+            Some(rect_from_displayed_top_left(appearance::text_turn(&cur), tb, dw, dh))
+        }
         _ => None,
     };
     let result = match fit {

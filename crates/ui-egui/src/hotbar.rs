@@ -512,8 +512,13 @@ pub(crate) fn active_tool_controls(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: 
                 app.apply_edit(Edit::StyleAnnotation { page, index, color: Some(color), opacity: None, width: None, endings: None });
             }
         }
+        let pass = ui.ctx().cumulative_pass_nr();
+        let mut keep_comb_open = false;
         let resp = icons::button(ui, "a-large-small", 32.0, false, tl!("Font size"));
-        let resized = egui::Popup::menu(&resp)
+        if resp.clicked() || resp.has_focus() {
+            keep_comb_open = true;
+        }
+        let size_popup = egui::Popup::menu(&resp)
             .align(egui::RectAlign::RIGHT_START)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
@@ -528,8 +533,11 @@ pub(crate) fn active_tool_controls(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: 
                 // once per change (a typed value, or the end of a drag), so a drag adds
                 // one undo step and not one per frame.
                 (size.changed() && !size.dragged()) || size.drag_stopped()
-            })
-            .is_some_and(|popup| popup.inner);
+            });
+        if size_popup.is_some() {
+            keep_comb_open = true;
+        }
+        let resized = size_popup.is_some_and(|popup| popup.inner);
         let size = app.fill_text_size;
         if let Some(tb) = app.active_ids().and_then(|(i, _)| app.views.get_mut(i)).and_then(|v| v.fill_text.as_mut()) {
             tb.size = size;
@@ -545,7 +553,10 @@ pub(crate) fn active_tool_controls(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: 
         }
         if current_fill == Some(crate::fill_sign::FillTool::CombText) {
             let pitch_btn = icons::button(ui, "move-horizontal", 32.0, false, tl!("Box spacing"));
-            let pitch_changed = egui::Popup::menu(&pitch_btn)
+            if pitch_btn.clicked() || pitch_btn.has_focus() {
+                keep_comb_open = true;
+            }
+            let pitch_popup = egui::Popup::menu(&pitch_btn)
                 .align(egui::RectAlign::RIGHT_START)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
@@ -553,13 +564,16 @@ pub(crate) fn active_tool_controls(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: 
                     let mm = app.fill_comb_pitch * 25.4 / 72.0;
                     ui.label(egui::RichText::new(format!("{} ({mm:.1} mm)", tl!("Box spacing"))).font(theme::semibold(12.0)));
                     let slider = ui.add(
-                        egui::Slider::new(&mut app.fill_comb_pitch, pdfcraft_engine::MIN_COMB_PITCH..=72.0)
+                        egui::Slider::new(&mut app.fill_comb_pitch, pdfcraft_engine::MIN_COMB_PITCH..=pdfcraft_engine::MAX_COMB_PITCH)
                             .step_by(0.1)
                             .suffix(" pt"),
                     );
                     (slider.changed() && !slider.dragged()) || slider.drag_stopped()
-                })
-                .is_some_and(|popup| popup.inner);
+                });
+            if pitch_popup.is_some() {
+                keep_comb_open = true;
+            }
+            let pitch_changed = pitch_popup.is_some_and(|popup| popup.inner);
             let pitch = app.fill_comb_pitch;
             if let Some(tb) = app.active_ids().and_then(|(i, _)| app.views.get_mut(i)).and_then(|v| v.fill_text.as_mut())
                 && tb.comb_pitch.is_some()
@@ -578,6 +592,11 @@ pub(crate) fn active_tool_controls(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: 
         } else {
             // After the text's own controls, so they keep their place in a bar that scrolls.
             fill_text_border_controls(ui, app, selected_fill_text(app), vertical);
+        }
+        if (keep_comb_open || egui::Popup::is_any_open(ui.ctx()))
+            && let Some(view) = app.active_ids().and_then(|(i, _)| app.views.get_mut(i))
+        {
+            view.keep_comb_draft_open(pass);
         }
     }
     if let QuickTool::Comment(tool) = app.quick_tool {

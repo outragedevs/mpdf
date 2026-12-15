@@ -49,7 +49,7 @@ pub use modify::{
 pub use types::{
     AttachIcon, BorderShape, DEFAULT_COMB_PITCH, FillMark, LineEnding, MAX_COMB_PITCH, MIN_COMB_PITCH, Markup, Meta, NOTE_SIZE, NewAnnotation,
     NoteIcon, OverlayFont, OverlayLook, ReviewState, Rgb, Shape, StampGroup, StampKind, Style, StyleChange, TextReplacement, comb_box_size,
-    comb_cells, ortho, rect_quad, valid_comb_pitch,
+    comb_cells, comb_cells_limited, comb_fit_font_size, ortho, rect_quad, valid_comb_pitch,
 };
 
 pub mod appearance;

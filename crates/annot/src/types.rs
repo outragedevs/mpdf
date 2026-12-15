@@ -851,10 +851,18 @@ pub fn valid_comb_pitch(pitch: f64) -> Option<f64> {
     (pitch.is_finite() && (MIN_COMB_PITCH..=MAX_COMB_PITCH).contains(&pitch)).then_some(pitch)
 }
 
-/// Characters laid out in a single-line comb row: line breaks are dropped while spaces advance
-/// one box so a user can skip a printed divider cell.
-pub fn comb_cells(text: &str) -> Vec<char> {
-    text.chars().filter(|&c| c != '\r' && c != '\n').collect()
+/// Grapheme clusters laid out in a single-line comb row: line breaks are dropped while spaces
+/// advance one box so a user can skip a printed divider cell, and combining marks stay attached
+/// to their base letter in the same cell.
+pub fn comb_cells(text: &str) -> Vec<&str> {
+    use unicode_segmentation::UnicodeSegmentation;
+    text.graphemes(true).filter(|&g| !matches!(g, "\r" | "\n" | "\r\n")).collect()
+}
+
+/// First `limit` comb cells of `text`, bounding work and allocations for untrusted PDF streams.
+pub fn comb_cells_limited(text: &str, limit: usize) -> Vec<&str> {
+    use unicode_segmentation::UnicodeSegmentation;
+    text.graphemes(true).filter(|&g| !matches!(g, "\r" | "\n" | "\r\n")).take(limit).collect()
 }
 
 /// Displayed `(width, height)` in points for a comb text box holding `text` at `font_size` and
@@ -865,4 +873,15 @@ pub fn comb_box_size(text: &str, font_size: f64, pitch: f64, border_width: f64) 
     let dw = cells as f64 * pitch + 2.0 * bw;
     let dh = (font_size * 1.35 + 2.0 * bw).max(font_size + 4.0 + 2.0 * bw);
     (dw, dh)
+}
+
+/// Effective font size (pt) for drawing comb cells of width `pitch` so the widest glyph fits
+/// cleanly inside its cell without overlapping neighbours or clipping at the edges.
+pub fn comb_fit_font_size(size: f64, pitch: f64, max_glyph_width_at_size: f64) -> f64 {
+    let max_allowed = (pitch * 0.92).max(1.0);
+    if max_glyph_width_at_size > max_allowed && max_glyph_width_at_size.is_finite() {
+        (size * (max_allowed / max_glyph_width_at_size)).max(1.0)
+    } else {
+        size
+    }
 }
