@@ -2956,4 +2956,10 @@ fn fill_sign_comb_box_spacing_button_keeps_open_draft_and_high_pitch() {
     assert!(h.state().views[0].fill_text.is_some(), "opening Box spacing popup must not commit/close comb draft");
     assert!((h.state().fill_comb_pitch - 90.0).abs() < 1e-4, "slider range must preserve pitch > 72 pt");
     assert!(h.state().session.get(h.state().views[0].id).unwrap().info.annotations.is_empty());
+
+    // Closing the popup restores keyboard focus to the comb input so the user can keep typing.
+    h.get_by_label("Box spacing").click();
+    h.run_steps(3);
+    fill_input(&mut h, [egui::Event::Text("CD".into())]);
+    assert_eq!(h.state().views[0].fill_text.as_ref().map(|t| t.text.as_str()), Some("AB12CD"));
 }

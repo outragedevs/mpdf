@@ -791,9 +791,10 @@ fn comb_type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info: 
     let axis_r = step_r.normalized();
     let cells = pdfcraft_engine::comb_cells(&tb.text);
     let shown_cells = cells.len().max(4);
+    let handle_cells = if cells.is_empty() { shown_cells } else { cells.len() };
     let corners = [origin, origin + step_r * shown_cells as f32, origin + step_r * shown_cells as f32 + step_d, origin + step_d];
     let row_rect = egui::Rect::from_points(&corners);
-    let handle_center = origin + step_r * shown_cells as f32 + step_d * 0.5;
+    let handle_center = origin + step_r * handle_cells as f32 + step_d * 0.5;
     let handle_size = if axis_r.x.abs() >= axis_r.y.abs() { vec2(12.0, step_d.length().max(20.0)) } else { vec2(step_d.length().max(20.0), 12.0) };
     let handle_rect = egui::Rect::from_center_size(handle_center, handle_size);
     let cells_bounds = row_rect.union(handle_rect);
@@ -806,7 +807,9 @@ fn comb_type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info: 
     };
 
     let pass = ctx.cumulative_pass_nr();
-    let controls_open = egui::Popup::is_any_open(ctx) || view.fill_comb_controls_pass >= pass.saturating_sub(1);
+    let popup_open = egui::Popup::is_any_open(ctx);
+    let controls_open = popup_open || view.fill_comb_controls_pass >= pass.saturating_sub(1);
+    let restore_focus = !popup_open && view.fill_comb_controls_pass > 0 && view.fill_comb_controls_pass == pass.saturating_sub(1);
     let mut commit = false;
     let mut defer_commit = false;
     let mut cancel = false;
@@ -864,9 +867,12 @@ fn comb_type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info: 
             let dragging = handle.dragged_by(egui::PointerButton::Primary);
             if dragging {
                 let delta_along = handle.drag_delta().dot(axis_r);
-                let delta_pt = f64::from(delta_along) / f64::from(zoom);
-                let denom = shown_cells.max(1) as f64;
-                next_pitch = (next_pitch + delta_pt / denom).clamp(pdfcraft_engine::MIN_COMB_PITCH, pdfcraft_engine::MAX_COMB_PITCH);
+                // Convert screen pixels back into PDF user units directly from the projected cell
+                // vector so `/UserUnit != 1` stays 1:1 with the cursor.
+                let px_per_unit = (f64::from(step_r.length()) / pitch).max(0.01);
+                let delta_units = f64::from(delta_along) / px_per_unit;
+                let denom = handle_cells.max(1) as f64;
+                next_pitch = (next_pitch + delta_units / denom).clamp(pdfcraft_engine::MIN_COMB_PITCH, pdfcraft_engine::MAX_COMB_PITCH);
                 keep_focus = true;
             }
             if handle.drag_started_by(egui::PointerButton::Primary) || handle.drag_stopped_by(egui::PointerButton::Primary) || handle.hovered() {
@@ -936,7 +942,7 @@ fn comb_type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info: 
                 t.comb_pitch = Some(next_pitch);
                 changed_pitch = Some(next_pitch);
             }
-            if t.focus || keep_focus {
+            if t.focus || keep_focus || restore_focus {
                 r.request_focus();
                 t.focus = false;
             }
