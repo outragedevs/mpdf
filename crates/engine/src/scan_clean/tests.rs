@@ -594,6 +594,20 @@ fn deskew_preserves_corner_content_or_refuses_to_clip_and_rejects_steep_tilts() 
         other => panic!("expected Straightened with shift-to-fit, got {other:?}"),
     }
 
+    // 1b. A light grey (luma 170) corner marking beside dark text is ALSO protected from clipping!
+    let mut faint = tilted_scan_pixels(W, H, 1, 5.0, false);
+    for y in 0..8 {
+        for x in (W - 8)..W {
+            faint[y * W + x] = 170;
+        }
+    }
+    for y in (H - 8)..H {
+        for x in 0..8 {
+            faint[y * W + x] = 170;
+        }
+    }
+    assert_eq!(deskew::deskew_samples(&faint, 1, W as u32, H as u32, false), deskew::DeskewOutcome::WouldClipEdges);
+
     // 2. A tilted scan with dark markers in BOTH top-right and bottom-left extremes that cannot
     //    fit after rotation: must refuse with WouldClipEdges instead of clipping silently.
     let mut full = tilted_scan_pixels(W, H, 1, 5.0, false);
@@ -634,35 +648,73 @@ fn deskew_leaves_straight_blank_ocr_shared_striped_and_masked_images_untouched()
     assert_eq!(report.images, 0);
     assert!(report.skipped.first().is_some_and(|k| k.reason.contains("text layer")), "{report:?}");
 
-    // Shared image on two pages when only page 1 is selected: refused so unselected page 2 stays untouched.
-    let shared_two = Pdf::new()
+    // Shared image on two pages when only page 1 is selected (including nested inside a Form
+    // XObject on the unselected page): refused so unselected page 2 stays untouched.
+    let shared_in_form = Pdf::new()
         .obj("<< /Type /Catalog /Pages 2 0 R >>")
         .obj("<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>")
         .obj(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {W} {H}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>"))
         .stream(&format!("/Type /XObject /Subtype /Image /Width {W} /Height {H} /ColorSpace /DeviceGray /BitsPerComponent 8"), &tilted)
         .stream("", format!("q {W} 0 0 {H} 0 0 cm /Im0 Do Q"))
-        .obj(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {W} {H}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 7 0 R >>"))
-        .stream("", format!("q {W} 0 0 {H} 0 0 cm /Im0 Do Q"))
+        .obj(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {W} {H}] /Resources << /XObject << /Fm0 8 0 R >> >> /Contents 7 0 R >>"))
+        .stream("", "/Fm0 Do")
+        .stream(
+            &format!("/Type /XObject /Subtype /Form /BBox [0 0 {W} {H}] /Resources << /XObject << /Im0 4 0 R >> >>"),
+            format!("q {W} 0 0 {H} 0 0 cm /Im0 Do Q"),
+        )
         .build();
-    let (mut s, id) = open(shared_two);
+    let (mut s, id) = open(shared_in_form);
     let report = s.enhance_scanned_pages(id, &[0], ScanCleanSettings::deskew_only()).unwrap();
     assert_eq!(report.images, 0);
     assert!(report.skipped.first().is_some_and(|k| k.reason.contains("shared with another page")), "{report:?}");
 
-    // Striped scan (two 35% strips): refuses to tear partial strips.
-    let strip = tilted_scan_pixels(W, 140, 1, 4.0, false);
-    let striped = Pdf::new()
+    // Multi-part scan (two 50/50 strips covering the whole page): refused at page level.
+    let half = tilted_scan_pixels(W, H / 2, 1, 4.0, false);
+    let two_halves = Pdf::new()
         .obj("<< /Type /Catalog /Pages 2 0 R >>")
         .obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
         .obj(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {W} {H}] /Resources << /XObject << /Im0 4 0 R /Im1 5 0 R >> >> /Contents 6 0 R >>"))
-        .stream(&format!("/Type /XObject /Subtype /Image /Width {W} /Height 140 /ColorSpace /DeviceGray /BitsPerComponent 8"), &strip)
-        .stream(&format!("/Type /XObject /Subtype /Image /Width {W} /Height 140 /ColorSpace /DeviceGray /BitsPerComponent 8"), &strip)
-        .stream("", format!("q {W} 0 0 140 0 260 cm /Im0 Do Q q {W} 0 0 140 0 120 cm /Im1 Do Q"))
+        .stream(&format!("/Type /XObject /Subtype /Image /Width {W} /Height {} /ColorSpace /DeviceGray /BitsPerComponent 8", H / 2), &half)
+        .stream(&format!("/Type /XObject /Subtype /Image /Width {W} /Height {} /ColorSpace /DeviceGray /BitsPerComponent 8", H / 2), &half)
+        .stream("", format!("q {W} 0 0 {} 0 {} cm /Im0 Do Q q {W} 0 0 {} 0 0 cm /Im1 Do Q", H / 2, H / 2, H / 2))
         .build();
-    let (mut s, id) = open(striped);
+    let (mut s, id) = open(two_halves);
     let report = s.enhance_scanned_pages(id, &[], ScanCleanSettings::deskew_only()).unwrap();
     assert_eq!(report.images, 0);
-    assert!(report.skipped.iter().all(|k| k.reason.contains("strip")), "{report:?}");
+    assert!(report.skipped.iter().all(|k| k.reason.contains("multiple images")), "{report:?}");
+
+    // Cropped placement (CropBox hides part of the raster): refused so visible content can't shift out.
+    let cropped = Pdf::new()
+        .obj("<< /Type /Catalog /Pages 2 0 R >>")
+        .obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+        .obj(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {W} {H}] /CropBox [20 20 {} {}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>",
+            W - 20,
+            H - 20
+        ))
+        .stream(&format!("/Type /XObject /Subtype /Image /Width {W} /Height {H} /ColorSpace /DeviceGray /BitsPerComponent 8"), &tilted)
+        .stream("", format!("q {W} 0 0 {H} 0 0 cm /Im0 Do Q"))
+        .build();
+    let (mut s, id) = open(cropped);
+    let report = s.enhance_scanned_pages(id, &[], ScanCleanSettings::deskew_only()).unwrap();
+    assert_eq!(report.images, 0);
+    assert!(report.skipped.first().is_some_and(|k| k.reason.contains("cropped or clipped")), "{report:?}");
+
+    // Page with form field / link annotation: refused so overlays stay aligned with the scan.
+    let with_annot = Pdf::new()
+        .obj("<< /Type /Catalog /Pages 2 0 R >>")
+        .obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+        .obj(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {W} {H}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R /Annots [6 0 R] >>"
+        ))
+        .stream(&format!("/Type /XObject /Subtype /Image /Width {W} /Height {H} /ColorSpace /DeviceGray /BitsPerComponent 8"), &tilted)
+        .stream("", format!("q {W} 0 0 {H} 0 0 cm /Im0 Do Q"))
+        .obj("<< /Type /Annot /Subtype /Widget /FT /Tx /T (Field1) /Rect [50 50 150 70] >>")
+        .build();
+    let (mut s, id) = open(with_annot);
+    let report = s.enhance_scanned_pages(id, &[], ScanCleanSettings::deskew_only()).unwrap();
+    assert_eq!(report.images, 0);
+    assert!(report.skipped.first().is_some_and(|k| k.reason.contains("form fields, links or annotations")), "{report:?}");
 
     // Soft-masked and explicit-masked images: refused in both deskew-only and combined modes.
     for (mask_key, expected_word) in [("/SMask 5 0 R", "soft mask"), ("/Mask 5 0 R", "image mask")] {

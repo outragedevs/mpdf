@@ -174,6 +174,7 @@ impl Session {
                 report.not_scanned.push(page);
                 continue;
             }
+            let has_forms = !forms.is_empty();
             // A scan drawn through a Form XObject is a scan all the same: say why it stays.
             for (form, _) in forms {
                 let known = form.object.and_then(|o| forms_reported.iter().find(|(r, _)| *r == o)).and_then(|(_, k)| report.skipped.get_mut(*k));
@@ -189,7 +190,10 @@ impl Session {
                 }
             }
             let page_has_text = settings.deskew && !doc.text_lines(page).is_empty();
-            for (image, share) in images.into_iter().filter(|(_, share)| *share >= PART_OF_SCAN) {
+            let page_has_annots = settings.deskew && page_has_annotations(&editor.cos, page);
+            let scan_images: Vec<_> = images.into_iter().filter(|(_, share)| *share >= PART_OF_SCAN).collect();
+            let multi_part = settings.deskew && (scan_images.len() > 1 || has_forms);
+            for (image, share) in scan_images {
                 let Some(object) = image.object else {
                     report.skipped.push(SkippedImage {
                         pages: vec![page],
@@ -200,8 +204,12 @@ impl Session {
                 };
                 let block = if page_has_text {
                     Some("its page already has a text layer (such as OCR text), which straightening would misalign")
-                } else if settings.deskew && !placement_can_deskew(&image, share) {
-                    Some("it is a partial strip of a page or stretched, so straightening it alone would distort the page")
+                } else if page_has_annots {
+                    Some("its page already has form fields, links or annotations, which straightening would misalign")
+                } else if multi_part {
+                    Some("the page's scan is split into multiple images, so straightening one part alone would distort the page")
+                } else if settings.deskew {
+                    placement_deskew_block(info, &image, share)
                 } else {
                     None
                 };
@@ -219,19 +227,19 @@ impl Session {
             }
         }
         // When deskewing only a subset of pages, refuse to rotate an image object that an
-        // unselected page also draws, so unselected pages are never changed out of scope.
+        // unselected page also references (directly or nested inside a Form XObject), so
+        // unselected pages are never changed out of scope.
         if settings.deskew && wanted.len() < all && !targets.is_empty() {
+            let mut unselected_refs = std::collections::HashSet::new();
             for other in 0..all {
                 if wanted.binary_search(&other).is_ok() {
                     continue;
                 }
-                for image in doc.page_images(other) {
-                    let Some(object) = image.object else { continue };
-                    if let Some(t) = targets.iter_mut().find(|t| t.object == object)
-                        && t.deskew_block.is_none()
-                    {
-                        t.deskew_block = Some("it is shared with another page that was not selected");
-                    }
+                collect_page_xobject_refs(&editor.cos, other, &mut unselected_refs);
+            }
+            for t in &mut targets {
+                if t.deskew_block.is_none() && unselected_refs.contains(&t.object) {
+                    t.deskew_block = Some("it is shared with another page that was not selected");
                 }
             }
         }
@@ -308,27 +316,87 @@ impl ScanCleanJob {
     }
 }
 
-/// Whether one placement of a raster scan covers enough of the page and has near-square,
-/// orthogonal pixels so rotating its pixel buffer in place will not tear a striped scan or shear
-/// an anamorphic (e.g. 200 × 100 dpi fax) image.
-fn placement_can_deskew(image: &pdfcraft_edit::PageImage, share: f64) -> bool {
+/// Whether `page` has any annotations (form fields, links, comments, stamps, etc.) in `/Annots`.
+fn page_has_annotations(cos: &pdfcraft_cos::Document, page: usize) -> bool {
+    let Some(p) = pdfcraft_model::page_at(cos, page) else { return false };
+    let Some(annots) = p.dict.get(b"Annots").map(|a| cos.resolve(a)) else { return false };
+    matches!(&*annots, Object::Array(a) if !a.is_empty())
+}
+
+/// Collect every XObject `ObjRef` reachable from `page`'s `/Resources/XObject` (recursing into
+/// Form XObjects with cycle protection and a depth limit) so shared images referenced inside
+/// nested Forms on unselected pages are detected.
+fn collect_page_xobject_refs(cos: &pdfcraft_cos::Document, page: usize, out: &mut std::collections::HashSet<ObjRef>) {
+    let Some(p) = pdfcraft_model::page_at(cos, page) else { return };
+    let Some(res) = p.dict.get(b"Resources").map(|r| cos.resolve(r)) else { return };
+    let Some(res_dict) = res.as_dict() else { return };
+    let mut visited_forms = std::collections::HashSet::new();
+    collect_xobjects_in_resources(cos, res_dict, 0, &mut visited_forms, out);
+}
+
+fn collect_xobjects_in_resources(
+    cos: &pdfcraft_cos::Document,
+    res_dict: &pdfcraft_cos::Dict,
+    depth: usize,
+    visited_forms: &mut std::collections::HashSet<ObjRef>,
+    out: &mut std::collections::HashSet<ObjRef>,
+) {
+    if depth >= 16 {
+        return;
+    }
+    let Some(xobjs) = res_dict.get(b"XObject").map(|x| cos.resolve(x)) else { return };
+    let Some(xdict) = xobjs.as_dict() else { return };
+    for (_, val) in xdict.iter() {
+        if let Object::Ref(r) = val {
+            out.insert(*r);
+            let target = cos.get(*r);
+            if let Object::Stream(s) = &*target
+                && s.dict.name(b"Subtype") == Some(b"Form")
+                && visited_forms.insert(*r)
+                && let Some(sub_res) = s.dict.get(b"Resources").map(|rr| cos.resolve(rr))
+                && let Some(sub_dict) = sub_res.as_dict()
+            {
+                collect_xobjects_in_resources(cos, sub_dict, depth + 1, visited_forms, out);
+            }
+        }
+    }
+}
+
+/// Reason a raster placement cannot safely be deskewed in place, or `None` when it covers most
+/// of the page unclipped with near-square, orthogonal pixels.
+fn placement_deskew_block(info: &pdfcraft_render::PageInfo, image: &pdfcraft_edit::PageImage, share: f64) -> Option<&'static str> {
     if share < 0.5 || image.width == 0 || image.height == 0 {
-        return false;
+        return Some("it is a partial strip of a page or stretched, so straightening it alone would distort the page");
+    }
+    // Check that CropBox / clipping paths expose essentially the whole raster, so rotating the
+    // unclipped raster cannot push visible content outside the page's visible area.
+    let [ix0, iy0, ix1, iy1] = image.rect;
+    let drawn_area = (ix1 - ix0).max(0.0) * (iy1 - iy0).max(0.0);
+    let [cx0, cy0, cx1, cy1] = info.crop.map(f64::from);
+    let vis = image.visible_rect.unwrap_or(image.rect);
+    let vis_w = (vis[2].min(cx1) - vis[0].max(cx0)).max(0.0);
+    let vis_h = (vis[3].min(cy1) - vis[1].max(cy0)).max(0.0);
+    let vis_area = vis_w * vis_h;
+    if !drawn_area.is_finite() || drawn_area <= 1e-6 || vis_area < drawn_area * 0.98 {
+        return Some("it is cropped or clipped on the page, so straightening could move content outside the visible area");
     }
     let [a, b, c, d, _, _] = image.matrix;
     let len_u = a.hypot(b);
     let len_v = c.hypot(d);
     if !len_u.is_finite() || !len_v.is_finite() || len_u <= 1e-6 || len_v <= 1e-6 {
-        return false;
+        return Some("it is a partial strip of a page or stretched, so straightening it alone would distort the page");
     }
     let ortho = (a * c + b * d).abs() / (len_u * len_v);
     if ortho > 0.05 {
-        return false;
+        return Some("it is a partial strip of a page or stretched, so straightening it alone would distort the page");
     }
     let scale_x = len_u / f64::from(image.width);
     let scale_y = len_v / f64::from(image.height);
     let aspect = (scale_x / scale_y).max(scale_y / scale_x);
-    aspect.is_finite() && aspect <= 1.15
+    if !aspect.is_finite() || aspect > 1.15 {
+        return Some("it is a partial strip of a page or stretched, so straightening it alone would distort the page");
+    }
+    None
 }
 
 /// Image `object` cleaned with `settings`: the new stream, `None` when nothing changes, or why it

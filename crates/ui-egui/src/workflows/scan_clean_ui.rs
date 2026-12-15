@@ -123,7 +123,7 @@ fn summary(r: &ScanCleanReport, deskew_only: bool) -> String {
     if let Some(first) = r.skipped.first() {
         out.push(' ');
         let page = first.pages.first().map_or_else(String::new, |p| (p + 1).to_string());
-        // The reason is the engine's own sentence, in English.
+        let why = crate::i18n::tr(lang, &first.reason);
         out.push_str(&crate::i18n::fmt(
             &crate::i18n::trn(
                 lang,
@@ -131,7 +131,7 @@ fn summary(r: &ScanCleanReport, deskew_only: bool) -> String {
                 "{n} image was left as it was (page {p}: {why}).",
                 "{n} images were left as they were (page {p}: {why}, …).",
             ),
-            &[("p", &page), ("why", &first.reason)],
+            &[("p", &page), ("why", why)],
         ));
     }
     out

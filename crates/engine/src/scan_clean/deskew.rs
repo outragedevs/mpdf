@@ -84,18 +84,29 @@ pub(crate) enum SkewEstimate {
 /// Estimate the skew angle (in degrees, `[-8, +8]`) and straighten `data` without clipping
 /// foreground content.
 pub(crate) fn deskew_samples(data: &[u8], components: usize, width: u32, height: u32, bilevel: bool) -> DeskewOutcome {
-    let (angle, ink_thresh) = match estimate_skew(data, components, width, height) {
-        SkewEstimate::Skewed { angle_deg, ink_thresh } => (angle_deg, ink_thresh),
+    let Some((angle, _ink_thresh)) = (match estimate_skew(data, components, width, height) {
+        SkewEstimate::Skewed { angle_deg, ink_thresh } => Some((angle_deg, ink_thresh)),
         SkewEstimate::AlreadyStraight => return DeskewOutcome::AlreadyStraight,
         SkewEstimate::TooSmall => return DeskewOutcome::TooSmall,
         SkewEstimate::NoConfidentSkew => return DeskewOutcome::NoConfidentSkew,
         SkewEstimate::TooSkewed(a) => return DeskewOutcome::TooSkewed(a),
+    }) else {
+        return DeskewOutcome::NoConfidentSkew;
     };
     let (w, h) = (width as usize, height as usize);
-    let Some((shift_x, shift_y)) = fit_rotated_ink(data, components, w, h, angle, ink_thresh) else {
+    let fill = estimate_paper_fill(data, components, w, h, bilevel);
+    // Use a conservative paper-relative luminance threshold for edge-clip protection so faint
+    // grey stamps, pencil marks or light borders beside dark text are never clipped silently.
+    let content_thresh = if bilevel {
+        128
+    } else {
+        let paper_luma =
+            if components == 1 { fill[0] } else { ((77u32 * u32::from(fill[0]) + 150 * u32::from(fill[1]) + 29 * u32::from(fill[2])) >> 8) as u8 };
+        paper_luma.saturating_sub(MIN_CONTRAST)
+    };
+    let Some((shift_x, shift_y)) = fit_rotated_ink(data, components, w, h, angle, content_thresh) else {
         return DeskewOutcome::WouldClipEdges;
     };
-    let fill = estimate_paper_fill(data, components, w, h, bilevel);
     let Some(rotated) = rotate_samples(data, components, w, h, angle, (shift_x, shift_y), bilevel, fill) else {
         return DeskewOutcome::TooSmall;
     };
@@ -322,14 +333,16 @@ fn extract_interior_ink(luma: &[u8], dw: usize, dh: usize) -> Option<(Vec<(f64, 
     Some((ink, thresh))
 }
 
-/// Classic Otsu threshold maximizing between-class variance on a 256-bin histogram.
+/// Classic Otsu threshold maximizing between-class variance on a 256-bin histogram, taking the
+/// midpoint when the maximum forms a flat plateau between two intensity peaks.
 fn otsu_threshold(hist: &[u64; 256], total: u64) -> u8 {
     let total_f = total as f64;
     let sum_all: f64 = hist.iter().enumerate().map(|(i, &c)| i as f64 * c as f64).sum();
     let mut w_bg = 0.0f64;
     let mut sum_bg = 0.0f64;
     let mut best_var = -1.0f64;
-    let mut best_t = 128u8;
+    let mut best_lo = 128usize;
+    let mut best_hi = 128usize;
     for (t, &count) in hist.iter().enumerate() {
         w_bg += count as f64;
         if w_bg == 0.0 {
@@ -344,12 +357,15 @@ fn otsu_threshold(hist: &[u64; 256], total: u64) -> u8 {
         let m_fg = (sum_all - sum_bg) / w_fg;
         let diff = m_bg - m_fg;
         let between = w_bg * w_fg * diff * diff;
-        if between > best_var {
+        if between > best_var * (1.0 + 1e-12) {
             best_var = between;
-            best_t = t.saturating_add(1).min(255) as u8;
+            best_lo = t;
+            best_hi = t;
+        } else if (between - best_var).abs() <= best_var * 1e-12 {
+            best_hi = t;
         }
     }
-    best_t
+    ((best_lo + best_hi) / 2).saturating_add(1).min(255) as u8
 }
 
 /// Reusable scratch buffers for evaluating horizontal + vertical differential projection energy.
