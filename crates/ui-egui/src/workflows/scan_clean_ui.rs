@@ -137,6 +137,16 @@ fn summary(r: &ScanCleanReport, deskew_only: bool) -> String {
     out
 }
 
+/// Translate known scan-clean engine error wordings into the active UI language, falling back
+/// to the engine text for anything else.
+fn localize_scan_clean_error(err: &EditError) -> String {
+    let raw = err.to_string();
+    if let Some(rest) = raw.strip_prefix("cleaning up the scans failed unexpectedly (").and_then(|s| s.strip_suffix(')')) {
+        return crate::i18n::fmt(tl!("cleaning up the scans failed unexpectedly ({m})"), &[("m", rest)]);
+    }
+    crate::i18n::t(&raw).to_owned()
+}
+
 impl PdfCraftApp {
     /// Clean up the scans on the pages chosen in the dialog, in the background.
     pub fn start_scan_clean(&mut self) {
@@ -176,7 +186,7 @@ impl PdfCraftApp {
         }
         let job = match self.session.scan_clean_job(id, pages, settings) {
             Ok(job) => job,
-            Err(e) => return self.notify(e.to_string()),
+            Err(e) => return self.notify(localize_scan_clean_error(&e)),
         };
         let progress = Arc::new(Mutex::new(ScanCleanProgress { total: job.total(), ..Default::default() }));
         let p = progress.clone();
@@ -258,7 +268,7 @@ impl PdfCraftApp {
                     "Enhancing the scanned pages was cancelled"
                 });
             }
-            Err(e) => self.notify(e.to_string()),
+            Err(e) => self.notify(localize_scan_clean_error(&e)),
         }
     }
 }
