@@ -108,12 +108,13 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
 const MEASURED_ENV: [&str; 3] = ["PDFCRAFT_", "WGPU_", "WEBVIEW2_"];
 
 /// Environment overrides `rds-bench` applies when launching a measured app: turns on the
-/// diagnostics log by default so benchmark runs capture painter summaries, unless the job
-/// explicitly sets `PDFCRAFT_DIAGNOSTICS` (in any ASCII case).
+/// diagnostics log by default for mPDF jobs so benchmark runs capture painter summaries, unless
+/// the job explicitly sets `PDFCRAFT_DIAGNOSTICS` (in any ASCII case). Other measured apps keep
+/// their job environment untouched so fingerprints stay comparable with archived runs.
 #[cfg(any(windows, test))]
-pub fn launch_env(job: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+pub fn launch_env(app: &str, job: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut env = job.clone();
-    if !env.keys().any(|k| k.eq_ignore_ascii_case("PDFCRAFT_DIAGNOSTICS")) {
+    if app.eq_ignore_ascii_case("mpdf") && !env.keys().any(|k| k.eq_ignore_ascii_case("PDFCRAFT_DIAGNOSTICS")) {
         env.insert("PDFCRAFT_DIAGNOSTICS".to_owned(), "1".to_owned());
     }
     env
@@ -250,13 +251,13 @@ mod tests {
     fn launch_env_enables_diagnostics_and_matches_fingerprint() {
         let inherited = [("PDFCRAFT_DIAGNOSTICS", "0")].map(|(k, v)| (k.into(), v.into()));
         let empty = BTreeMap::new();
-        let default_launch = super::launch_env(&empty);
+        let default_launch = super::launch_env("mpdf", &empty);
         assert_eq!(default_launch.get("PDFCRAFT_DIAGNOSTICS").map(String::as_str), Some("1"));
         let default_fp = super::effective_env(inherited.clone().into_iter(), &default_launch);
         assert_eq!(default_fp.get("PDFCRAFT_DIAGNOSTICS").map(String::as_str), Some("1"));
 
         let explicit_off = BTreeMap::from([("PDFCRAFT_DIAGNOSTICS".to_owned(), "0".to_owned())]);
-        let off_launch = super::launch_env(&explicit_off);
+        let off_launch = super::launch_env("mPDF", &explicit_off);
         assert_eq!(off_launch.get("PDFCRAFT_DIAGNOSTICS").map(String::as_str), Some("0"));
         let off_fp = super::effective_env(inherited.into_iter(), &off_launch);
         assert_eq!(off_fp.get("PDFCRAFT_DIAGNOSTICS").map(String::as_str), Some("0"));
@@ -264,9 +265,12 @@ mod tests {
 
         // Case-insensitive job key is respected instead of inserting a duplicate.
         let lower_off = BTreeMap::from([("pdfcraft_diagnostics".to_owned(), "0".to_owned())]);
-        let lower_launch = super::launch_env(&lower_off);
+        let lower_launch = super::launch_env("mpdf", &lower_off);
         assert_eq!(lower_launch.len(), 1);
         assert_eq!(lower_launch.get("pdfcraft_diagnostics").map(String::as_str), Some("0"));
+
+        // Non-mPDF readers (such as Acrobat) keep their environment untouched.
+        assert!(super::launch_env("acrobat", &empty).is_empty());
     }
 
     #[test]
