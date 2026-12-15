@@ -2963,3 +2963,66 @@ fn fill_sign_comb_box_spacing_button_keeps_open_draft_and_high_pitch() {
     fill_input(&mut h, [egui::Event::Text("CD".into())]);
     assert_eq!(h.state().views[0].fill_text.as_ref().map(|t| t.text.as_str()), Some("AB12CD"));
 }
+
+#[test]
+fn fill_sign_comb_text_auto_snaps_to_printed_boxes_on_click() {
+    // Build a synthetic scanned form image (300 × 400 at 72 dpi = 300 × 400 pt) with two box rows:
+    // - Row 1: 5 boxes at view x = 100..180 (pitch 16 pt), view y = 140..164 (height 24 pt -> size ~14.5 pt)
+    // - Row 2: 5 boxes at view x = 100..160 (pitch 12 pt), view y = 210..226 (height 16 pt -> size ~10.5 pt)
+    let img = image::GrayImage::from_fn(300, 400, |x, y| {
+        let row1_h = (100..=180).contains(&x) && (y == 140 || y == 164);
+        let row1_v = (140..=164).contains(&y) && (100..=180).contains(&x) && (x - 100).is_multiple_of(16);
+        let row2_h = (100..=160).contains(&x) && (y == 210 || y == 226);
+        let row2_v = (210..=226).contains(&y) && (100..=160).contains(&x) && (x - 100).is_multiple_of(12);
+        image::Luma([if row1_h || row1_v || row2_h || row2_v { 20 } else { 248 }])
+    });
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let pdf = pdfcraft_engine::Session::new().create_from_images(&[("boxes.png".into(), png)]).unwrap();
+    let mut h = harness_bytes(&pdf);
+    h.state_mut().run_inline = true;
+    assert!(h.state_mut().execute("sign.fill.comb_text"));
+    // Click slightly off-center inside Row 1 cell 0 (user x = 110, user y = 248 -> view x = 110, y = 152).
+    click(&mut h, 110.0, 248.0);
+    h.run_steps(2);
+    let tb = h.state().views[0].fill_text.clone().expect("comb draft should open");
+    let snapped_pitch = tb.comb_pitch.expect("comb pitch");
+    assert!((snapped_pitch - 16.0).abs() <= 0.6, "expected auto-snapped pitch ~16 pt, got {snapped_pitch}");
+    assert!((tb.at[0] - 100.0).abs() <= 1.2, "expected left edge snapped to x=100, got {:?}", tb.at);
+    // Hotbar must not overwrite the snapped font size back to default 10 pt.
+    assert!(tb.size >= 13.0, "expected snapped font size >= 13 pt for 24 pt box, got {}", tb.size);
+
+    // Type into Row 1, then click directly into Row 2 (committing Row 1 and snapping Row 2 in one click!).
+    fill_input(&mut h, [egui::Event::Text("12345".into())]);
+    click(&mut h, 106.0, 182.0); // user y = 182 -> view y = 218 (center of Row 2)
+    h.run_steps(2);
+    let doc_id = h.state().views[0].id;
+    let props = h.state().session.get(doc_id).unwrap().comment_props(0, 0).expect("Row 1 committed");
+    assert!(props.font_size.is_some_and(|s| s >= 13.0), "saved Row 1 should keep snapped font size: {props:?}");
+    let row2_tb = h.state().views[0].fill_text.clone().expect("Row 2 draft should open");
+    assert!((row2_tb.comb_pitch.unwrap() - 12.0).abs() <= 0.6, "Row 2 should auto-snap after Row 1 commit: {:?}", row2_tb.comb_pitch);
+    assert!((row2_tb.at[0] - 100.0).abs() <= 1.2, "Row 2 left wall {:?}", row2_tb.at);
+
+    // Background worker mode (`run_inline = false`) also snaps without blocking the UI thread
+    // (clicking Row 2 cell 1, which is empty after Escape cancelled its draft).
+    fill_key(&mut h, egui::Key::Escape);
+    h.state_mut().run_inline = false;
+    click(&mut h, 118.0, 182.0);
+    for _ in 0..80 {
+        if h.state().views[0].fill_text.as_ref().and_then(|t| t.comb_pitch).is_some_and(|p| (p - 12.0).abs() <= 0.6) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.run_steps(2);
+    }
+    let async_tb = h.state().views[0].fill_text.clone().expect("async comb draft should stay open");
+    assert!((async_tb.comb_pitch.unwrap() - 12.0).abs() <= 0.6, "async snap pitch {:?}", async_tb.comb_pitch);
+    assert!((async_tb.at[0] - 112.0).abs() <= 1.2, "async snap cell 1 left wall {:?}", async_tb.at);
+
+    // Clicking blank space elsewhere falls back to the remembered default pitch without false snap.
+    fill_key(&mut h, egui::Key::Escape);
+    h.state_mut().run_inline = true;
+    click(&mut h, 110.0, 320.0);
+    let fallback = h.state().views[0].fill_text.as_ref().and_then(|t| t.comb_pitch).unwrap();
+    assert!((fallback - pdfcraft_engine::DEFAULT_COMB_PITCH).abs() < 1e-4, "blank area should keep default pitch, got {fallback}");
+}

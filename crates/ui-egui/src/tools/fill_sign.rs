@@ -220,6 +220,104 @@ impl FillTool {
     }
 }
 
+/// Background click-to-snap box detection attached to an open `CombText` draft so clicking a
+/// scanned page never blocks the UI thread while rendering the local detection strip.
+pub(crate) struct CombSnapRun {
+    pub page: usize,
+    pub initial_at: [f64; 2],
+    pub initial_size: f64,
+    pub initial_pitch: f64,
+    pub state: CombSnapState,
+}
+
+pub(crate) enum CombSnapState {
+    /// Queued on click before `process_pending_edits()` commits any previous draft, so the job is
+    /// constructed from the post-commit document state.
+    Requested { at_user: [f64; 2] },
+    /// Submitted to the single bounded [`CombSnapWorker`] thread with document generations.
+    Submitted { token: u64, edit_gen: u64, layers_gen: u64 },
+}
+
+struct CombSnapMailbox {
+    latest_token: u64,
+    pending: Option<(u64, pdfcraft_engine::CombSnapJob, egui::Context)>,
+    done: Option<(u64, Option<pdfcraft_engine::CombSnap>)>,
+    shutdown: bool,
+}
+
+/// Single reusable background worker for click-to-snap box detection. Rapid clicks replace the
+/// single pending slot so at most one local render strip is ever in flight.
+pub(crate) struct CombSnapWorker {
+    shared: std::sync::Arc<(std::sync::Mutex<CombSnapMailbox>, std::sync::Condvar)>,
+}
+
+impl CombSnapWorker {
+    pub(crate) fn spawn() -> Option<Self> {
+        let shared = std::sync::Arc::new((
+            std::sync::Mutex::new(CombSnapMailbox { latest_token: 0, pending: None, done: None, shutdown: false }),
+            std::sync::Condvar::new(),
+        ));
+        let worker_shared = shared.clone();
+        std::thread::Builder::new()
+            .name("pdfcraft-comb-snap".into())
+            .spawn(move || {
+                loop {
+                    let next = {
+                        let Ok(mut mb) = worker_shared.0.lock() else { return };
+                        while !mb.shutdown && mb.pending.is_none() {
+                            let Ok(guard) = worker_shared.1.wait(mb) else { return };
+                            mb = guard;
+                        }
+                        if mb.shutdown {
+                            return;
+                        }
+                        mb.pending.take()
+                    };
+                    let Some((token, job, wake)) = next else { continue };
+                    let detected = job.run();
+                    let should_wake = {
+                        let Ok(mut mb) = worker_shared.0.lock() else { return };
+                        if mb.latest_token == token && !mb.shutdown {
+                            mb.done = Some((token, detected));
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_wake {
+                        wake.request_repaint();
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { shared })
+    }
+
+    pub(crate) fn submit(&self, token: u64, job: pdfcraft_engine::CombSnapJob, wake: egui::Context) {
+        if let Ok(mut mb) = self.shared.0.lock() {
+            mb.latest_token = token;
+            mb.pending = Some((token, job, wake));
+            mb.done = None;
+            self.shared.1.notify_one();
+        }
+    }
+
+    pub(crate) fn take_done(&self, token: u64) -> Option<Option<pdfcraft_engine::CombSnap>> {
+        let Ok(mut mb) = self.shared.0.try_lock() else { return None };
+        if mb.done.as_ref().is_some_and(|(t, _)| *t == token) { mb.done.take().map(|(_, res)| res) } else { None }
+    }
+}
+
+impl Drop for CombSnapWorker {
+    fn drop(&mut self) {
+        if let Ok(mut mb) = self.shared.0.lock() {
+            mb.shutdown = true;
+            mb.pending = None;
+            self.shared.1.notify_one();
+        }
+    }
+}
+
 /// Text being typed onto a page: (page, top-left in user space, text, focus requested).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypeBox {
@@ -596,18 +694,28 @@ pub(crate) fn page_input(cx: PageToolContext<'_>, input: PageInput<'_>, free: bo
             }) {
                 return None;
             }
-            let (box_at, box_pitch) = if tool == FillTool::CombText {
+            let (box_at, box_size, box_pitch) = if tool == FillTool::CombText {
                 let (_, box_h) = pdfcraft_engine::comb_box_size("A", text_size, pitch, 0.0);
-                // Place cell 1 centred on the clicked point.
-                (pdfcraft_engine::displayed_offset(rotation, at, -pitch * 0.5, box_h * 0.5), Some(pitch))
+                // Place cell 1 centred on the clicked point immediately (0 ms UI lag); queue a
+                // post-commit background job to snap to printed boxes without blocking the UI.
+                let initial_at = pdfcraft_engine::displayed_offset(rotation, at, -pitch * 0.5, box_h * 0.5);
+                view.comb_snap = Some(CombSnapRun {
+                    page,
+                    initial_at,
+                    initial_size: text_size,
+                    initial_pitch: pitch,
+                    state: CombSnapState::Requested { at_user: at },
+                });
+                (initial_at, text_size, Some(pitch))
             } else {
-                (top, None)
+                view.comb_snap = None;
+                (top, text_size, None)
             };
             let open = view.fill_text.replace(TypeBox {
                 page,
                 at: box_at,
                 text: String::new(),
-                size: text_size,
+                size: box_size,
                 color: text_color,
                 border: if box_pitch.is_some() { TextBorder::NONE } else { text_border },
                 comb_pitch: box_pitch,

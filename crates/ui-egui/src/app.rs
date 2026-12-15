@@ -132,6 +132,8 @@ impl PdfCraftApp {
             lock_remember: false,
             fill_text_size: fill_sign::TEXT_SIZE,
             fill_comb_pitch: pdfcraft_engine::DEFAULT_COMB_PITCH,
+            comb_snap_worker: None,
+            comb_snap_seq: 0,
             fill_tool: fill_sign::FillTool::Signature,
             fill_text_color: [0.0; 3],
             fill_text_border: 0.0,
@@ -1065,6 +1067,7 @@ impl PdfCraftApp {
         self.poll_ocr();
         self.poll_optimize();
         self.poll_scan_clean();
+        self.poll_comb_snap(ctx);
         self.poll_action();
         self.process_file_requests();
         self.process_picked();
@@ -1074,6 +1077,70 @@ impl PdfCraftApp {
         self.attend_save_prompt(ctx);
         self.sync_native_menu(ctx);
         self.sync_titles(ctx);
+    }
+
+    fn poll_comb_snap(&mut self, ctx: &egui::Context) {
+        use crate::fill_sign::{CombSnapRun, CombSnapState, CombSnapWorker};
+
+        for view in &mut self.views {
+            if view.fill_text.is_none() {
+                view.comb_snap = None;
+                continue;
+            }
+            let Some(run) = view.comb_snap.take() else { continue };
+            let Some(doc) = self.session.get(view.id) else { continue };
+            let (edit_now, layers_now) = (doc.edit_generation(), doc.layers_generation());
+            let still_matches = |tb: &crate::fill_sign::TypeBox| {
+                tb.page == run.page && tb.at == run.initial_at && tb.size == run.initial_size && tb.comb_pitch == Some(run.initial_pitch)
+            };
+            if !view.fill_text.as_ref().is_some_and(still_matches) {
+                continue;
+            }
+            match run.state {
+                CombSnapState::Requested { at_user } => {
+                    let Some(job) = doc.comb_snap_job(run.page, at_user) else { continue };
+                    if self.run_inline {
+                        if let Some(snap) = job.run()
+                            && let Some(tb) = view.fill_text.as_mut().filter(|tb| still_matches(tb))
+                        {
+                            tb.at = snap.at;
+                            tb.comb_pitch = Some(snap.comb_pitch);
+                            tb.size = snap.font_size;
+                        }
+                    } else {
+                        if self.comb_snap_worker.is_none() {
+                            self.comb_snap_worker = CombSnapWorker::spawn();
+                        }
+                        if let Some(worker) = &self.comb_snap_worker {
+                            self.comb_snap_seq = self.comb_snap_seq.wrapping_add(1).max(1);
+                            let token = self.comb_snap_seq;
+                            worker.submit(token, job, ctx.clone());
+                            view.comb_snap =
+                                Some(CombSnapRun { state: CombSnapState::Submitted { token, edit_gen: edit_now, layers_gen: layers_now }, ..run });
+                        }
+                    }
+                }
+                CombSnapState::Submitted { token, edit_gen, layers_gen } => {
+                    if edit_now != edit_gen || layers_now != layers_gen {
+                        continue;
+                    }
+                    let Some(worker) = &self.comb_snap_worker else { continue };
+                    match worker.take_done(token) {
+                        Some(Some(snap)) => {
+                            if let Some(tb) = view.fill_text.as_mut().filter(|tb| still_matches(tb)) {
+                                tb.at = snap.at;
+                                tb.comb_pitch = Some(snap.comb_pitch);
+                                tb.size = snap.font_size;
+                            }
+                        }
+                        Some(None) => {}
+                        None => {
+                            view.comb_snap = Some(CombSnapRun { state: CombSnapState::Submitted { token, edit_gen, layers_gen }, ..run });
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn ui_unguarded(&mut self, ui: &mut egui::Ui) {

@@ -788,6 +788,8 @@ pub struct DocView {
     pub area_choice: Option<crate::zoom_snap::AreaChoice>,
     /// Fill & Sign text being typed.
     pub fill_text: Option<crate::fill_sign::TypeBox>,
+    /// Background click-to-snap box detection for the open `CombText` draft.
+    pub(crate) comb_snap: Option<crate::fill_sign::CombSnapRun>,
     /// Last egui pass in which Fill & Sign hotbar controls were active, keeping an open comb
     /// draft alive while the user adjusts spacing/font/colour.
     pub(crate) fill_comb_controls_pass: u64,
@@ -1242,6 +1244,7 @@ impl DocView {
             area_pick: None,
             area_choice: None,
             fill_text: None,
+            comb_snap: None,
             fill_comb_controls_pass: 0,
             fill_comb_pending_commit: false,
             fill_signature_page: None,
