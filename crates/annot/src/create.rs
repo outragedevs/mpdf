@@ -318,7 +318,7 @@ fn apply_comb_pitch(d: &mut Dict, shape: &Shape, pitch: Option<f64>, contents: &
     }
     let p = crate::valid_comb_pitch(p)
         .ok_or_else(|| AnnotError::Invalid(format!("comb pitch must be {}\u{2013}{} pt", crate::MIN_COMB_PITCH, crate::MAX_COMB_PITCH)))?;
-    if crate::comb_cells_limited(contents, crate::MAX_COMB_CELLS + 1).len() > crate::MAX_COMB_CELLS {
+    if crate::comb_cell_count_limited(contents, crate::MAX_COMB_CELLS + 1) > crate::MAX_COMB_CELLS {
         return Err(AnnotError::Invalid(format!("boxed text can hold at most {} characters", crate::MAX_COMB_CELLS)));
     }
     d.set(b"PCCombPitch".to_vec(), Object::Real(p));

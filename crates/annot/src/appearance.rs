@@ -1454,20 +1454,22 @@ fn draw_comb_text(out: &mut Vec<u8>, fonts: &mut Dict, style: crate::text_style:
     let cells = crate::comb_cells_limited(text, visible);
     let cell_strs: Vec<String> = cells.iter().map(|&g| g.to_owned()).collect();
     let (pieces_per_cell, shaped) = shaped_text::appearance_lines(&cell_strs, fonts);
-    // Scale the row uniformly down when any glyph is wider than its cell so narrow boxes never
-    // overlap neighbours or clip glyphs at the edges.
+    let inner_h = (rect[3] - rect[1] - 2.0 * bw).max(1.0);
+    // Scale the row uniformly down when any glyph is wider than its cell or taller than the box
+    // height so narrow/short boxes never overlap neighbours or clip glyphs at the edges.
     let widest = pieces_per_cell
         .iter()
         .enumerate()
         .filter(|(i, p)| !p.is_empty() && cells.get(*i) != Some(&" "))
         .map(|(_, p)| shaped_text::pieces_width(p, size, 0.0, |s, sz| face.text_width(s, sz)))
         .fold(0.0_f64, f64::max);
-    let draw_size = crate::comb_fit_font_size(size, pitch, widest);
+    let width_fit = crate::comb_fit_font_size(size, pitch, widest);
+    let height_fit = (inner_h / 0.925).max(1.0);
+    let draw_size = width_fit.min(height_fit);
     let res_name = crate::text_style::resource_name(face);
     if (draw_size - size).abs() > 1e-3 {
         out.extend_from_slice(format!("/{res_name} {} Tf\n", n(draw_size)).as_bytes());
     }
-    let inner_h = (rect[3] - rect[1] - 2.0 * bw).max(1.0);
     // Centre Helvetica's ascent (0.718) and descent (0.207) vertically inside the cell,
     // matching `pdfcraft_forms::appearance`.
     let y = rect[1] + bw + (inner_h - 0.925 * draw_size) / 2.0 + 0.207 * draw_size;

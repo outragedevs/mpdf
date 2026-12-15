@@ -590,6 +590,12 @@ pub(crate) fn page_input(cx: PageToolContext<'_>, input: PageInput<'_>, free: bo
             // deselects, as a comment tool's note or text box does: Escape then closes the box and
             // leaves the tool in two presses.
             view.comments.clear_selection();
+            if view.fill_text.as_ref().is_some_and(|tb| {
+                tb.comb_pitch.is_some()
+                    && pdfcraft_engine::comb_cell_count_limited(&tb.text, pdfcraft_engine::MAX_COMB_CELLS + 1) > pdfcraft_engine::MAX_COMB_CELLS
+            }) {
+                return None;
+            }
             let (box_at, box_pitch) = if tool == FillTool::CombText {
                 let (_, box_h) = pdfcraft_engine::comb_box_size("A", text_size, pitch, 0.0);
                 // Place cell 1 centred on the clicked point.
@@ -835,12 +841,21 @@ fn comb_type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info: 
             let draw_size = pdfcraft_engine::comb_fit_font_size(t.size, pitch, widest);
             let font = egui::FontId::proportional((draw_size as f32 * zoom).max(1.0));
             let text_col = crate::comments::color32(t.color);
+            let angle = axis_r.y.atan2(axis_r.x);
             for (i, &g) in cells.iter().enumerate() {
                 if g == " " {
                     continue;
                 }
                 let center = origin + step_r * (i as f32 + 0.5) + step_d * 0.5;
-                painter.text(center, egui::Align2::CENTER_CENTER, g, font.clone(), text_col);
+                if angle.abs() < 1e-3 {
+                    painter.text(center, egui::Align2::CENTER_CENTER, g, font.clone(), text_col);
+                } else {
+                    let galley = painter.layout_no_wrap(g.to_owned(), font.clone(), text_col);
+                    let half = galley.size() * 0.5;
+                    let (sin, cos) = angle.sin_cos();
+                    let top_left = center - vec2(half.x * cos - half.y * sin, half.x * sin + half.y * cos);
+                    painter.add(egui::epaint::TextShape::new(top_left, galley, text_col).with_angle(angle));
+                }
             }
             // 1:1 end-edge drag handle along the row's text axis: dragging it stretches or shrinks
             // cell pitch so the last character lands squarely inside the last printed box.
@@ -883,6 +898,7 @@ fn comb_type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info: 
                         let r = ui
                             .add(
                                 egui::TextEdit::singleline(&mut t.text)
+                                    .char_limit(pdfcraft_engine::MAX_COMB_CELLS)
                                     .desired_width(edit_w)
                                     .background_color(Color32::WHITE)
                                     .text_color(crate::comments::color32(t.color))
@@ -943,6 +959,12 @@ fn comb_type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info: 
     }
     if commit {
         view.fill_comb_pending_commit = false;
+        let too_long = view.fill_text.as_ref().is_some_and(|tb| {
+            pdfcraft_engine::comb_cell_count_limited(&tb.text, pdfcraft_engine::MAX_COMB_CELLS + 1) > pdfcraft_engine::MAX_COMB_CELLS
+        });
+        if too_long {
+            return None;
+        }
         let tb = view.fill_text.take()?;
         if !tb.text.trim().is_empty() {
             let look = TypedLook { color: tb.color, border: tb.border, comb_pitch: tb.comb_pitch };

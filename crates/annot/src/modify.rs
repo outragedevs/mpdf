@@ -302,8 +302,7 @@ pub fn set_contents(doc: &mut Document, page: usize, index: usize, text: &str, m
     let before = annot_dict(doc, r);
     let free_text = before.name(b"Subtype") == Some(b"FreeText");
     refuse_undrawable_thai(free_text, text)?;
-    if free_text && comb_pitch_in(doc, &before).is_some() && crate::comb_cells_limited(text, crate::MAX_COMB_CELLS + 1).len() > crate::MAX_COMB_CELLS
-    {
+    if free_text && comb_pitch_in(doc, &before).is_some() && crate::comb_cell_count_limited(text, crate::MAX_COMB_CELLS + 1) > crate::MAX_COMB_CELLS {
         return Err(AnnotError::Invalid(format!("boxed text can hold at most {} characters", crate::MAX_COMB_CELLS)));
     }
     let snug = free_text && is_snug(&before);
@@ -741,7 +740,7 @@ pub fn set_rect(doc: &mut Document, page: usize, index: usize, rect: [f64; 4], m
             return Err(AnnotError::Invalid("invalid rectangle (too small)".into()));
         }
         let text = text_value(doc, &d, b"Contents").unwrap_or_default();
-        let cells = crate::comb_cells(&text).len().max(1);
+        let cells = crate::comb_cell_count_limited(&text, crate::MAX_COMB_CELLS).max(1);
         let (new_dw, new_dh) = displayed_sides(&d, norm);
         let bw = border_width_of(&d);
         let new_pitch = ((new_dw - 2.0 * bw) / cells as f64).clamp(crate::MIN_COMB_PITCH, crate::MAX_COMB_PITCH);
@@ -1397,7 +1396,7 @@ pub fn set_comb_pitch(doc: &mut Document, page: usize, index: usize, pitch: Opti
     }
     if pitch.is_some() {
         let cur_text = text_value(doc, &d, b"Contents").unwrap_or_default();
-        if crate::comb_cells_limited(&cur_text, crate::MAX_COMB_CELLS + 1).len() > crate::MAX_COMB_CELLS {
+        if crate::comb_cell_count_limited(&cur_text, crate::MAX_COMB_CELLS + 1) > crate::MAX_COMB_CELLS {
             return Err(AnnotError::Invalid(format!("boxed text can hold at most {} characters", crate::MAX_COMB_CELLS)));
         }
     }

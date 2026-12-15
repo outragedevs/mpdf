@@ -868,11 +868,17 @@ pub fn comb_cells_limited(text: &str, limit: usize) -> Vec<&str> {
     text.graphemes(true).filter(|&g| !matches!(g, "\r" | "\n" | "\r\n")).take(limit).collect()
 }
 
+/// Count comb cells in `text` up to `limit` without allocating.
+pub fn comb_cell_count_limited(text: &str, limit: usize) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    text.graphemes(true).filter(|&g| !matches!(g, "\r" | "\n" | "\r\n")).take(limit).count()
+}
+
 /// Displayed `(width, height)` in points for a comb text box holding `text` at `font_size` and
 /// cell `pitch`, with border width `border_width` (>= 0).
 pub fn comb_box_size(text: &str, font_size: f64, pitch: f64, border_width: f64) -> (f64, f64) {
     let bw = border_width.max(0.0);
-    let cells = comb_cells(text).len().max(1);
+    let cells = comb_cell_count_limited(text, MAX_COMB_CELLS).max(1);
     let dw = cells as f64 * pitch + 2.0 * bw;
     let dh = (font_size * 1.35 + 2.0 * bw).max(font_size + 4.0 + 2.0 * bw);
     (dw, dh)
