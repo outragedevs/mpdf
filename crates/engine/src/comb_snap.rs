@@ -259,34 +259,34 @@ pub fn detect_comb_in_rgba(rgba: &[u8], width: u32, height: u32, click_x: f64, c
 
     let ink = binarize_strip(rgba, w, h)?;
     let rules = find_horizontal_rules(&ink, w, h, click_x.round() as usize, px_per_pt);
-    if rules.is_empty() {
-        return None;
-    }
-
     let max_box_h = MAX_BOX_HEIGHT_PT * px_per_pt;
     let min_box_h = MIN_BOX_HEIGHT_PT * px_per_pt;
 
     // Nearest horizontal rule at or below the click point acts as the baseline.
-    let bottom =
-        rules.iter().filter(|r| r.y_center >= click_y - 1.0 && r.y_center <= click_y + max_box_h).min_by(|a, b| a.y_center.total_cmp(&b.y_center))?;
-
-    // Optional matching top rule above the click point (present on closed boxes, absent on open-top combs).
-    let top = rules
-        .iter()
-        .filter(|r| {
-            r.y_center <= click_y + 1.0
-                && bottom.y_center - r.y_center >= min_box_h
-                && bottom.y_center - r.y_center <= max_box_h
-                && horizontal_overlap(r, bottom) >= (24.0 * px_per_pt).min(r.span().min(bottom.span()) * 0.5)
-        })
-        .max_by(|a, b| a.y_center.total_cmp(&b.y_center));
-
-    if let Some(top_rule) = top
-        && let Some(snap) = detect_closed_boxes(&ink, w, h, top_rule, bottom, click_x, px_per_pt)
+    if let Some(bottom) =
+        rules.iter().filter(|r| r.y_center >= click_y - 1.0 && r.y_center <= click_y + max_box_h).min_by(|a, b| a.y_center.total_cmp(&b.y_center))
     {
-        return Some(snap);
+        // Optional matching top rule above the click point (present on closed boxes, absent on open-top combs).
+        let top = rules
+            .iter()
+            .filter(|r| {
+                r.y_center <= click_y + 1.0
+                    && bottom.y_center - r.y_center >= min_box_h
+                    && bottom.y_center - r.y_center <= max_box_h
+                    && horizontal_overlap(r, bottom) >= (24.0 * px_per_pt).min(r.span().min(bottom.span()) * 0.5)
+            })
+            .max_by(|a, b| a.y_center.total_cmp(&b.y_center));
+
+        if let Some(top_rule) = top
+            && let Some(snap) = detect_closed_boxes(&ink, w, h, top_rule, bottom, click_x, px_per_pt)
+        {
+            return Some(snap);
+        }
+        if let Some(snap) = detect_open_comb(&ink, w, h, bottom, click_x, click_y, px_per_pt) {
+            return Some(snap);
+        }
     }
-    detect_open_comb(&ink, w, h, bottom, click_x, click_y, px_per_pt)
+    detect_separated_boxes(&ink, w, h, click_x, click_y, px_per_pt)
 }
 
 /// Convert RGBA pixels to a boolean ink mask relative to the strip's 85th-percentile paper tone.
@@ -728,6 +728,221 @@ fn evaluate_chain(walls: &[f64], left_idx: usize, right_idx: usize, bounds: &Cha
     let total_cells = (k_max - k_min).max(1) as usize;
     let cells_from_click = k_max.max(1) as usize;
     Some(ChainMatch { left_px, pitch_px, cells_from_click, total_cells, matched_indices, rms })
+}
+
+/// Horizontal top/bottom border bands of a single separated closed box surrounding `(cx, cy)`.
+struct SepBand {
+    top_y0: usize,
+    top_y1: usize,
+    bot_y0: usize,
+    bot_y1: usize,
+}
+
+fn find_separated_box_band(ink: &[bool], w: usize, h: usize, cx: usize, cy: usize, px_per_pt: f64) -> Option<SepBand> {
+    let max_h = (MAX_BOX_HEIGHT_PT * px_per_pt).round() as usize;
+    let min_h = (MIN_BOX_HEIGHT_PT * px_per_pt).round() as usize;
+    let min_box_w = (6.5 * px_per_pt).round() as usize;
+    let max_box_w = (34.0 * px_per_pt).round() as usize;
+    let max_thickness = (3.5 * px_per_pt).ceil().max(4.0) as usize;
+    let max_gap = (1.0 * px_per_pt).round().clamp(1.0, 2.0) as usize;
+
+    let is_box_edge = |y: usize| -> bool {
+        if !ink[y * w + cx] {
+            return false;
+        }
+        let (mut xl, mut gap, mut x) = (cx, 0usize, cx);
+        while x > 0 {
+            x -= 1;
+            if ink[y * w + x] {
+                xl = x;
+                gap = 0;
+            } else {
+                gap += 1;
+                if gap > max_gap {
+                    break;
+                }
+            }
+        }
+        let (mut xr, mut gap, mut x) = (cx, 0usize, cx);
+        while x + 1 < w {
+            x += 1;
+            if ink[y * w + x] {
+                xr = x;
+                gap = 0;
+            } else {
+                gap += 1;
+                if gap > max_gap {
+                    break;
+                }
+            }
+        }
+        let span = xr.saturating_sub(xl);
+        (min_box_w..=max_box_w).contains(&span)
+    };
+
+    let (bot_y0, bot_y1) = (cy..h.min(cy + max_h)).find_map(|y| {
+        if !is_box_edge(y) {
+            return None;
+        }
+        let mut y_max = y;
+        while y_max + 1 < h && y_max - y < max_thickness && is_box_edge(y_max + 1) {
+            y_max += 1;
+        }
+        Some((y, y_max))
+    })?;
+    let (top_y0, top_y1) = (cy.saturating_sub(max_h)..=cy).rev().find_map(|y| {
+        if !is_box_edge(y) {
+            return None;
+        }
+        let mut y_min = y;
+        while y_min > 0 && y - y_min < max_thickness && is_box_edge(y_min - 1) {
+            y_min -= 1;
+        }
+        Some((y_min, y))
+    })?;
+
+    let box_h = ((bot_y0 + bot_y1) as f64 - (top_y0 + top_y1) as f64) * 0.5;
+    if !(min_h as f64..=max_h as f64).contains(&box_h) {
+        return None;
+    }
+    Some(SepBand { top_y0, top_y1, bot_y0, bot_y1 })
+}
+
+/// Detect a regular row of separated closed character boxes (`┌─┐ ┌─┐ ┌─┐`) separated by small
+/// uniform gaps (e.g. 1–10 pt) where horizontal borders do not connect across cells.
+fn detect_separated_boxes(ink: &[bool], w: usize, h: usize, click_x: f64, click_y: f64, px_per_pt: f64) -> Option<StripSnap> {
+    let band = find_separated_box_band(ink, w, h, click_x.round() as usize, click_y.round() as usize, px_per_pt)?;
+    let inner_y0 = band.top_y1 + 1;
+    let inner_y1 = band.bot_y0.saturating_sub(1);
+    if inner_y1 <= inner_y0 + (4.0 * px_per_pt) as usize {
+        return None;
+    }
+    let inner_h = inner_y1 - inner_y0 + 1;
+    let max_wall_w = (3.5 * px_per_pt).ceil().max(4.0) as usize;
+    let wall_cols: Vec<usize> = (0..w).filter(|&x| (inner_y0..=inner_y1).filter(|&y| ink[y * w + x]).count() * 100 >= inner_h * 68).collect();
+    let walls = group_wall_centers(&wall_cols, max_wall_w);
+    if walls.len() < 4 {
+        return None;
+    }
+
+    let min_box_w = 6.5 * px_per_pt;
+    let max_box_w = 34.0 * px_per_pt;
+    let has_horiz = |x0: f64, x1: f64, y_lo: usize, y_hi: usize| -> bool {
+        let a = x0.round().clamp(0.0, (w - 1) as f64) as usize;
+        let b = x1.round().clamp(0.0, (w - 1) as f64) as usize;
+        if b <= a + 2 {
+            return false;
+        }
+        let span = b - a + 1;
+        (a..=b).filter(|&x| (y_lo..=y_hi).any(|y| ink[y * w + x])).count() * 100 >= span * 72
+    };
+    let mut boxes: Vec<(f64, f64)> = Vec::new();
+    let mut idx = 0;
+    while idx + 1 < walls.len() {
+        let (l, r) = (walls[idx], walls[idx + 1]);
+        if (min_box_w..=max_box_w).contains(&(r - l)) && has_horiz(l, r, band.top_y0, band.top_y1) && has_horiz(l, r, band.bot_y0, band.bot_y1) {
+            boxes.push((l, r));
+            idx += 2;
+        } else {
+            idx += 1;
+        }
+    }
+    match_separated_box_chain(ink, w, h, &boxes, &band, click_x, px_per_pt)
+}
+
+fn match_separated_box_chain(
+    ink: &[bool],
+    w: usize,
+    h: usize,
+    boxes: &[(f64, f64)],
+    band: &SepBand,
+    click_x: f64,
+    px_per_pt: f64,
+) -> Option<StripSnap> {
+    let clicked = boxes.iter().position(|&(l, r)| click_x >= l && click_x <= r)?;
+    let (cl, cr) = boxes[clicked];
+    let clicked_w = cr - cl;
+    let tol = (0.85 * px_per_pt).max(1.5);
+    let min_pitch = MIN_PITCH_PT * px_per_pt;
+    let max_pitch = MAX_PITCH_PT * px_per_pt;
+
+    let cand_pitch = [clicked.checked_sub(1), clicked.checked_add(1)].into_iter().flatten().find_map(|nb| {
+        let &(nl, nr) = boxes.get(nb)?;
+        let p = (nl - cl).abs();
+        let gap = p - clicked_w;
+        (((nr - nl) - clicked_w).abs() <= tol && (min_pitch..=max_pitch).contains(&p) && gap >= 0.5 * px_per_pt && gap <= 10.0 * px_per_pt)
+            .then_some(p)
+    })?;
+
+    let mut matched: Vec<(i32, f64)> = vec![(0, (cl + cr) * 0.5)];
+    let (mut k_max, mut right_c) = (0i32, matched[0].1);
+    let mut cur = clicked;
+    while cur + 1 < boxes.len() && k_max < 64 {
+        let (nl, nr) = boxes[cur + 1];
+        let step = if k_max == 0 { cand_pitch } else { (right_c - matched[0].1) / f64::from(k_max) };
+        let nc = (nl + nr) * 0.5;
+        if ((nr - nl) - clicked_w).abs() <= tol && (nc - (right_c + step)).abs() <= tol {
+            k_max += 1;
+            right_c = nc;
+            matched.push((k_max, nc));
+            cur += 1;
+        } else {
+            break;
+        }
+    }
+    let (mut k_min, mut left_c) = (0i32, matched[0].1);
+    let mut cur = clicked;
+    while cur > 0 && k_min > -64 {
+        let (pl, pr) = boxes[cur - 1];
+        let span_k = k_max - k_min;
+        let step = if span_k == 0 { cand_pitch } else { (right_c - left_c) / f64::from(span_k) };
+        let pc = (pl + pr) * 0.5;
+        if ((pr - pl) - clicked_w).abs() <= tol && (pc - (left_c - step)).abs() <= tol {
+            k_min -= 1;
+            left_c = pc;
+            matched.push((k_min, pc));
+            cur -= 1;
+        } else {
+            break;
+        }
+    }
+
+    let total_cells = (k_max - k_min + 1) as usize;
+    if total_cells < 2 {
+        return None;
+    }
+
+    let n = matched.len() as f64;
+    let mean_k = matched.iter().map(|(k, _)| f64::from(*k)).sum::<f64>() / n;
+    let mean_c = matched.iter().map(|(_, c)| *c).sum::<f64>() / n;
+    let (num, den) = matched.iter().fold((0.0, 0.0), |(num, den), &(k, c)| {
+        let dk = f64::from(k) - mean_k;
+        (num + dk * (c - mean_c), den + dk * dk)
+    });
+    if den <= 1e-9 {
+        return None;
+    }
+    let pitch_px = num / den;
+    let center0 = mean_c - pitch_px * mean_k;
+    if !(min_pitch..=max_pitch).contains(&pitch_px) || matched.iter().any(|&(k, c)| (c - (center0 + f64::from(k) * pitch_px)).abs() > tol) {
+        return None;
+    }
+    let top_c = (band.top_y0 + band.top_y1) as f64 * 0.5;
+    let bot_c = (band.bot_y0 + band.bot_y1) as f64 * 0.5;
+    if !(MIN_ASPECT..=MAX_ASPECT).contains(&((bot_c - top_c) / pitch_px)) {
+        return None;
+    }
+    if interior_ink_ratio(ink, w, h, [cl, top_c, cr, bot_c], px_per_pt) > MAX_INTERIOR_INK {
+        return None;
+    }
+    Some(StripSnap {
+        left_px: center0 - pitch_px * 0.5,
+        top_px: top_c,
+        bottom_px: bot_c,
+        pitch_px,
+        cells_from_click: (k_max + 1) as usize,
+        total_cells,
+    })
 }
 
 /// Share of dark pixels strictly inside the clicked cell (excluding its border rules), used to

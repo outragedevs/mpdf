@@ -290,6 +290,24 @@ fn rejects_irregular_interior_wall_handles_underline_above_open_comb_and_out_of_
     assert_eq!(iban_snap.cells_from_click, 22);
     assert!((iban_snap.comb_pitch - 14.2).abs() <= 0.15, "pitch {}", iban_snap.comb_pitch);
 
+    // 3d. Separated closed boxes with a 2 pt (4 px) gap between rectangles (`┌─┐ ┌─┐ ┌─┐ ┌─┐ ┌─┐`):
+    //     5 boxes of width 12 pt (24 px) + 2 pt (4 px) gap -> pitch = 14 pt (28 px).
+    let mut sep = blank_rgba(320, 120, 255);
+    for k in 0..5usize {
+        let bx0 = 40 + k * 28;
+        let bx1 = bx0 + 24;
+        draw_hline(&mut sep, 320, 120, bx0, bx1, 40, 20);
+        draw_hline(&mut sep, 320, 120, bx0, bx1, 74, 20);
+        draw_vline(&mut sep, 320, 120, bx0, 40, 74, 20);
+        draw_vline(&mut sep, 320, 120, bx1, 40, 74, 20);
+    }
+    let sep_snap = detect_comb_in_rgba(&sep, 320, 120, 78.0, 57.0, 2.0).expect("separated boxes should snap");
+    assert_eq!(sep_snap.total_cells, 5);
+    assert_eq!(sep_snap.cells_from_click, 4);
+    assert!((sep_snap.pitch_px - 28.0).abs() <= 0.5, "pitch {}", sep_snap.pitch_px);
+    // Box 1 spans [68, 92] (centre 80); left_px = 80 - 14 = 66 so char 0 lands dead-centre at 80.
+    assert!((sep_snap.left_px - 66.0).abs() <= 0.8, "left_px {}", sep_snap.left_px);
+
     // 4. anchor_for adjusts cleanly for non-zero border and custom font size.
     let sample = CombSnap {
         at: [100.0, 520.0],
