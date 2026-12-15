@@ -89,7 +89,7 @@ pub(crate) fn installed_font_files(ctx: &egui::Context, reload: bool) -> Option<
 fn files_picker(purpose: FilePurpose) -> rfd::AsyncFileDialog {
     let dialog = rfd::AsyncFileDialog::new();
     if matches!(purpose, FilePurpose::TextFont { .. }) {
-        return dialog.add_filter("TrueType / OpenType font", &["ttf", "otf"]);
+        return dialog.add_filter(tl!("TrueType / OpenType font"), &["ttf", "otf"]);
     }
     if purpose == FilePurpose::RedactWords {
         return dialog.add_filter(tl!("Text"), &["txt"]);
@@ -671,7 +671,7 @@ impl PdfCraftApp {
                 match self.session.extract(id, &[p]) {
                     // One page the user named is saved under exactly that name.
                     Ok(bytes) if renamed && pages.len() == 1 => named.push((format!("{base}.pdf"), bytes)),
-                    Ok(bytes) => named.push((format!("{base} (page {}).pdf", p + 1), bytes)),
+                    Ok(bytes) => named.push((crate::i18n::fmt(tl!("{name} (page {n}).pdf"), &[("name", &base), ("n", &(p + 1).to_string())]), bytes)),
                     Err(e) => {
                         self.notify_fmt("Couldn't extract pages: {e}", &[("e", &e.to_string())]);
                         return;
@@ -807,8 +807,10 @@ impl PdfCraftApp {
                 let title = titles.iter().find(|(p, _)| *p + 1 == a).map(|(_, t)| safe(t));
                 let name = match title {
                     Some(t) => format!("{stem} - {t}.pdf"),
-                    None if a == b => format!("{stem} (page {a}).pdf"),
-                    None => format!("{stem} (pages {a}-{b}).pdf"),
+                    None if a == b => crate::i18n::fmt(tl!("{name} (page {n}).pdf"), &[("name", &stem), ("n", &a.to_string())]),
+                    None => {
+                        crate::i18n::fmt(tl!("{name} (pages {from}-{to}).pdf"), &[("name", &stem), ("from", &a.to_string()), ("to", &b.to_string())])
+                    }
                 };
                 // Equal titles (or titles that sanitize alike) get (2), (3), ... so no part overwrites another; compared case-insensitively.
                 let mut unique = name.clone();

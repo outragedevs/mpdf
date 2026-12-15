@@ -105,6 +105,21 @@ pub(crate) enum Action {
     OpenInNewWindow(u64),
 }
 
+/// Translate known internal new-window / handoff error messages for UI notices while keeping
+/// raw English error strings on the programmatic `Result` APIs (control channel and tests).
+fn localize_new_window_error(err: &str) -> String {
+    if let Some(rest) = err.strip_prefix("couldn't prepare document handoff: ") {
+        return crate::i18n::fmt(tl!("couldn't prepare document handoff: {e}"), &[("e", rest)]);
+    }
+    if let Some(rest) = err.strip_prefix("couldn't start document handoff worker: ") {
+        return crate::i18n::fmt(tl!("couldn't start document handoff worker: {e}"), &[("e", rest)]);
+    }
+    if let Some(rest) = err.strip_prefix("couldn't find the application executable: ") {
+        return crate::i18n::fmt(tl!("couldn't find the application executable: {e}"), &[("e", rest)]);
+    }
+    crate::i18n::t(err).to_owned()
+}
+
 impl crate::PdfCraftApp {
     /// Reveal a local file without opening it or changing document/Recent state. The existence
     /// check and the file manager call can block (a disconnected network mount, a slow
@@ -162,7 +177,8 @@ impl crate::PdfCraftApp {
         match self.launch_new_window(&request) {
             Ok(()) => true,
             Err(e) => {
-                self.notify_fmt("Couldn't open a new window: {e}", &[("e", &e)]);
+                let localized = localize_new_window_error(&e);
+                self.notify_fmt("Couldn't open a new window: {e}", &[("e", &localized)]);
                 false
             }
         }
@@ -314,11 +330,13 @@ impl crate::PdfCraftApp {
                 }
             });
             for err in stage_errors {
-                self.notify_fmt("Couldn't open a new window: {e}", &[("e", &err)]);
+                let localized = localize_new_window_error(&err);
+                self.notify_fmt("Couldn't open a new window: {e}", &[("e", &localized)]);
             }
             for staged in ready_stages {
                 if let Err(err) = self.finish_staged_handoff(staged) {
-                    self.notify_fmt("Couldn't open a new window: {e}", &[("e", &err)]);
+                    let localized = localize_new_window_error(&err);
+                    self.notify_fmt("Couldn't open a new window: {e}", &[("e", &localized)]);
                 }
             }
         }
@@ -796,7 +814,8 @@ impl crate::PdfCraftApp {
                 false
             }
             Err(e) => {
-                self.notify_fmt("Couldn't open a new window: {e}", &[("e", &e)]);
+                let localized = localize_new_window_error(&e);
+                self.notify_fmt("Couldn't open a new window: {e}", &[("e", &localized)]);
                 false
             }
         }

@@ -161,7 +161,8 @@ fn configure(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool {
                 ui.end_row();
             }
             let l = ui.label(tl!("Country/Region"));
-            ui.add(crate::widgets::line(&mut n.country).hint_text("US").char_limit(2).desired_width(60.0)).labelled_by(l.id);
+            ui.add(crate::widgets::line(&mut n.country).hint_text(tl_ctx!("country code placeholder", "US")).char_limit(2).desired_width(60.0))
+                .labelled_by(l.id);
             ui.end_row();
             ui.label(tl!("Key Algorithm"));
             craft_ui::ComboBox::from_id_salt("key-alg").selected_text(KEY_ALGORITHMS[n.key].0).show_ui(ui, |ui| {

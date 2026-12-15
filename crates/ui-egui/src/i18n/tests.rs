@@ -1170,3 +1170,50 @@ fn the_fields_not_flattened_notice_is_in_german() {
         assert!(LOCAL_DE.iter().any(|(english, _)| *english == text), "no German for {text:?}");
     }
 }
+
+/// German overrides take precedence over shared catalog rows that still address the user with
+/// formal "Sie", while leaving English and other languages untouched.
+#[test]
+fn local_de_overrides_use_informal_du() {
+    needs_catalogs!();
+    let de = Lang::from_code("de").expect("de registered");
+    for (english, german) in LOCAL_DE_OVERRIDES {
+        assert_ne!(english, german);
+        assert_eq!(english.matches('{').count(), german.matches('{').count(), "{english}: the holes differ");
+        assert_eq!(tr(de, english), *german, "{english}");
+        assert_eq!(tr(Lang::EN, english), *english, "English stays unchanged for {english}");
+    }
+    assert_eq!(
+        named_as("mPDF", tr(de, "This request comes from the document, not PdfCraft. Only enter a password if you trust this document.")),
+        "Diese Anfrage stammt vom Dokument, nicht von mPDF. Gib ein Passwort nur ein, wenn du diesem Dokument vertraust."
+    );
+    assert_eq!(tr_ctx(de, "country code placeholder", "US"), "DE");
+    assert_eq!(tr_ctx(Lang::EN, "country code placeholder", "US"), "US");
+}
+
+/// Dynamic UI strings that the literal source scanner cannot see (edit history labels, scan-clean
+/// skip reasons and localized internal error wordings) still translate into German.
+#[test]
+fn dynamic_labels_and_scan_clean_reasons_have_german() {
+    needs_catalogs!();
+    let de = Lang::from_code("de").expect("de registered");
+    for english in [
+        "Add freehand highlight",
+        "it is already clean: nothing changes at these settings",
+        "it is drawn inside grouped artwork (a form XObject), which can't be cleaned up yet",
+        "it is stored inside the page's resources rather than as an object of its own",
+        "it has a colour-key mask, which cleaning would change",
+        "it is not an image",
+        "its samples don't match its size",
+        "it could not be written back",
+        "the document changed while its scans were being cleaned up; nothing was changed, try again",
+        "cleaning up the scans failed unexpectedly ({m})",
+        "document handoff worker stopped unexpectedly",
+        "New windows are not available in the web version",
+        "couldn't prepare document handoff: {e}",
+        "couldn't start document handoff worker: {e}",
+        "couldn't find the application executable: {e}",
+    ] {
+        assert_ne!(tr(de, english), english, "missing German for {english:?}");
+    }
+}

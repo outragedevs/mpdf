@@ -408,6 +408,9 @@ pub fn key_name(s: &str) -> &str {
 
 /// Translate an English UI string; unknown strings come back unchanged.
 pub fn tr(lang: Lang, s: &str) -> &str {
+    if let Some(own) = local_override(lang, s) {
+        return named(own);
+    }
     let said = lang.i18n().t(lang.lang, s);
     if said != s {
         return named(said);
@@ -423,6 +426,32 @@ pub fn tr(lang: Lang, s: &str) -> &str {
         }
     }
     named(s)
+}
+
+/// German overrides where this fork prefers informal "du" over a shared catalog entry that
+/// addresses the user with formal "Sie". Checked before the shared catalogs in [`tr`].
+const LOCAL_DE_OVERRIDES: &[(&str, &str)] = &[
+    ("Pin your favorite tools here for quick access.", "Hefte deine bevorzugten Werkzeuge hier an, um schnell darauf zuzugreifen."),
+    (
+        "This document hides the toolbars and panels. Press {key} to show them.",
+        "Dieses Dokument blendet die Werkzeugleisten und Bereiche aus. Drücke {key}, um sie einzublenden.",
+    ),
+    (
+        "This request comes from the document, not PdfCraft. Only enter a password if you trust this document.",
+        "Diese Anfrage stammt vom Dokument, nicht von PdfCraft. Gib ein Passwort nur ein, wenn du diesem Dokument vertraust.",
+    ),
+    (
+        "{name}, {date} and {time} become your name, the date and the time.",
+        "{name}, {date} und {time} werden zu deinem Namen, dem Datum und der Uhrzeit.",
+    ),
+];
+
+/// This fork's override of `s`, taking precedence over the shared catalogs.
+fn local_override(lang: Lang, s: &str) -> Option<&'static str> {
+    if lang.code() != "de" {
+        return None;
+    }
+    LOCAL_DE_OVERRIDES.iter().find(|(english, _)| *english == s).map(|(_, said)| *said)
 }
 
 /// Wordings this fork changed to say mPDF where they said PdfCraft, with what they said before,
@@ -1239,6 +1268,46 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "it is black and white, which only Despeckle or Straighten changes, and both are off",
         "es ist schwarz-weiß, was nur Entflecken oder Begradigen ändert, und beides ist aus",
     ),
+    ("it is already clean: nothing changes at these settings", "es ist bereits sauber: Mit diesen Einstellungen ändert sich nichts"),
+    (
+        "it is drawn inside grouped artwork (a form XObject), which can't be cleaned up yet",
+        "es liegt in einer gruppierten Grafik (Form-XObject), die noch nicht bereinigt werden kann",
+    ),
+    (
+        "it is stored inside the page's resources rather than as an object of its own",
+        "es ist direkt in den Seitenressourcen statt als eigenes Objekt gespeichert",
+    ),
+    ("it has a colour-key mask, which cleaning would change", "es hat eine Farbschlüssel-Maske, die durch die Bereinigung verändert würde"),
+    ("it is not an image", "es ist kein Bild"),
+    ("its samples don't match its size", "seine Bilddaten passen nicht zu seiner Größe"),
+    ("it could not be written back", "es konnte nicht zurückgeschrieben werden"),
+    (
+        "the document changed while its scans were being cleaned up; nothing was changed, try again",
+        "Das Dokument wurde während der Scan-Bereinigung geändert; nichts wurde übernommen, bitte versuche es erneut",
+    ),
+    ("cleaning up the scans failed unexpectedly ({m})", "Die Scan-Bereinigung ist unerwartet fehlgeschlagen ({m})"),
+    ("Add freehand highlight", "Freihand-Hervorhebung hinzufügen"),
+    ("Another form script is active; this click was not run", "Ein anderes Formularskript läuft noch; dieser Klick wurde nicht ausgeführt"),
+    ("The form script timed out; its result was discarded", "Zeitüberschreitung beim Formularskript; das Ergebnis wurde verworfen"),
+    ("The form script stopped unexpectedly", "Das Formularskript wurde unerwartet beendet"),
+    ("The selected image field identity is invalid", "Die ausgewählte Bildfeld-Kennung ist ungültig"),
+    (
+        "The document changed while choosing the image; the picture was not applied",
+        "Das Dokument wurde während der Bildauswahl geändert; das Bild wurde nicht eingefügt",
+    ),
+    ("the clipboard image is empty, malformed or exceeds size limits", "Das Bild in der Zwischenablage ist leer, beschädigt oder zu groß"),
+    ("Couldn't read {path}: {e}", "{path} konnte nicht gelesen werden: {e}"),
+    ("TrueType / OpenType font", "TrueType- / OpenType-Schriftart"),
+    ("Price * Quantity", "Preis * Menge"),
+    ("Image page {page} #{n}.{ext}", "Bild Seite {page} #{n}.{ext}"),
+    ("{name} (page {n}).pdf", "{name} (Seite {n}).pdf"),
+    ("{name} (pages {from}-{to}).pdf", "{name} (Seiten {from}-{to}).pdf"),
+    ("{name}_signed.pdf", "{name}_signiert.pdf"),
+    ("document handoff worker stopped unexpectedly", "Der Hintergrundprozess für die Dokumentübergabe wurde unerwartet beendet"),
+    ("New windows are not available in the web version", "Neue Fenster sind in der Webversion nicht verfügbar"),
+    ("couldn't prepare document handoff: {e}", "Dokumentübergabe konnte nicht vorbereitet werden: {e}"),
+    ("couldn't start document handoff worker: {e}", "Hintergrundprozess für die Dokumentübergabe konnte nicht gestartet werden: {e}"),
+    ("couldn't find the application executable: {e}", "Programmdatei konnte nicht gefunden werden: {e}"),
 ];
 
 /// This fork's German for plural wordings ([`trn`]) no catalog has as a plural: the English
@@ -1314,6 +1383,8 @@ pub fn tr_ctx<'a>(lang: Lang, context: &str, s: &'a str) -> &'a str {
 const LOCAL_DE_CTX: &[(&str, &str, &str)] = &[
     // Klassisch's View menu, by the name long-time users of classic editors know it.
     ("classic menu", "View", "Anzeige"),
+    // Country code placeholder in the self-signed certificate dialog.
+    ("country code placeholder", "US", "DE"),
 ];
 
 /// [`LOCAL_DE_CTX`] for `lang`.

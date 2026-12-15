@@ -1025,7 +1025,11 @@ impl crate::PdfCraftApp {
         let file = self.session.get(id).map(|d| d.page_image_file(page, index));
         match file {
             Some(Ok((ext, bytes))) => {
-                self.write_files(&[(format!("Image page {} #{}.{ext}", page + 1, index + 1), std::sync::Arc::new(bytes))], "Save image");
+                let name = crate::i18n::fmt(
+                    tl!("Image page {page} #{n}.{ext}"),
+                    &[("page", &(page + 1).to_string()), ("n", &(index + 1).to_string()), ("ext", ext)],
+                );
+                self.write_files(&[(name, std::sync::Arc::new(bytes))], "Save image");
             }
             Some(Err(e)) => self.notify_fmt("Couldn't save the image: {e}", &[("e", &e.to_string())]),
             None => {}
@@ -1119,14 +1123,14 @@ impl crate::PdfCraftApp {
     /// Keep the clicked document and field identity through the asynchronous image picker.
     pub fn choose_field_image_target(&mut self, id: pdfcraft_engine::DocId, name: &str, identity: Option<u64>) {
         if identity.is_some_and(|key| key >= 1u64 << 48) {
-            self.notify("The selected image field identity is invalid");
+            self.notify_tr("The selected image field identity is invalid");
             return;
         }
         let name = name.to_string();
         let Some(generation) = self.session.get(id).map(|d| d.edit_generation()) else { return };
         self.pick_image(tl!("Select Icon"), move |app, _, bytes| {
             if app.session.get(id).is_none_or(|d| d.edit_generation() != generation) {
-                app.notify("The document changed while choosing the image; the picture was not applied");
+                app.notify_tr("The document changed while choosing the image; the picture was not applied");
                 return;
             }
             let image = std::sync::Arc::new(bytes);
@@ -1217,7 +1221,7 @@ impl crate::PdfCraftApp {
             || pixels != Some(image.pixels.len())
             || bytes.is_none_or(|n| n > crate::create_ui::MAX_IMAGE_BYTES)
         {
-            self.notify_error("the clipboard image is empty, malformed or exceeds size limits");
+            self.notify_error(tl!("the clipboard image is empty, malformed or exceeds size limits"));
             return false;
         }
         let rgba = image.pixels.iter().flat_map(egui::Color32::to_srgba_unmultiplied).collect();

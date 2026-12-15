@@ -564,7 +564,7 @@ impl PdfCraftApp {
             if let Err(e) = crate::editing::write_atomically(&path.to_string_lossy(), signed.as_slice()) {
                 // Not saved, so not signed: the preSign step stays pending as well.
                 app.presign = pending;
-                return Err(format!("Could not save: {e}"));
+                return Err(crate::i18n::fmt(tl!("Could not save: {e}"), &[("e", &e.to_string())]));
             }
             // Our own write is not a change on disk to reload (#431).
             app.watch.known_now(doc_id, &path.to_string_lossy());
@@ -590,7 +590,9 @@ impl PdfCraftApp {
         match self.save_override.clone() {
             Some(p) => sign_and_save(self, PathBuf::from(p)),
             None => {
-                let dialog = rfd::AsyncFileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(format!("{stem}_signed.pdf"));
+                let dialog = rfd::AsyncFileDialog::new()
+                    .add_filter("PDF", &["pdf"])
+                    .set_file_name(crate::i18n::fmt(tl!("{name}_signed.pdf"), &[("name", &stem)]));
                 let dialog = crate::editing::in_document_folder(dialog, folder.as_deref());
                 // The signature's page, rectangle and field refer to the document as it is now:
                 // the pick is dropped (with a notice) if it is edited or switched away from

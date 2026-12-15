@@ -89,7 +89,7 @@ impl PdfCraftApp {
         start: impl FnOnce(&mut pdfcraft_engine::Session) -> Result<PendingScript, pdfcraft_engine::EditError>,
     ) {
         if self.script_pending.is_some() {
-            self.notify("Another form script is active; this click was not run");
+            self.notify_tr("Another form script is active; this click was not run");
             return;
         }
         // The pane the run belongs to from here on: the one it was started in, or for a run
@@ -130,7 +130,7 @@ impl PdfCraftApp {
             || (pending.prompt.is_some() && pending.started.elapsed() > Duration::from_secs(300))
         {
             self.session.timeout_javascript(pending.run);
-            self.notify("The form script timed out; its result was discarded");
+            self.notify_tr("The form script timed out; its result was discarded");
             return;
         }
         if pending.prompt.is_none() {
@@ -168,7 +168,7 @@ impl PdfCraftApp {
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.session.discard_javascript(&pending.run);
-                    self.notify("The form script stopped unexpectedly");
+                    self.notify_tr("The form script stopped unexpectedly");
                     return;
                 }
                 Err(TryRecvError::Empty) => {}
