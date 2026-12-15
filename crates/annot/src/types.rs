@@ -609,6 +609,9 @@ pub struct Style {
     pub fill_opacity: Option<f64>,
     /// A text box's text's own opacity, 0–1 (`/PCTextOpacity`); `None`: as the fill's.
     pub text_opacity: Option<f64>,
+    /// Fill & Sign boxed / comb text: cell pitch in points (`/PCCombPitch`), placing each
+    /// character centred in its own fixed-width box. `None` for normal flowing text.
+    pub comb_pitch: Option<f64>,
 }
 
 /// The style properties changed by one annotation edit. `None` leaves a property unchanged.
@@ -649,6 +652,7 @@ impl Default for Style {
             text_opacity: None,
             border_color: None,
             border_shape: BorderShape::Rectangle,
+            comb_pitch: None,
         }
     }
 }
@@ -832,3 +836,33 @@ pub(crate) const FLAG_LOCKED: i64 = 128;
 
 /// Size of a note icon (points, unscaled by zoom).
 pub const NOTE_SIZE: f64 = 20.0;
+
+/// Smallest cell pitch (pt) allowed for boxed / comb text (`/PCCombPitch`).
+pub const MIN_COMB_PITCH: f64 = 4.0;
+
+/// Largest cell pitch (pt) allowed for boxed / comb text (`/PCCombPitch`).
+pub const MAX_COMB_PITCH: f64 = 120.0;
+
+/// Default cell pitch (pt) for boxed / comb text (~5.0 mm, standard DIN 5008 form box width).
+pub const DEFAULT_COMB_PITCH: f64 = 14.2;
+
+/// Valid comb cell pitch in points, or `None` when non-finite or out of range.
+pub fn valid_comb_pitch(pitch: f64) -> Option<f64> {
+    (pitch.is_finite() && (MIN_COMB_PITCH..=MAX_COMB_PITCH).contains(&pitch)).then_some(pitch)
+}
+
+/// Characters laid out in a single-line comb row: line breaks are dropped while spaces advance
+/// one box so a user can skip a printed divider cell.
+pub fn comb_cells(text: &str) -> Vec<char> {
+    text.chars().filter(|&c| c != '\r' && c != '\n').collect()
+}
+
+/// Displayed `(width, height)` in points for a comb text box holding `text` at `font_size` and
+/// cell `pitch`, with border width `border_width` (>= 0).
+pub fn comb_box_size(text: &str, font_size: f64, pitch: f64, border_width: f64) -> (f64, f64) {
+    let bw = border_width.max(0.0);
+    let cells = comb_cells(text).len().max(1);
+    let dw = cells as f64 * pitch + 2.0 * bw;
+    let dh = (font_size * 1.35 + 2.0 * bw).max(font_size + 4.0 + 2.0 * bw);
+    (dw, dh)
+}

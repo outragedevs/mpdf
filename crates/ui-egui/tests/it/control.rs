@@ -1115,6 +1115,7 @@ fn control_quit_retains_inactive_fill_sign_typing_after_cancel() {
         size: 10.0,
         color: [0.0; 3],
         border: pdfcraft_ui_egui::fill_sign::TextBorder::NONE,
+        comb_pitch: None,
         focus: false,
     });
     h.state_mut().active = None;

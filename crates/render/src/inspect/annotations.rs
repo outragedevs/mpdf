@@ -305,6 +305,20 @@ impl<'a> Inspector<'a> {
                     open: p.get(b"Open").ok().and_then(|o| self.resolve(o).as_bool().ok()).unwrap_or(false),
                 })
             });
+            let comb_pitch = (subtype == "FreeText" && !d.has(b"CL"))
+                .then(|| {
+                    d.get(b"PCCombPitch")
+                        .ok()
+                        .and_then(|o| match self.resolve(o) {
+                            Object::Real(v) => Some(f64::from(*v)),
+                            Object::Integer(v) => Some(*v as f64),
+                            _ => None,
+                        })
+                        // Keep in step with `pdfcraft_annot::valid_comb_pitch` (4–120 pt).
+                        .filter(|p| p.is_finite() && (4.0..=120.0).contains(p))
+                        .map(|p| p as f32)
+                })
+                .flatten();
             let annotation = Annotation {
                 page,
                 subtype,
@@ -329,6 +343,7 @@ impl<'a> Inspector<'a> {
                 points,
                 text_box,
                 popup,
+                comb_pitch,
             };
             kept = kept.saturating_add(retained(&annotation).max(raw));
             if kept > MAX_ANNOTATION_BYTES {

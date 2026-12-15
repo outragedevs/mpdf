@@ -5581,3 +5581,78 @@ fn ortho_holds_a_vertex_level_or_plumb_with_the_last() {
     assert_eq!(ortho(last, [30.0, 40.0]), [30.0, 20.0], "a tie stays level");
     assert_eq!(ortho(last, last), last);
 }
+
+#[test]
+fn comb_text_draws_centered_cells_respects_spaces_and_rotations() {
+    let pitch = 15.0;
+    for turn in [0i64, 90, 180, 270] {
+        let page_dict = format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Rotate {turn} >>");
+        let mut doc = document_of(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
+            page_dict.as_bytes(),
+        ]);
+        let (dw, dh) = comb_box_size("DE 12", 12.0, pitch, 0.0);
+        let rect = if matches!(turn, 90 | 270) { [100.0, 200.0, 100.0 + dh, 200.0 + dw] } else { [100.0, 200.0, 100.0 + dw, 200.0 + dh] };
+        let shape = Shape::Typewriter { rect, font_size: 12.0 };
+        let mut style = Style::default_for(&shape);
+        style.comb_pitch = Some(pitch);
+        let idx = add_annotation(&mut doc, &NewAnnotation { page: 0, shape, style, contents: "DE 12".into(), author: "Ada".into() }, &meta("c1"))
+            .unwrap();
+        let d = &list(&doc, 0)[idx];
+        assert_eq!(comb_pitch_of(d), Some(pitch), "turn={turn}");
+        let ap = ap_content(&doc, d);
+        // Five cells: 'D'(0), 'E'(1), ' '(2 skipped), '1'(3), '2'(4) -> 4 Tj calls.
+        assert_eq!(ap.matches("Tj").count(), 4, "turn={turn}: {ap}");
+        let sum = summaries(&doc);
+        assert_eq!(sum[0].comb_pitch, Some(pitch as f32), "turn={turn}");
+        let p = props(&doc, 0, idx).unwrap();
+        assert_eq!(p.comb_pitch, Some(pitch), "turn={turn}");
+
+        // Changing contents keeps pitch & displayed top-left anchored and grows box width cleanly.
+        set_contents(&mut doc, 0, idx, "DE89 123", &meta("c2")).unwrap();
+        let after = &list(&doc, 0)[idx];
+        assert_eq!(comb_pitch_of(after), Some(pitch), "turn={turn}");
+        assert_eq!(ap_content(&doc, after).matches("Tj").count(), 7, "turn={turn}");
+        let r2: Vec<f64> = after.get(b"Rect").unwrap().as_array().unwrap().iter().filter_map(Object::as_f64).collect();
+        let (got_dw, _) = if matches!(turn, 90 | 270) { (r2[3] - r2[1], r2[2] - r2[0]) } else { (r2[2] - r2[0], r2[3] - r2[1]) };
+        assert!((got_dw - 8.0 * pitch).abs() < 0.05, "turn={turn}: width {got_dw} != {}", 8.0 * pitch);
+    }
+}
+
+#[test]
+fn comb_text_resize_set_pitch_and_validation() {
+    let mut doc = document_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+    ]);
+    let shape = Shape::Typewriter { rect: [100.0, 700.0, 160.0, 718.0], font_size: 12.0 };
+    let mut style = Style::default_for(&shape);
+    style.comb_pitch = Some(15.0);
+    let idx = add_annotation(&mut doc, &NewAnnotation { page: 0, shape, style, contents: "1234".into(), author: "Ada".into() }, &meta("c1"))
+        .unwrap();
+
+    // Resizing horizontally updates /PCCombPitch proportionally (80 pt / 4 cells = 20 pt).
+    set_rect(&mut doc, 0, idx, [100.0, 700.0, 180.0, 718.0], &meta("c2")).unwrap();
+    let p = comb_pitch_of(&list(&doc, 0)[idx]).unwrap();
+    assert!((p - 20.0).abs() < 0.01, "expected 20.0, got {p}");
+
+    // set_comb_pitch updates pitch and refits box width (4 * 12 = 48 pt).
+    set_comb_pitch(&mut doc, 0, idx, Some(12.0), &meta("c3")).unwrap();
+    assert_eq!(comb_pitch_of(&list(&doc, 0)[idx]), Some(12.0));
+    let r: Vec<f64> = list(&doc, 0)[idx].get(b"Rect").unwrap().as_array().unwrap().iter().filter_map(Object::as_f64).collect();
+    assert!((r[2] - r[0] - 48.0).abs() < 0.05, "rect={r:?}");
+
+    // Clearing comb pitch switches back to flowing text.
+    set_comb_pitch(&mut doc, 0, idx, None, &meta("c4")).unwrap();
+    assert_eq!(comb_pitch_of(&list(&doc, 0)[idx]), None);
+
+    // Invalid pitch values and unsupported shapes are rejected cleanly.
+    assert!(set_comb_pitch(&mut doc, 0, idx, Some(1.0), &meta("bad1")).is_err());
+    assert!(set_comb_pitch(&mut doc, 0, idx, Some(500.0), &meta("bad2")).is_err());
+    assert!(set_comb_pitch(&mut doc, 0, idx, Some(f64::NAN), &meta("bad3")).is_err());
+
+    let note_idx = add_annotation(&mut doc, &new(0, Shape::Note { at: [50.0, 50.0], icon: NoteIcon::Note }), &meta("n1")).unwrap();
+    assert!(set_comb_pitch(&mut doc, 0, note_idx, Some(14.0), &meta("bad4")).is_err());
+}

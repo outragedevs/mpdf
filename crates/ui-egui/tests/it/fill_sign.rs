@@ -1530,6 +1530,7 @@ fn saving_flattens_fill_and_sign_only_when_the_preference_is_on() {
         size: 10.0,
         color: [0.0; 3],
         border: pdfcraft_ui_egui::fill_sign::TextBorder::NONE,
+        comb_pitch: None,
         focus: false,
     });
     let kept = dir.join("kept.pdf");
@@ -1549,6 +1550,7 @@ fn saving_flattens_fill_and_sign_only_when_the_preference_is_on() {
         size: 10.0,
         color: [0.0; 3],
         border: pdfcraft_ui_egui::fill_sign::TextBorder::NONE,
+        comb_pitch: None,
         focus: false,
     });
     app.flatten_fill_sign_on_save = true;
@@ -2895,4 +2897,45 @@ fn fill_sign_enter_adds_lines_outside_click_commits_and_escape_cancels() {
     assert!(h.state().views[0].fill_text.is_none());
     assert_eq!(unchanged(&h), before, "Escape cancels without writing");
     assert_eq!(items(&h), [("FreeText".to_owned(), Some(text.to_owned()))]);
+}
+
+#[test]
+fn fill_sign_comb_text_places_remembers_pitch_and_survives_save() {
+    let mut h = harness();
+    assert!(h.state_mut().execute("sign.fill.comb_text"));
+    click(&mut h, 100.0, 250.0);
+    assert!(h.state().views[0].fill_text.as_ref().and_then(|t| t.comb_pitch).is_some(), "comb tool opens a comb type box");
+    fill_input(&mut h, [egui::Event::Text("DE89 01".into())]);
+    assert_eq!(h.state().views[0].fill_text.as_ref().map(|t| t.text.as_str()), Some("DE89 01"));
+
+    // Adjust pitch on the live comb box; the remembered app pitch follows it.
+    let wider = pdfcraft_engine::DEFAULT_COMB_PITCH + 3.0;
+    h.state_mut().views[0].fill_text.as_mut().unwrap().comb_pitch = Some(wider);
+    h.run_steps(2);
+    assert!((h.state().fill_comb_pitch - wider).abs() < 1e-4, "app remembers dialed-in comb pitch");
+
+    // Enter commits comb text immediately (single-line) and preserves /PCCombPitch.
+    fill_key(&mut h, egui::Key::Enter);
+    assert!(h.state().views[0].fill_text.is_none(), "Enter commits comb text");
+    let id = h.state().views[0].id;
+    let annots = &h.state().session.get(id).unwrap().info.annotations;
+    assert_eq!(annots.len(), 1);
+    assert_eq!(annots[0].contents.as_deref(), Some("DE89 01"));
+    assert!(annots[0].comb_pitch.is_some_and(|p| (f64::from(p) - wider).abs() < 0.05), "annot={:?}", annots[0]);
+
+    // The next comb click starts with the remembered pitch.
+    click(&mut h, 100.0, 320.0);
+    let next_pitch = h.state().views[0].fill_text.as_ref().and_then(|t| t.comb_pitch).unwrap();
+    assert!((next_pitch - wider).abs() < 1e-4, "next comb box reuses remembered pitch");
+    fill_key(&mut h, egui::Key::Escape);
+    assert!(h.state().views[0].fill_text.is_none(), "Escape cancels without adding a second annotation");
+    assert_eq!(h.state().session.get(id).unwrap().info.annotations.len(), 1);
+
+    // Save and reopen: comb_pitch survives round-trip.
+    let saved = h.state().session.save_bytes(id).unwrap();
+    let mut session = pdfcraft_engine::Session::new();
+    let reopened = session.open("comb.pdf", None, saved, None).unwrap();
+    let annot = &session.get(reopened).unwrap().info.annotations[0];
+    assert_eq!(annot.contents.as_deref(), Some("DE89 01"));
+    assert!(annot.comb_pitch.is_some_and(|p| (f64::from(p) - wider).abs() < 0.05));
 }

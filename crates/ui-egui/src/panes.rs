@@ -854,6 +854,7 @@ mod tests {
                 size: crate::fill_sign::TEXT_SIZE,
                 color: [0.0; 3],
                 border: crate::fill_sign::TextBorder::NONE,
+                comb_pitch: None,
                 focus: false,
             });
             app.views[0].comments.add_box = "a note".into();
@@ -962,6 +963,7 @@ mod tests {
             size: crate::fill_sign::TEXT_SIZE,
             color: [0.0; 3],
             border: crate::fill_sign::TextBorder::NONE,
+            comb_pitch: None,
             focus: false,
         }
     }

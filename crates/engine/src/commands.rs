@@ -368,6 +368,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     c("sign.validate", "Validate all signatures", None, None, Document, "badge-check"),
     c("sign.panel", "Signatures panel", VIEW, None, Document, "signature"),
     c("sign.fill.text", "Fill & Sign: add text", None, None, Annotate, "type"),
+    c("sign.fill.comb_text", "Fill & Sign: boxed text", None, None, Annotate, "columns-3"),
     c("sign.fill.check", "Fill & Sign: checkmark", None, None, Annotate, "check"),
     c("sign.fill.cross", "Fill & Sign: cross", None, None, Annotate, "x"),
     c("sign.fill.dot", "Fill & Sign: dot", None, None, Annotate, "circle-dot"),

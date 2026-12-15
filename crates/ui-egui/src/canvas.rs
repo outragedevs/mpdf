@@ -1484,6 +1484,7 @@ struct PageEnv<'a> {
     fill_text_size: f64,
     fill_text_color: [f64; 3],
     fill_text_border: crate::fill_sign::TextBorder,
+    fill_comb_pitch: f64,
     today: (i64, u32, u32),
     can_paste_image: bool,
 }
@@ -3026,6 +3027,12 @@ fn scroll_direction(dir: i8, dy: f32, resized: bool) -> i8 {
 
 /// The hover tip, find bar, size hint and the in-place editors drawn over the pages. Whether the
 /// text editor was finished.
+fn sync_comb_pitch(view: &DocView, remembered: &mut f64) {
+    if let Some(p) = view.fill_text.as_ref().and_then(|t| t.comb_pitch).and_then(pdfcraft_engine::valid_comb_pitch) {
+        *remembered = p;
+    }
+}
+
 fn frame_overlays(ui: &mut egui::Ui, view: &mut DocView, env: &PageEnv<'_>, primary_down: bool, hover_text: Option<(Pos2, String)>) -> bool {
     let PageEnv {
         added, allowed, author, avail, can_modify, comments_hidden, doc, form, info, keys, prefs, t, today, tool, units, unobstructed, ..
@@ -3699,6 +3706,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
             color: app.fill_text_border_color,
             shape: app.fill_text_border_shape,
         },
+        fill_comb_pitch: app.fill_comb_pitch,
         today,
         can_paste_image,
     };
@@ -3788,6 +3796,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     plan_renders(ui, view, info, out.inner, &RenderPlan { visible_pages: &visible_pages, tag, scale, sharp_held, pan_held, zoom_shows_paper, hand });
 
     let text_done = frame_overlays(ui, view, &env, primary_down, hover_text);
+    sync_comb_pitch(view, &mut app.fill_comb_pitch);
     if let Some(why) = view.objects.notice.take() {
         refused = Some(why);
     }

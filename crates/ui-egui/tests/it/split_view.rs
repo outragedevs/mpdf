@@ -235,6 +235,7 @@ fn split_again_or_closing_a_panes_last_tab_ends_split_view() {
         size: 10.0,
         color: [0.0; 3],
         border: Default::default(),
+        comb_pitch: None,
         focus: false,
     };
     h.state_mut().views[second].fill_text = Some(typed);

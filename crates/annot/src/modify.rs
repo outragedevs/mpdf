@@ -356,6 +356,9 @@ fn fitted_box(doc: &Document, r: ObjRef, text: &str) -> Option<[f64; 4]> {
     } else {
         text_box_of(&d).unwrap_or(rect)
     };
+    if let Some(pitch) = appearance::comb_pitch_of(&d) {
+        return Some(comb_fitted_rect(&d, tb, text, size, pitch, true));
+    }
     let (x0, top) = (tb[0].min(tb[2]), tb[1].max(tb[3]));
     let w = tb[2] - tb[0];
     let w = if w.is_finite() && w >= 1.0 {
@@ -367,6 +370,28 @@ fn fitted_box(doc: &Document, r: ObjRef, text: &str) -> Option<[f64; 4]> {
     };
     let height = appearance::text_lines_height(&pdfcraft_fonts::wrap_with(text, size, (w - 2.0 * pad).max(1.0), measure), size);
     Some([x0, top - height - 2.0 * pad - 2.0, x0 + w, top])
+}
+
+/// Refit a comb FreeText's text box to hold `text` at `size` and `pitch`, keeping its displayed
+/// top-left corner fixed across all page rotations (`/PCTextRotate`). When `keep_height` is true,
+/// the displayed height never shrinks below the box's existing displayed height.
+fn comb_fitted_rect(d: &Dict, tb: [f64; 4], text: &str, size: f64, pitch: f64, keep_height: bool) -> [f64; 4] {
+    let tb = normalize(tb);
+    let bw = border_width_of(d);
+    let (dw, mut dh) = crate::comb_box_size(text, size, pitch, bw);
+    if keep_height {
+        let (_, old_dh) = displayed_sides(d, tb);
+        if old_dh.is_finite() {
+            dh = dh.max(old_dh);
+        }
+    }
+    let [x0, y0, x1, y1] = tb;
+    match appearance::text_turn(d) {
+        90 => [x0, y0, x0 + dh, y0 + dw],
+        180 => [x1 - dw, y0, x1, y0 + dh],
+        270 => [x1 - dh, y1 - dw, x1, y1],
+        _ => [x0, y1 - dh, x0 + dw, y1],
+    }
 }
 
 /// Reply to a comment; returns the reply's index in the page's `/Annots`.
@@ -691,6 +716,26 @@ pub fn set_rect(doc: &mut Document, page: usize, index: usize, rect: [f64; 4], m
         }
         (shape, Some(was)) => shape.inside(rect, border_width_of(&d), was),
     };
+    if subtype == "FreeText" && appearance::comb_pitch_of(&d).is_some() {
+        let norm = normalize(rect);
+        if !finite(&norm) || norm[2] <= norm[0] || norm[3] <= norm[1] {
+            return Err(AnnotError::Invalid("invalid rectangle (too small)".into()));
+        }
+        let text = text_value(doc, &d, b"Contents").unwrap_or_default();
+        let cells = crate::comb_cells(&text).len().max(1);
+        let (new_dw, _) = displayed_sides(&d, norm);
+        let bw = border_width_of(&d);
+        let new_pitch = ((new_dw - 2.0 * bw) / cells as f64).clamp(crate::MIN_COMB_PITCH, crate::MAX_COMB_PITCH);
+        let before = d;
+        doc.update_dict(r, |d| {
+            d.set(b"PCCombPitch".to_vec(), Object::Real(new_pitch));
+        })?;
+        let res = apply_text_box(doc, r, norm, meta, false);
+        if res.is_err() {
+            doc.set(r, Object::Dict(before));
+        }
+        return res;
+    }
     apply_text_box(doc, r, rect, meta, false)
 }
 
@@ -1284,13 +1329,63 @@ pub fn set_font_size(doc: &mut Document, page: usize, index: usize, size: f64, m
         (true, Some(fit)) => apply_text_box(doc, r, fit, meta, false),
         (false, Some(fit)) => {
             let cur = annot_dict(doc, r);
-            // Keep the top and sides; only the bottom edge moves, and only downwards.
-            match text_box_of(&cur) {
-                Some(old) if !cur.contains(b"CL") => apply_text_box(doc, r, [fit[0], fit[1].min(old[1]), fit[2], fit[3]], meta, false),
-                _ => apply_text_box(doc, r, fit, meta, false),
+            if appearance::comb_pitch_of(&cur).is_some() {
+                apply_text_box(doc, r, fit, meta, false)
+            } else {
+                // Keep the top and sides; only the bottom edge moves, and only downwards.
+                match text_box_of(&cur) {
+                    Some(old) if !cur.contains(b"CL") => apply_text_box(doc, r, [fit[0], fit[1].min(old[1]), fit[2], fit[3]], meta, false),
+                    _ => apply_text_box(doc, r, fit, meta, false),
+                }
             }
         }
         (_, None) => redraw_or_restore(doc, r, before.clone()),
+    };
+    if result.is_err() {
+        doc.set(r, Object::Dict(before));
+    }
+    result
+}
+
+/// Set or clear a text box's or typewriter text's comb cell pitch (`/PCCombPitch`, pt) and
+/// redraw it. The displayed top-left corner stays fixed and the box resizes to fit the cells.
+pub fn set_comb_pitch(doc: &mut Document, page: usize, index: usize, pitch: Option<f64>, meta: &Meta) -> Result<(), AnnotError> {
+    let (_, r) = annot_ref(doc, page, index)?;
+    unlocked(doc, r)?;
+    let d = annot_dict(doc, r);
+    if d.name(b"Subtype") != Some(b"FreeText") || d.contains(b"CL") {
+        return Err(AnnotError::Invalid("only text boxes and typewriter text have box spacing".into()));
+    }
+    let pitch = match pitch {
+        Some(p) => Some(crate::valid_comb_pitch(p).ok_or_else(|| {
+            AnnotError::Invalid(format!("comb pitch must be {}\u{2013}{} pt", crate::MIN_COMB_PITCH, crate::MAX_COMB_PITCH))
+        })?),
+        None => None,
+    };
+    refuse_foreign_text(doc, &d)?;
+    let before = d;
+    doc.update_dict(r, |d| {
+        match pitch {
+            Some(p) => d.set(b"PCCombPitch".to_vec(), Object::Real(p)),
+            None => {
+                d.remove(b"PCCombPitch");
+            }
+        }
+        touch(d, meta);
+    })?;
+    let cur = annot_dict(doc, r);
+    let text = text_value(doc, &cur, b"Contents").unwrap_or_default();
+    let fit = match (pitch, text_box_of(&cur)) {
+        (Some(p), Some(tb)) => {
+            let TextStyle { size, .. } = text_style::text_style(&cur, text_style::dr_face(doc, &cur));
+            Some(comb_fitted_rect(&cur, tb, &text, size, p, false))
+        }
+        (None, _) => fitted_box(doc, r, &text),
+        _ => None,
+    };
+    let result = match fit {
+        Some(rect) => apply_text_box(doc, r, rect, meta, false),
+        None => redraw_or_restore(doc, r, before.clone()),
     };
     if result.is_err() {
         doc.set(r, Object::Dict(before));

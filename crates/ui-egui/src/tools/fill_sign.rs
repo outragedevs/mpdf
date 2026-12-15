@@ -21,6 +21,7 @@ use scan::scan_tab;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FillTool {
     Text,
+    CombText,
     Check,
     Cross,
     Dot,
@@ -30,8 +31,17 @@ pub enum FillTool {
     Initials,
 }
 
-pub const FILL_TOOLS: [FillTool; 8] =
-    [FillTool::Text, FillTool::Cross, FillTool::Check, FillTool::Dot, FillTool::Line, FillTool::Date, FillTool::Signature, FillTool::Initials];
+pub const FILL_TOOLS: [FillTool; 9] = [
+    FillTool::Text,
+    FillTool::CombText,
+    FillTool::Cross,
+    FillTool::Check,
+    FillTool::Dot,
+    FillTool::Line,
+    FillTool::Date,
+    FillTool::Signature,
+    FillTool::Initials,
+];
 
 /// A saved signature or initials: drawn strokes (normalised to the pad width, y up) or typed
 /// text (drawn in the script font), or a locally imported image.
@@ -157,6 +167,7 @@ impl FillTool {
     pub fn command(self) -> &'static str {
         match self {
             FillTool::Text => "sign.fill.text",
+            FillTool::CombText => "sign.fill.comb_text",
             FillTool::Check => "sign.fill.check",
             FillTool::Cross => "sign.fill.cross",
             FillTool::Dot => "sign.fill.dot",
@@ -174,6 +185,7 @@ impl FillTool {
     pub fn label(self) -> &'static str {
         match self {
             FillTool::Text => "Add text",
+            FillTool::CombText => "Boxed text",
             FillTool::Check => "Checkmark",
             FillTool::Cross => "Cross",
             FillTool::Dot => "Dot",
@@ -187,6 +199,7 @@ impl FillTool {
     pub fn icon(self) -> &'static str {
         match self {
             FillTool::Text => "type",
+            FillTool::CombText => "columns-3",
             FillTool::Check => "check",
             FillTool::Cross => "x",
             FillTool::Dot => "circle-dot",
@@ -217,6 +230,8 @@ pub struct TypeBox {
     pub color: [f64; 3],
     /// The border around the text.
     pub border: TextBorder,
+    /// When `Some`, each character is placed centred in its own fixed-width box of this pitch (pt).
+    pub comb_pitch: Option<f64>,
     pub focus: bool,
 }
 
@@ -271,29 +286,37 @@ pub fn typed(page: usize, at: [f64; 2], text: &str, size: f64, rotation: i64, au
     typed_with(page, at, text, size, rotation, author, TypedLook::default())
 }
 
-/// How typed text and dates look: their colour, and the border around them.
+/// How typed text and dates look: their colour, border and optional comb cell pitch.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TypedLook {
     pub color: [f64; 3],
     pub border: TextBorder,
+    pub comb_pitch: Option<f64>,
 }
 
 /// [`typed`] in `look`: the colour applies to the annotation's appearance and survives saving; a
 /// border goes around the box sized to the text, so the text sits where it would without one.
 pub fn typed_with(page: usize, at: [f64; 2], text: &str, size: f64, rotation: i64, author: &str, look: TypedLook) -> Edit {
-    let width = valid_text_border(look.border.width).unwrap_or(0.0);
-    // A circle goes around the text, so its box is no wider than the text needs.
-    let [x0, y0, x1, y1] = if width > 0.0 && look.border.shape == BorderShape::Circle {
-        crate::comments::snug_text_box_rect(at, text, size, rotation)
+    let comb_pitch = look.comb_pitch.and_then(pdfcraft_engine::valid_comb_pitch);
+    let width = if comb_pitch.is_some() { 0.0 } else { valid_text_border(look.border.width).unwrap_or(0.0) };
+    let rect = if let Some(pitch) = comb_pitch {
+        pdfcraft_engine::comb_box_at(rotation, at, text, size, pitch, width).unwrap_or([at[0], at[1] - size * 1.35, at[0] + pitch, at[1]])
     } else {
-        crate::comments::text_box_rect(at, text, size, rotation)
+        // A circle goes around the text, so its box is no wider than the text needs.
+        let [x0, y0, x1, y1] = if width > 0.0 && look.border.shape == BorderShape::Circle {
+            crate::comments::snug_text_box_rect(at, text, size, rotation)
+        } else {
+            crate::comments::text_box_rect(at, text, size, rotation)
+        };
+        [x0 - width, y0 - width, x1 + width, y1 + width]
     };
-    let shape = Shape::Typewriter { rect: [x0 - width, y0 - width, x1 + width, y1 + width], font_size: size };
+    let shape = Shape::Typewriter { rect, font_size: size };
     let style = Style {
         color: valid_text_color(look.color).unwrap_or([0.0; 3]),
         width,
         border_color: look.border.color.filter(|_| width > 0.0),
         border_shape: if width > 0.0 { look.border.shape } else { BorderShape::Rectangle },
+        comb_pitch,
         ..Style::default_for(&shape)
     };
     Edit::AddAnnotation(NewAnnotation { page, shape, style, contents: text.to_string(), author: author.to_string() })
@@ -496,6 +519,7 @@ pub(crate) struct PageInput<'a> {
     pub(crate) text_size: f64,
     pub(crate) text_color: [f64; 3],
     pub(crate) text_border: TextBorder,
+    pub(crate) comb_pitch: f64,
     pub(crate) signature: Option<&'a SavedSig>,
     pub(crate) initials: Option<&'a SavedSig>,
     pub(crate) preview: &'a mut Option<(SavedSig, egui::TextureHandle)>,
@@ -506,10 +530,11 @@ pub(crate) struct PageInput<'a> {
 /// Preview and clicks with a Fill & Sign tool on one page.
 pub(crate) fn page_input(cx: PageToolContext<'_>, input: PageInput<'_>, free: bool, view: &mut DocView) -> Option<FillAction> {
     let PageToolContext { ui, resp, xf, ptr, page, info, .. } = cx;
-    let PageInput { tool, text_size, text_color, text_border, signature, initials, preview, author, date_text } = input;
+    let PageInput { tool, text_size, text_color, text_border, comb_pitch, signature, initials, preview, author, date_text } = input;
     let pointer = ptr.within(xf.rect)?;
     let p = info.pages.get(page)?;
     let at = to_user(xf, info, page, pointer);
+    let pitch = pdfcraft_engine::valid_comb_pitch(comb_pitch).unwrap_or(pdfcraft_engine::DEFAULT_COMB_PITCH);
     let saved = match tool {
         FillTool::Signature => signature,
         FillTool::Initials => initials,
@@ -522,7 +547,28 @@ pub(crate) fn page_input(cx: PageToolContext<'_>, input: PageInput<'_>, free: bo
             view.cursor.claim(Layer::ToolArea, egui::CursorIcon::None);
         }
     } else {
-        view.cursor.claim(Layer::ToolArea, if tool == FillTool::Text { egui::CursorIcon::Text } else { egui::CursorIcon::Crosshair });
+        if tool == FillTool::CombText && view.fill_text.is_none() {
+            // Subtle 5-cell guide preview with cell 1 centred on the cursor so the user can aim
+            // straight into the first printed box before clicking.
+            let zoom = xf.zoom();
+            let (_, box_h) = pdfcraft_engine::comb_box_size("A", text_size, pitch, 0.0);
+            let cell_w = (pitch as f32 * zoom).max(4.0);
+            let cell_h = (box_h as f32 * zoom).max(12.0);
+            let origin = pos2(pointer.x - cell_w * 0.5, pointer.y - cell_h * 0.5);
+            let guide = egui::Rect::from_min_size(origin, vec2(cell_w * 5.0, cell_h));
+            let painter = ui.painter().with_clip_rect(xf.rect);
+            let stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 120, 214, 140));
+            painter.rect_filled(guide, 0.0, Color32::from_rgba_unmultiplied(0, 120, 214, 20));
+            painter.rect_stroke(guide, 0.0, stroke, egui::StrokeKind::Inside);
+            for k in 1..5 {
+                let x = origin.x + k as f32 * cell_w;
+                painter.line_segment([pos2(x, guide.top()), pos2(x, guide.bottom())], stroke);
+            }
+        }
+        view.cursor.claim(
+            Layer::ToolArea,
+            if matches!(tool, FillTool::Text | FillTool::CombText) { egui::CursorIcon::Text } else { egui::CursorIcon::Crosshair },
+        );
     }
     // The tool's own click: one nobody holds.
     if !(free && resp.clicked()) {
@@ -532,19 +578,27 @@ pub(crate) fn page_input(cx: PageToolContext<'_>, input: PageInput<'_>, free: bo
     let rotation = i64::from(p.rotation);
     let top = pdfcraft_engine::displayed_offset(rotation, at, 0.0, text_size * 0.6);
     match tool {
-        FillTool::Text => {
+        FillTool::Text | FillTool::CombText => {
             // Clicking away from an open box commits it: the page sees this click before the box
             // sees its lost focus, so replacing the box first would drop what was typed. A new box
             // deselects, as a comment tool's note or text box does: Escape then closes the box and
             // leaves the tool in two presses.
             view.comments.clear_selection();
+            let (box_at, box_pitch) = if tool == FillTool::CombText {
+                let (_, box_h) = pdfcraft_engine::comb_box_size("A", text_size, pitch, 0.0);
+                // Place cell 1 centred on the clicked point.
+                (pdfcraft_engine::displayed_offset(rotation, at, -pitch * 0.5, box_h * 0.5), Some(pitch))
+            } else {
+                (top, None)
+            };
             let open = view.fill_text.replace(TypeBox {
                 page,
-                at: top,
+                at: box_at,
                 text: String::new(),
                 size: text_size,
                 color: text_color,
-                border: text_border,
+                border: if box_pitch.is_some() { TextBorder::NONE } else { text_border },
+                comb_pitch: box_pitch,
                 focus: true,
             });
             open.filter(|tb| !tb.text.trim().is_empty()).map(|tb| {
@@ -555,7 +609,7 @@ pub(crate) fn page_input(cx: PageToolContext<'_>, input: PageInput<'_>, free: bo
                     tb.size,
                     crate::comments::page_rotation(info, tb.page),
                     author,
-                    TypedLook { color: tb.color, border: tb.border },
+                    TypedLook { color: tb.color, border: tb.border, comb_pitch: tb.comb_pitch },
                 )))
             })
         }
@@ -567,7 +621,7 @@ pub(crate) fn page_input(cx: PageToolContext<'_>, input: PageInput<'_>, free: bo
                 text_size,
                 rotation,
                 author,
-                TypedLook { color: text_color, border: text_border },
+                TypedLook { color: text_color, border: text_border, comb_pitch: None },
             ))),
             Err(why) => FillAction::Refused(why.clone()),
         }),
@@ -604,6 +658,9 @@ pub enum FillAction {
 /// The in-place editor for typed text. Returns the edit once committed.
 pub(crate) fn type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info: &DocInfo, author: &str) -> Option<Edit> {
     let tb = view.fill_text.clone()?;
+    if tb.comb_pitch.is_some() {
+        return comb_type_box(ctx, keys, view, info, author);
+    }
     let xf = view.page_xform(tb.page)?;
     let v = info.pages.get(tb.page)?.user_to_view(tb.at[0] as f32, tb.at[1] as f32);
     let pos = xf.norm_to_screen(v[0] / xf.pw, v[1] / xf.ph);
@@ -691,7 +748,159 @@ pub(crate) fn type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, 
     if commit {
         let tb = view.fill_text.take()?;
         if !tb.text.trim().is_empty() {
-            let look = TypedLook { color: tb.color, border: tb.border };
+            let look = TypedLook { color: tb.color, border: tb.border, comb_pitch: tb.comb_pitch };
+            return Some(typed_with(tb.page, tb.at, &tb.text, tb.size, crate::comments::page_rotation(info, tb.page), author, look));
+        }
+    }
+    None
+}
+
+/// Live in-place editor for boxed / comb text: draws translucent cells directly over the scan
+/// at the exact PDF box position with a 1:1 right-edge drag handle to align cell spacing, plus a
+/// compact floating input & spacing bar right above (or below when near the top of the viewport).
+fn comb_type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info: &DocInfo, author: &str) -> Option<Edit> {
+    let tb = view.fill_text.clone()?;
+    let pitch = tb.comb_pitch.and_then(pdfcraft_engine::valid_comb_pitch).unwrap_or(pdfcraft_engine::DEFAULT_COMB_PITCH);
+    let xf = view.page_xform(tb.page)?;
+    let v = info.pages.get(tb.page)?.user_to_view(tb.at[0] as f32, tb.at[1] as f32);
+    let pos = xf.norm_to_screen(v[0] / xf.pw, v[1] / xf.ph);
+    let zoom = xf.zoom().max(0.05);
+    let (_, box_h) = pdfcraft_engine::comb_box_size(&tb.text, tb.size, pitch, 0.0);
+    let cell_w = (pitch as f32 * zoom).max(4.0);
+    let cell_h = (box_h as f32 * zoom).max(16.0);
+    let cells = pdfcraft_engine::comb_cells(&tb.text);
+    let shown_cells = cells.len().max(4);
+    let row_w = shown_cells as f32 * cell_w;
+    let bar_h = 34.0_f32;
+    let viewport = view.viewport_rect();
+    let bar_pos = if pos.y - bar_h - 4.0 >= viewport.top() { pos2(pos.x, pos.y - bar_h - 4.0) } else { pos2(pos.x, pos.y + cell_h + 4.0) };
+
+    let mut commit = false;
+    let mut cancel = false;
+    let mut keep_focus = false;
+    let mut next_pitch = pitch;
+    let accent = Color32::from_rgb(0, 120, 214);
+
+    // 1. Live translucent cells & 1:1 right-edge drag handle, fixed at the exact PDF top-left `pos`.
+    egui::Area::new(egui::Id::unique(("fill-comb-cells", view.view_key())))
+        .fade_in(false)
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .constrain_to(viewport)
+        .constrain(false)
+        .show(ctx, |ui| {
+            let Some(t) = view.fill_text.as_ref() else { return };
+            let (alloc_rect, _) = ui.allocate_exact_size(vec2(row_w + 12.0, cell_h), Sense::hover());
+            let row_rect = egui::Rect::from_min_size(alloc_rect.min, vec2(row_w, cell_h));
+            let painter = ui.painter();
+            painter.rect_filled(row_rect, 0.0, Color32::from_rgba_unmultiplied(255, 255, 255, 115));
+            let line = Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 120, 214, 165));
+            painter.rect_stroke(row_rect, 0.0, line, egui::StrokeKind::Inside);
+            for k in 1..shown_cells {
+                let x = row_rect.left() + k as f32 * cell_w;
+                painter.line_segment([pos2(x, row_rect.top()), pos2(x, row_rect.bottom())], line);
+            }
+            let font = egui::FontId::proportional((t.size as f32 * zoom).max(8.0));
+            let text_col = crate::comments::color32(t.color);
+            for (i, ch) in cells.iter().enumerate() {
+                if *ch == ' ' {
+                    continue;
+                }
+                let center = pos2(row_rect.left() + (i as f32 + 0.5) * cell_w, row_rect.center().y);
+                painter.text(center, egui::Align2::CENTER_CENTER, ch.to_string(), font.clone(), text_col);
+            }
+            // 1:1 right-edge drag handle: dragging it left/right stretches or shrinks cell pitch
+            // so the last character lands squarely inside the last printed box on the scan.
+            let handle_rect = egui::Rect::from_center_size(pos2(row_rect.right(), row_rect.center().y), vec2(12.0, cell_h.max(20.0)));
+            let handle = ui.allocate_rect(handle_rect, Sense::drag()).on_hover_text(tl!("Drag to match box width"));
+            let dragging = handle.dragged_by(egui::PointerButton::Primary);
+            if dragging {
+                let delta_pt = f64::from(handle.drag_delta().x) / f64::from(zoom);
+                let denom = shown_cells.max(1) as f64;
+                next_pitch = (next_pitch + delta_pt / denom).clamp(pdfcraft_engine::MIN_COMB_PITCH, pdfcraft_engine::MAX_COMB_PITCH);
+                keep_focus = true;
+            }
+            if handle.drag_started_by(egui::PointerButton::Primary) || handle.drag_stopped_by(egui::PointerButton::Primary) || handle.hovered() {
+                keep_focus = true;
+            }
+            let pill_w = if handle.hovered() || dragging { 8.0 } else { 6.0 };
+            let pill = egui::Rect::from_center_size(handle_rect.center(), vec2(pill_w, (cell_h * 0.8).clamp(14.0, 26.0)));
+            ui.painter().rect_filled(pill, CornerRadius::same(3), accent);
+        });
+
+    // 2. Compact floating input & spacing bar directly above (or below) the cells.
+    egui::Area::new(egui::Id::unique(("fill-comb-bar", view.view_key())))
+        .fade_in(false)
+        .order(egui::Order::Foreground)
+        .fixed_pos(bar_pos)
+        .constrain_to(viewport)
+        .constrain(true)
+        .show(ctx, |ui| {
+            let Some(t) = view.fill_text.as_mut() else { return };
+            let r = egui::Frame::popup(ui.style())
+                .fill(Color32::from_rgba_unmultiplied(250, 251, 253, 245))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(190, 200, 214)))
+                .inner_margin(egui::Margin::symmetric(6, 3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.visuals_mut().text_cursor.stroke.color = crate::edit_text_ui::caret_color_on(Color32::WHITE);
+                        let edit_w = row_w.clamp(120.0, 260.0);
+                        let r = ui
+                            .add(
+                                egui::TextEdit::singleline(&mut t.text)
+                                    .desired_width(edit_w)
+                                    .background_color(Color32::WHITE)
+                                    .text_color(crate::comments::color32(t.color))
+                                    .hint_text(tl!("Type boxed text"))
+                                    .id_salt("fill-comb-edit"),
+                            )
+                            .accessible_name(tl!("Type boxed text"));
+                        let minus = ui.small_button("−").on_hover_text(tl!("Narrower boxes"));
+                        if minus.clicked() {
+                            next_pitch = (next_pitch - 0.5).clamp(pdfcraft_engine::MIN_COMB_PITCH, pdfcraft_engine::MAX_COMB_PITCH);
+                            keep_focus = true;
+                        }
+                        let mm = next_pitch * 25.4 / 72.0;
+                        ui.label(egui::RichText::new(format!("{mm:.1} mm")).small().color(Color32::from_gray(75)));
+                        let plus = ui.small_button("+").on_hover_text(tl!("Wider boxes"));
+                        if plus.clicked() {
+                            next_pitch = (next_pitch + 0.5).clamp(pdfcraft_engine::MIN_COMB_PITCH, pdfcraft_engine::MAX_COMB_PITCH);
+                            keep_focus = true;
+                        }
+                        let ok = ui.small_button("✓").on_hover_text(tl!("Place boxed text"));
+                        if ok.clicked() {
+                            commit = true;
+                        }
+                        if minus.has_focus() || plus.has_focus() || minus.hovered() || plus.hovered() {
+                            keep_focus = true;
+                        }
+                        r
+                    })
+                    .inner
+                })
+                .inner;
+            if (next_pitch - pitch).abs() > 1e-6 {
+                t.comb_pitch = Some(next_pitch);
+            }
+            if t.focus || keep_focus {
+                r.request_focus();
+                t.focus = false;
+            }
+            if keys.take(ui.ctx(), egui::Key::Escape) {
+                cancel = true;
+            } else if keys.take(ui.ctx(), egui::Key::Enter) || (r.lost_focus() && !keep_focus && !commit) {
+                commit = true;
+            }
+        });
+
+    if cancel {
+        view.fill_text = None;
+        return None;
+    }
+    if commit {
+        let tb = view.fill_text.take()?;
+        if !tb.text.trim().is_empty() {
+            let look = TypedLook { color: tb.color, border: tb.border, comb_pitch: tb.comb_pitch };
             return Some(typed_with(tb.page, tb.at, &tb.text, tb.size, crate::comments::page_rotation(info, tb.page), author, look));
         }
     }

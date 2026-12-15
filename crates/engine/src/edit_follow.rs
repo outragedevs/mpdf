@@ -65,6 +65,7 @@ fn on_page(edit: &mut Edit) -> Option<(&mut usize, On)> {
         | Edit::FontSizeAnnotation { page, index, .. }
         | Edit::BorderColorAnnotation { page, index, .. }
         | Edit::BorderShapeAnnotation { page, index, .. }
+        | Edit::CombPitchAnnotation { page, index, .. }
         | Edit::SetAnnotationInfo { page, index, .. }
         | Edit::SetLink { page, index, .. }
         | Edit::DeleteLink { page, index } => {
@@ -113,6 +114,7 @@ fn annotation_index(edit: &mut Edit) -> Option<&mut usize> {
         | Edit::FontSizeAnnotation { index, .. }
         | Edit::BorderColorAnnotation { index, .. }
         | Edit::BorderShapeAnnotation { index, .. }
+        | Edit::CombPitchAnnotation { index, .. }
         | Edit::SetAnnotationInfo { index, .. }
         | Edit::SetLink { index, .. }
         | Edit::DeleteLink { index, .. } => Some(index),

@@ -298,6 +298,8 @@ pub struct Annotation {
     pub text_box: Option<[f32; 4]>,
     /// The comment's pop-up window (`/Popup`): where it sits and whether it is open.
     pub popup: Option<Popup>,
+    /// Boxed / comb text cell pitch in points (`/PCCombPitch`), when set on a FreeText comment.
+    pub comb_pitch: Option<f32>,
 }
 
 /// How far [`group_primaries`] follows `/IRT` from a group subordinate to its primary.
@@ -825,6 +827,7 @@ mod review_state_tests {
                 points: Vec::new(),
                 text_box: None,
                 popup: None,
+                comb_pitch: None,
             })
             .collect();
         link_replies(&mut all);

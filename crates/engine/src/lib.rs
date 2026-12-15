@@ -132,9 +132,9 @@ pub use pdfcraft_fonts::{MAX_SIGNATURE_CHARS, ScriptOutline, script_missing, scr
 pub use pdfcraft_annot::appearance as annot_text;
 pub use pdfcraft_annot::links::{Highlight as LinkHighlight, LinkAction, LinkItem, LinkStyle, LinkZoom};
 pub use pdfcraft_annot::{
-    AppearanceCache, AttachIcon, BorderShape, CALLOUT_KNEE_LINE, FillMark, LineEnding, Markup, NOTE_SIZE, NewAnnotation, NoteIcon, OverlayFont,
-    OverlayLook, Props as CommentProps, ReviewState, Rgb, Shape, Side as CalloutSide, StampGroup, StampKind, Style, callout_attach, callout_knee,
-    callout_side, ortho, rect_quad,
+    AppearanceCache, AttachIcon, BorderShape, CALLOUT_KNEE_LINE, DEFAULT_COMB_PITCH, FillMark, LineEnding, MAX_COMB_PITCH, MIN_COMB_PITCH, Markup,
+    NOTE_SIZE, NewAnnotation, NoteIcon, OverlayFont, OverlayLook, Props as CommentProps, ReviewState, Rgb, Shape, Side as CalloutSide, StampGroup,
+    StampKind, Style, callout_attach, callout_knee, callout_side, comb_box_size, comb_cells, ortho, rect_quad, valid_comb_pitch,
 };
 pub use pdfcraft_optimize as optimize;
 pub use pdfcraft_preflight as pdfa;
@@ -164,7 +164,7 @@ use document::{carry_verdict_marks, display_bytes, info_fields, recovered_render
 pub use edit::{BATCH_LABELS, EDIT_LABELS, Edit};
 pub use edit_follow::TypedAt;
 pub use error::{EditError, SourceProblem};
-pub use fill_sign::{displayed_offset, text_box_at, typed_signature_graphic, typed_signature_shape};
+pub use fill_sign::{comb_box_at, displayed_offset, text_box_at, typed_signature_graphic, typed_signature_shape};
 pub use history::Label;
 use layers::{apply_layer_state, print_layer_states, print_preview_layers, set_default_layer_state, use_layer_choices};
 pub use open::{OpenContext, PreparedDocument};
