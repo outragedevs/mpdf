@@ -39,6 +39,7 @@ pub struct ScanCleanProgress {
 
 pub struct ScanCleanRun {
     pub doc: DocId,
+    pub deskew_only: bool,
     pub progress: Arc<Mutex<ScanCleanProgress>>,
 }
 
@@ -86,6 +87,8 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> (boo
             .on_hover_text(tl!("Lightens shadows along the edges of the scan, such as a book's gutter or a copier's dark border"));
         ui.add(widgets::checkbox(&mut d.settings.despeckle, tl!("Despeckle")))
             .on_hover_text(tl!("Removes isolated dark specks such as dust and scanner noise. The only filter black and white scans take."));
+        ui.add(widgets::checkbox(&mut d.settings.deskew, tl!("Straighten skewed pages")))
+            .on_hover_text(tl!("Automatically straightens slightly tilted scanned pages (±8°) in place."));
     });
     ui.add_space(6.0);
     let (mut go, mut cancel) = (false, false);
@@ -104,10 +107,12 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> (boo
 }
 
 /// What a finished run says: what was cleaned, what was not a scan, and what was left and why.
-fn summary(r: &ScanCleanReport) -> String {
+fn summary(r: &ScanCleanReport, deskew_only: bool) -> String {
     let lang = crate::i18n::current();
     let mut out = if r.pages.is_empty() {
-        tl!("No scanned pages were cleaned up.").to_string()
+        if deskew_only { tl!("No scanned pages needed straightening.") } else { tl!("No scanned pages were cleaned up.") }.to_string()
+    } else if deskew_only {
+        crate::i18n::trn(lang, r.pages.len() as u64, "Straightened the scan on {n} page.", "Straightened the scans on {n} pages.")
     } else {
         crate::i18n::trn(lang, r.pages.len() as u64, "Cleaned up the scan on {n} page.", "Cleaned up the scans on {n} pages.")
     };
@@ -118,7 +123,7 @@ fn summary(r: &ScanCleanReport) -> String {
     if let Some(first) = r.skipped.first() {
         out.push(' ');
         let page = first.pages.first().map_or_else(String::new, |p| (p + 1).to_string());
-        // The reason is the engine's own sentence, in English.
+        let why = crate::i18n::tr(lang, &first.reason);
         out.push_str(&crate::i18n::fmt(
             &crate::i18n::trn(
                 lang,
@@ -126,7 +131,7 @@ fn summary(r: &ScanCleanReport) -> String {
                 "{n} image was left as it was (page {p}: {why}).",
                 "{n} images were left as they were (page {p}: {why}, …).",
             ),
-            &[("p", &page), ("why", &first.reason)],
+            &[("p", &page), ("why", why)],
         ));
     }
     out
@@ -135,7 +140,23 @@ fn summary(r: &ScanCleanReport) -> String {
 impl PdfCraftApp {
     /// Clean up the scans on the pages chosen in the dialog, in the background.
     pub fn start_scan_clean(&mut self) {
-        let Some((vi, id)) = self.active_ids() else { return };
+        let Some((vi, _)) = self.active_ids() else { return };
+        let d = &self.scan_clean_draft;
+        let pages: Vec<usize> = match d.pages {
+            OcrPages::All => Vec::new(),
+            OcrPages::Current => self.views.get(vi).map(|v| vec![v.current]).unwrap_or_default(),
+            OcrPages::Range => (d.from.saturating_sub(1)..d.to).collect(),
+        };
+        self.start_scan_clean_with(&pages, d.settings);
+    }
+
+    /// One-click Scan & OCR ▸ Straighten scan across all pages of the active document.
+    pub fn start_scan_deskew(&mut self) {
+        self.start_scan_clean_with(&[], ScanCleanSettings::deskew_only());
+    }
+
+    fn start_scan_clean_with(&mut self, pages: &[usize], settings: ScanCleanSettings) {
+        let Some((_, id)) = self.active_ids() else { return };
         if self.scan_clean_run.is_some() {
             self.notify_tr("Scanned pages are already being enhanced");
             return;
@@ -153,13 +174,7 @@ impl PdfCraftApp {
         if !self.commit_form_typing() {
             return;
         }
-        let d = &self.scan_clean_draft;
-        let pages: Vec<usize> = match d.pages {
-            OcrPages::All => Vec::new(),
-            OcrPages::Current => self.views.get(vi).map(|v| vec![v.current]).unwrap_or_default(),
-            OcrPages::Range => (d.from.saturating_sub(1)..d.to).collect(),
-        };
-        let job = match self.session.scan_clean_job(id, &pages, d.settings) {
+        let job = match self.session.scan_clean_job(id, pages, settings) {
             Ok(job) => job,
             Err(e) => return self.notify(e.to_string()),
         };
@@ -184,7 +199,7 @@ impl PdfCraftApp {
                 s.result = Some(Err(EditError::Invalid(e.to_string())));
             }
         }
-        self.scan_clean_run = Some(ScanCleanRun { doc: id, progress });
+        self.scan_clean_run = Some(ScanCleanRun { doc: id, deskew_only: settings.is_deskew_only(), progress });
         self.poll_scan_clean();
     }
 
@@ -200,12 +215,12 @@ impl PdfCraftApp {
     /// Show progress; apply the result once the worker is done.
     pub(crate) fn poll_scan_clean(&mut self) {
         let Some(run) = self.scan_clean_run.as_ref() else { return };
-        let (doc, progress) = (run.doc, run.progress.clone());
+        let (doc, deskew_only, progress) = (run.doc, run.deskew_only, run.progress.clone());
         let Ok(mut s) = progress.lock() else {
             // The worker panicked while holding the lock: it will never report back.
             self.scan_clean_run = None;
             self.clear_progress_notice(crate::widgets::ProgressOwner::ScanClean);
-            self.notify_tr("Couldn't enhance the scanned pages");
+            self.notify_tr(if deskew_only { "Couldn't straighten the scanned pages" } else { "Couldn't enhance the scanned pages" });
             return;
         };
         let Some(result) = s.result.take() else {
@@ -214,10 +229,8 @@ impl PdfCraftApp {
             let label = if cancelling {
                 tl!("Cancelling…").to_string()
             } else {
-                crate::i18n::fmt(
-                    tl!("Enhancing scans… image {d} of {t}"),
-                    &[("d", &(done + 1).min(total.max(1)).to_string()), ("t", &total.max(1).to_string())],
-                )
+                let template = if deskew_only { tl!("Straightening scans… image {d} of {t}") } else { tl!("Enhancing scans… image {d} of {t}") };
+                crate::i18n::fmt(template, &[("d", &(done + 1).min(total.max(1)).to_string()), ("t", &total.max(1).to_string())])
             };
             let fraction = if total == 0 { 1.0 } else { done.min(total) as f32 / total as f32 };
             self.set_progress_notice(crate::widgets::ProgressOwner::ScanClean, label, fraction, !cancelling);
@@ -235,10 +248,16 @@ impl PdfCraftApp {
                 for v in self.views.iter_mut().filter(|v| v.id == doc) {
                     v.invalidate_content();
                 }
-                let msg = summary(&report);
+                let msg = summary(&report, deskew_only);
                 self.notify(msg);
             }
-            Err(EditError::Cancelled) => self.notify_tr("Enhancing the scanned pages was cancelled"),
+            Err(EditError::Cancelled) => {
+                self.notify_tr(if deskew_only {
+                    "Straightening the scanned pages was cancelled"
+                } else {
+                    "Enhancing the scanned pages was cancelled"
+                });
+            }
             Err(e) => self.notify(e.to_string()),
         }
     }
@@ -257,7 +276,9 @@ mod tests {
             not_scanned: vec![1],
             skipped: vec![SkippedImage { pages: vec![3], name: "Im0".into(), reason: "it is CMYK".into() }],
         };
-        assert_eq!(summary(&r), "Cleaned up the scans on 2 pages. 1 page is not a scan. 1 image was left as it was (page 4: it is CMYK).");
-        assert_eq!(summary(&ScanCleanReport::default()), "No scanned pages were cleaned up.");
+        assert_eq!(summary(&r, false), "Cleaned up the scans on 2 pages. 1 page is not a scan. 1 image was left as it was (page 4: it is CMYK).");
+        assert_eq!(summary(&r, true), "Straightened the scans on 2 pages. 1 page is not a scan. 1 image was left as it was (page 4: it is CMYK).");
+        assert_eq!(summary(&ScanCleanReport::default(), false), "No scanned pages were cleaned up.");
+        assert_eq!(summary(&ScanCleanReport::default(), true), "No scanned pages needed straightening.");
     }
 }

@@ -47,6 +47,7 @@ fn enhance_scanned_file_cleans_the_chosen_pages_and_says_what_it_did() {
     assert_eq!(h.query_all_by_label("Background removal").count(), 2, "the label and the slider it names");
     h.get_by_label("Edge shadow removal");
     h.get_by_label("Despeckle");
+    h.get_by_label("Straighten skewed pages");
     h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "Current page").click();
     h.run_steps(1);
     h.get_by_label("Enhance").click();
@@ -65,7 +66,8 @@ fn enhance_scanned_file_cleans_the_chosen_pages_and_says_what_it_did() {
 fn nothing_to_enhance_is_said_not_done() {
     let mut h = harness();
     let id = h.state().active_ids().unwrap().1;
-    h.state_mut().scan_clean_draft.settings = pdfcraft_engine::scan_clean::ScanCleanSettings { level: 0, edge_shadows: false, despeckle: false };
+    h.state_mut().scan_clean_draft.settings =
+        pdfcraft_engine::scan_clean::ScanCleanSettings { level: 0, edge_shadows: false, despeckle: false, deskew: false };
     assert!(h.state_mut().execute("ocr.enhance"));
     h.run_steps(2);
     // With every filter off the button is disabled; starting anyway changes nothing.
@@ -74,4 +76,42 @@ fn nothing_to_enhance_is_said_not_done() {
     let app = h.state();
     assert!(app.toast.clone().unwrap().0.starts_with("No scanned pages were cleaned up."), "{:?}", app.toast);
     assert_eq!(app.session.get(id).unwrap().can_undo(), None);
+}
+
+#[test]
+fn straighten_scan_command_deskews_a_tilted_page_in_one_click() {
+    let angle = 4.0_f64.to_radians();
+    let (cos, sin) = (angle.cos(), angle.sin());
+    let (cx, cy) = (149.5_f64, 199.5_f64);
+    let img = image::GrayImage::from_fn(300, 400, |x, y| {
+        let dx = x as f64 - cx;
+        let dy = y as f64 - cy;
+        let ux = (cx + cos * dx + sin * dy).round() as i64;
+        let uy = (cy - sin * dx + cos * dy).round() as i64;
+        let ink = (60..340).contains(&uy) && (uy - 60).rem_euclid(36) < 5 && (60..240).contains(&ux);
+        image::Luma([if ink { 20 } else { 240 }])
+    });
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let s = Session::new();
+    let bytes = s.create_from_images(&[("tilted.png".into(), png)]).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.open_bytes("tilted.pdf", None, bytes.to_vec()).unwrap();
+        app.run_inline = true;
+        app
+    });
+    h.run_steps(4);
+    let id = h.state().active_ids().unwrap().1;
+    assert!(h.state_mut().execute("ocr.deskew"));
+    h.run_steps(3);
+    let app = h.state();
+    assert!(app.scan_clean_run.is_none());
+    assert_eq!(app.toast.clone().unwrap().0, "Straightened the scan on 1 page.");
+    assert_eq!(app.session.get(id).unwrap().can_undo(), Some("Straighten scan"));
+    // Running again on the now-straight scan reports that nothing needed straightening.
+    assert!(h.state_mut().execute("ocr.deskew"));
+    h.run_steps(3);
+    assert!(h.state().toast.clone().unwrap().0.starts_with("No scanned pages needed straightening."), "{:?}", h.state().toast);
 }

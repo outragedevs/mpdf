@@ -1196,6 +1196,49 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("Narrower boxes", "Kästchen schmaler"),
     ("Wider boxes", "Kästchen breiter"),
     ("Place boxed text", "Kästchentext übernehmen"),
+    ("Straighten scan", "Scan begradigen"),
+    ("Straighten skewed pages", "Schiefe Seiten begradigen"),
+    ("Automatically straightens slightly tilted scanned pages (±8°) in place.", "Begradigt leicht schiefe gescannte Seiten (±8°) direkt im Bild."),
+    ("Straightening scans… image {d} of {t}", "Scans werden begradigt… Bild {d} von {t}"),
+    ("No scanned pages needed straightening.", "Keine gescannten Seiten mussten begradigt werden."),
+    ("Straightening the scanned pages was cancelled", "Das Begradigen der gescannten Seiten wurde abgebrochen"),
+    ("Couldn't straighten the scanned pages", "Die gescannten Seiten konnten nicht begradigt werden"),
+    ("it is already straight", "es ist bereits gerade"),
+    ("it is too small to measure skew reliably", "es ist zu klein, um die Schieflage zuverlässig zu messen"),
+    ("no reliable skew angle could be measured", "es konnte kein zuverlässiger Winkel gemessen werden"),
+    ("its skew exceeds the ±8° straightening limit", "die Schieflage überschreitet die Grenze von ±8°"),
+    ("straightening it would clip content near the edges", "das Begradigen würde Inhalte am Rand abschneiden"),
+    ("it has a soft mask, which straightening would misalign", "es hat eine weiche Maske, die durch das Begradigen verschoben würde"),
+    ("it has an explicit image mask, which straightening would misalign", "es hat eine Bildmaske, die durch das Begradigen verschoben würde"),
+    (
+        "its page already has a text layer (such as OCR text), which straightening would misalign",
+        "die Seite hat bereits eine Textebene (z. B. OCR-Text), die durch das Begradigen verschoben würde",
+    ),
+    (
+        "its page already has form fields, links or annotations, which straightening would misalign",
+        "die Seite hat bereits Formularfelder, Links oder Anmerkungen, die durch das Begradigen verschoben würden",
+    ),
+    (
+        "the page's scan is split into multiple images, so straightening one part alone would distort the page",
+        "der Scan der Seite besteht aus mehreren Teilbildern, die nicht einzeln begradigt werden können",
+    ),
+    (
+        "it is a partial strip of a page or stretched, so straightening it alone would distort the page",
+        "es ist nur ein Streifen einer Seite oder verzerrt, sodass das Begradigen die Seite verzerren würde",
+    ),
+    (
+        "it is cropped or clipped on the page, so straightening could move content outside the visible area",
+        "es ist auf der Seite beschnitten, sodass das Begradigen Inhalte aus dem sichtbaren Bereich verschieben könnte",
+    ),
+    ("it is shared with another page that was not selected", "es wird von einer anderen, nicht ausgewählten Seite mitverwendet"),
+    (
+        "it is reused elsewhere in the document, where straightening would change another placement",
+        "es wird an anderer Stelle im Dokument wiederverwendet, sodass das Begradigen eine andere Platzierung verändern würde",
+    ),
+    (
+        "it is black and white, which only Despeckle or Straighten changes, and both are off",
+        "es ist schwarz-weiß, was nur Entflecken oder Begradigen ändert, und beides ist aus",
+    ),
 ];
 
 /// This fork's German for plural wordings ([`trn`]) no catalog has as a plural: the English
@@ -1206,6 +1249,12 @@ const LOCAL_DE_PLURAL: &[(&str, &str, &str, &str)] = &[
         "This document contains {n} interactive form fields.",
         "Dieses Dokument enthält {n} interaktives Formularfeld.",
         "Dieses Dokument enthält {n} interaktive Formularfelder.",
+    ),
+    (
+        "Straightened the scan on {n} page.",
+        "Straightened the scans on {n} pages.",
+        "Der Scan auf {n} Seite wurde begradigt.",
+        "Die Scans auf {n} Seiten wurden begradigt.",
     ),
     ("then {n} more action", "then {n} more actions", "dann {n} weitere Aktion", "dann {n} weitere Aktionen"),
     ("{n} match", "{n} matches", "{n} Treffer", "{n} Treffer"),

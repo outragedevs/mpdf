@@ -143,6 +143,7 @@ impl Automation {
                 out
             }
             "page_enhance_scan" => self.page_enhance_scan(&a)?,
+            "page_deskew_scan" => self.page_deskew_scan(&a)?,
             "page_delete" => {
                 let pages = self.pages(&a, "pages")?;
                 self.apply(&a, Edit::DeletePages { pages })?
@@ -1010,8 +1011,24 @@ impl Automation {
         if let Some(on) = a.opt_bool("despeckle")? {
             settings.despeckle = on;
         }
+        if let Some(on) = a.opt_bool("deskew")? {
+            settings.deskew = on;
+        }
+        self.run_scan_clean(a, &pages, settings)
+    }
+
+    /// `page_deskew_scan`: Scan & OCR ▸ Straighten scan on the chosen pages (all by default).
+    fn page_deskew_scan(&mut self, a: &Args) -> Result<Value> {
+        let pages = match a.opt_ints("pages")? {
+            Some(_) => self.pages(a, "pages")?,
+            None => Vec::new(),
+        };
+        self.run_scan_clean(a, &pages, pdfcraft_engine::scan_clean::ScanCleanSettings::deskew_only())
+    }
+
+    fn run_scan_clean(&mut self, a: &Args, pages: &[usize], settings: pdfcraft_engine::scan_clean::ScanCleanSettings) -> Result<Value> {
         let id = self.doc(a)?.id;
-        let report = self.session.enhance_scanned_pages(id, &pages, settings).map_err(failed)?;
+        let report = self.session.enhance_scanned_pages(id, pages, settings).map_err(failed)?;
         let numbered = |p: &[usize]| p.iter().map(|p| p + 1).collect::<Vec<_>>();
         let skipped: Vec<Value> = report.skipped.iter().map(|k| json!({ "pages": numbered(&k.pages), "name": k.name, "reason": k.reason })).collect();
         let mut out = summary(self.doc(a)?);

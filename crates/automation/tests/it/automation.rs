@@ -4870,10 +4870,54 @@ fn enhance_scanned_file_cleans_the_scan_in_place_through_tools() {
         json!({ "doc": scan, "level": 101 }),
         json!({ "doc": scan, "pages": [9] }),
         json!({ "doc": scan, "despeckle": "yes" }),
+        json!({ "doc": scan, "deskew": "yes" }),
         json!({ "doc": scan, "pages": [] }),
     ] {
         assert!(matches!(a.call("page_enhance_scan", &bad), Err(ToolError::InvalidArgs(_))), "{bad}");
     }
+}
+
+#[test]
+fn page_deskew_scan_straightens_tilted_pages_in_place() {
+    let dir = workdir("deskew-scan");
+    let angle = 4.0_f64.to_radians();
+    let (cos, sin) = (angle.cos(), angle.sin());
+    let (w, h) = (300u32, 400u32);
+    let (cx, cy) = (149.5_f64, 199.5_f64);
+    let mut gray = Vec::with_capacity((w * h) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let dx = f64::from(x) - cx;
+            let dy = f64::from(y) - cy;
+            let ux = (cx + cos * dx + sin * dy).round() as i64;
+            let uy = (cy - sin * dx + cos * dy).round() as i64;
+            let ink = (60..340).contains(&uy) && (uy - 60).rem_euclid(36) < 5 && (60..240).contains(&ux);
+            gray.push(if ink { 25 } else { 235 });
+        }
+    }
+    let img = craft_image_codecs::Image::from_u8(w, h, craft_image_codecs::ChannelLayout::Gray, gray).unwrap();
+    std::fs::write(dir.join("tilted.png"), craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &Default::default()).unwrap()).unwrap();
+    let mut a = auto(&dir);
+    let doc = ok(&mut a, "doc_create", json!({ "from": "images", "paths": ["tilted.png"] }))["doc"].as_u64().unwrap();
+
+    // Dedicated one-click deskew tool straightens in place and sets its own undo label.
+    let r = ok(&mut a, "page_deskew_scan", json!({ "doc": doc }));
+    assert_eq!(r["undo"], "Straighten scan");
+    assert_eq!((r["pages_cleaned"].clone(), r["images"].clone()), (json!([1]), json!(1)));
+    assert_eq!(r["skipped"], json!([]));
+
+    // Second pass is a no-op once straight.
+    let again = ok(&mut a, "page_deskew_scan", json!({ "doc": doc }));
+    assert_eq!(again["images"], json!(0));
+
+    // Undo restores the tilted scan; page_enhance_scan with deskew:true also straightens it.
+    ok(&mut a, "edit_undo", json!({ "doc": doc }));
+    let via_enhance = ok(&mut a, "page_enhance_scan", json!({ "doc": doc, "level": 0, "edge_shadows": false, "despeckle": false, "deskew": true }));
+    assert_eq!(via_enhance["images"], json!(1));
+    assert_eq!(via_enhance["undo"], "Straighten scan");
+
+    // Invalid page argument is refused.
+    assert!(matches!(a.call("page_deskew_scan", &json!({ "doc": doc, "pages": [9] })), Err(ToolError::InvalidArgs(_))));
 }
 
 #[test]
