@@ -197,12 +197,16 @@ impl PdfCraftApp {
 
     /// Stage selected images for the DPI chooser; no document is created until confirmed.
     pub fn begin_image_import_paths(&mut self, paths: &[String]) -> Result<(), String> {
+        let lang = crate::i18n::Lang::from_pref(&self.language);
         let images = paths
             .iter()
             .map(|p| {
                 let path = std::path::Path::new(p);
                 let bytes = std::fs::read(path).map_err(|e| {
-                    crate::i18n::fmt(tl!("Couldn't read {path}: {e}"), &[("path", &path.display().to_string()), ("e", &e.to_string())])
+                    crate::i18n::fmt(
+                        crate::i18n::tr(lang, "Couldn't read {path}: {e}"),
+                        &[("path", &path.display().to_string()), ("e", &e.to_string())],
+                    )
                 })?;
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 Ok((name, bytes))

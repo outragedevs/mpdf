@@ -590,9 +590,7 @@ impl PdfCraftApp {
         match self.save_override.clone() {
             Some(p) => sign_and_save(self, PathBuf::from(p)),
             None => {
-                let dialog = rfd::AsyncFileDialog::new()
-                    .add_filter("PDF", &["pdf"])
-                    .set_file_name(crate::i18n::fmt(tl!("{name}_signed.pdf"), &[("name", &stem)]));
+                let dialog = rfd::AsyncFileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(format!("{stem}_signed.pdf"));
                 let dialog = crate::editing::in_document_folder(dialog, folder.as_deref());
                 // The signature's page, rectangle and field refer to the document as it is now:
                 // the pick is dropped (with a notice) if it is edited or switched away from

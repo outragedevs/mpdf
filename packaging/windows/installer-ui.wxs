@@ -18,7 +18,7 @@
         <Control Id="Browse" Type="PushButton" X="278" Y="96" Width="72" Height="22" Text="&amp;Durchsuchen…">
           <Publish Event="SpawnDialog" Value="BrowseFolder" />
         </Control>
-        <Control Id="DesktopShortcut" Type="CheckBox" X="20" Y="126" Width="330" Height="17" Property="INSTALLDESKTOPSHORTCUT" CheckBoxValue="1" Text="&amp;Desktopverknüpfung erstellen" />
+        <Control Id="DesktopShortcut" Type="CheckBox" X="20" Y="126" Width="330" Height="17" Property="INSTALLDESKTOPSHORTCUT" CheckBoxValue="1" Text="Desktop&amp;verknüpfung erstellen" />
         <Control Id="PdfContextMenu" Type="CheckBox" X="20" Y="144" Width="330" Height="17" Property="INSTALLPDFCONTEXTMENU" CheckBoxValue="1" Text="&amp;Bearbeiten, Drucken, Fixiert speichern und Kombinieren im Kontextmenü" />
         <Control Id="Install" Type="PushButton" X="185" Y="175" Width="85" Height="23" Default="yes" DefaultCondition="ALLUSERS = 1" ElevationShield="yes" HideCondition="ALLUSERS &lt;&gt; 1" ShowCondition="ALLUSERS = 1" Text="&amp;Installieren">
           <Publish Event="SetTargetPath" Value="INSTALLFOLDER" Order="1" />

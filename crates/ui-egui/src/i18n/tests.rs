@@ -1216,4 +1216,11 @@ fn dynamic_labels_and_scan_clean_reasons_have_german() {
     ] {
         assert_ne!(tr(de, english), english, "missing German for {english:?}");
     }
+    // Startup image import uses the app's language preference directly, even before the first frame
+    // calls `i18n::set_current`.
+    set_current(Lang::EN);
+    let mut app = crate::PdfCraftApp { language: "de".to_owned(), ..Default::default() };
+    let missing = std::env::temp_dir().join(format!("mpdf-missing-image-{}.png", std::process::id()));
+    let err = app.begin_image_import_paths(&[missing.to_string_lossy().into_owned()]).expect_err("missing image fails");
+    assert!(err.contains("konnte nicht gelesen werden:"), "expected German startup read error, got: {err}");
 }

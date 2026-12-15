@@ -9,7 +9,9 @@
        Explorer menu choices read those keys, so renaming them would let an upgrade install a
        second copy beside the first. What a person sees is mPDF's own: the file names, the
        install folder and the menu labels. -->
-  <Package Name="mPDF" Manufacturer="Merkel" Version="$(var.Version)" UpgradeCode="EA00C367-7270-4C50-9D8B-A7A5C88AD27F" Scope="perUserOrMachine" Compressed="yes" Language="1031">
+  <!-- Keep Language="1033" so MajorUpgrade and UpgradeVersion detection continue to match
+       earlier installations that shipped with 1033 (both 1033 and 1031 use Windows-1252). -->
+  <Package Name="mPDF" Manufacturer="Merkel" Version="$(var.Version)" UpgradeCode="EA00C367-7270-4C50-9D8B-A7A5C88AD27F" Scope="perUserOrMachine" Compressed="yes" Language="1033">
     <SummaryInformation Description="mPDF PDF-Werkzeug" Manufacturer="Merkel" />
     <?include $(sys.SOURCEFILEDIR)install-policy.wxi?>
     <!-- HKLM registrations must never point into a per-user installation (#305). Allow removal
