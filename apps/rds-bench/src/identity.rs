@@ -109,13 +109,16 @@ const MEASURED_ENV: [&str; 3] = ["PDFCRAFT_", "WGPU_", "WEBVIEW2_"];
 
 /// Environment overrides `rds-bench` applies when launching a measured app: turns on the
 /// diagnostics log by default for mPDF jobs so benchmark runs capture painter summaries, unless
-/// the job explicitly sets `PDFCRAFT_DIAGNOSTICS` (in any ASCII case). Other measured apps keep
-/// their job environment untouched so fingerprints stay comparable with archived runs.
+/// the job explicitly sets `PDFCRAFT_DIAGNOSTICS` (in any ASCII case, canonicalized to
+/// `PDFCRAFT_DIAGNOSTICS`). Other measured apps keep their job environment untouched so
+/// fingerprints stay comparable with archived runs.
 #[cfg(any(windows, test))]
 pub fn launch_env(app: &str, job: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut env = job.clone();
-    if app.eq_ignore_ascii_case("mpdf") && !env.keys().any(|k| k.eq_ignore_ascii_case("PDFCRAFT_DIAGNOSTICS")) {
-        env.insert("PDFCRAFT_DIAGNOSTICS".to_owned(), "1".to_owned());
+    if app.eq_ignore_ascii_case("mpdf") {
+        let explicit = env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PDFCRAFT_DIAGNOSTICS")).map(|(_, v)| v.clone());
+        env.retain(|k, _| !k.eq_ignore_ascii_case("PDFCRAFT_DIAGNOSTICS"));
+        env.insert("PDFCRAFT_DIAGNOSTICS".to_owned(), explicit.unwrap_or_else(|| "1".to_owned()));
     }
     env
 }
@@ -132,6 +135,9 @@ pub fn effective_env(
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .filter(|(k, _)| MEASURED_ENV.iter().any(|p| k.to_ascii_uppercase().starts_with(p)))
         .collect();
+    if job.contains_key("PDFCRAFT_DIAGNOSTICS") {
+        env.retain(|k, _| !k.eq_ignore_ascii_case("PDFCRAFT_DIAGNOSTICS"));
+    }
     env.extend(job.iter().map(|(k, v)| (k.clone(), v.clone())));
     env
 }
@@ -260,11 +266,18 @@ mod tests {
         assert_eq!(off_fp.get("PDFCRAFT_DIAGNOSTICS").map(String::as_str), Some("0"));
         assert_ne!(default_fp, off_fp);
 
-        // Case-insensitive job key is respected instead of inserting a duplicate.
+        // Case-insensitive job and inherited keys collapse to one canonical PDFCRAFT_DIAGNOSTICS entry.
+        let lower_inherited = [("pdfcraft_diagnostics", "0")].map(|(k, v)| (k.into(), v.into()));
+        let default_over_lower = super::effective_env(lower_inherited.into_iter(), &default_launch);
+        assert_eq!(default_over_lower, BTreeMap::from([("PDFCRAFT_DIAGNOSTICS".to_owned(), "1".to_owned())]));
+
         let lower_off = BTreeMap::from([("pdfcraft_diagnostics".to_owned(), "0".to_owned())]);
         let lower_launch = super::launch_env("mpdf", &lower_off);
-        assert_eq!(lower_launch.len(), 1);
-        assert_eq!(lower_launch.get("pdfcraft_diagnostics").map(String::as_str), Some("0"));
+        assert_eq!(lower_launch, BTreeMap::from([("PDFCRAFT_DIAGNOSTICS".to_owned(), "0".to_owned())]));
+        let upper_inherited = [("PDFCRAFT_DIAGNOSTICS", "1")].map(|(k, v)| (k.into(), v.into()));
+        let lower_fp = super::effective_env(upper_inherited.into_iter(), &lower_launch);
+        assert_eq!(lower_fp, BTreeMap::from([("PDFCRAFT_DIAGNOSTICS".to_owned(), "0".to_owned())]));
+        assert_ne!(default_over_lower, lower_fp);
 
         // Non-mPDF readers (such as Acrobat) keep their environment untouched.
         assert!(super::launch_env("acrobat", &empty).is_empty());
