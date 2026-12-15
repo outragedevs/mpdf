@@ -1035,6 +1035,7 @@ fn launch(job: &Job, extra: &[String]) -> Result<App, String> {
         .args(&job.args)
         .args(extra)
         .arg(&job.pdf)
+        .env("PDFCRAFT_DIAGNOSTICS", "1")
         .envs(&job.env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
