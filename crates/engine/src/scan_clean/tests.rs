@@ -490,24 +490,40 @@ fn tilted_scan_pixels(w: usize, h: usize, n: usize, angle_deg: f64, vertical_lin
     out
 }
 
+/// Single-page raw scan (no OCR text layer), used to test deskew geometry.
+fn raw_scan_pdf(image_dict: &str, data: &[u8]) -> Vec<u8> {
+    Pdf::new()
+        .obj("<< /Type /Catalog /Pages 2 0 R >>")
+        .obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+        .obj(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {W} {H}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>"))
+        .stream(&format!("/Type /XObject /Subtype /Image {image_dict}"), data)
+        .stream("", format!("q {W} 0 0 {H} 0 0 cm /Im0 Do Q"))
+        .build()
+}
+
 #[test]
 fn skewed_scans_are_straightened_in_place_for_positive_and_negative_angles() {
     for angle in [3.5_f64, -5.0_f64] {
         let px = tilted_scan_pixels(W, H, 3, angle, false);
-        let detected = deskew::estimate_skew_deg(&px, 3, W as u32, H as u32).expect("skew should be detected");
+        let deskew::SkewEstimate::Skewed { angle_deg: detected, .. } = deskew::estimate_skew(&px, 3, W as u32, H as u32) else {
+            panic!("skew should be detected for {angle}");
+        };
         assert!((detected - angle).abs() <= 0.35, "angle {angle}: detected {detected}");
 
         let (mut s, id) =
-            open(scan_pdf(&format!("/Width {W} /Height {H} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode"), &jpeg(&px, 3)));
+            open(raw_scan_pdf(&format!("/Width {W} /Height {H} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode"), &jpeg(&px, 3)));
         let before_bytes = s.get(id).unwrap().bytes.clone();
         let report = s.enhance_scanned_pages(id, &[], ScanCleanSettings::deskew_only()).unwrap();
         assert_eq!(report.images, 1, "angle {angle}: {report:?}");
-        assert_eq!(report.pages, vec![0, 2]);
+        assert_eq!(report.pages, vec![0]);
         assert_eq!(s.get(id).unwrap().can_undo(), Some("Straighten scan"));
 
         let after = samples(&s, id);
-        let residual = deskew::estimate_skew_deg(&after.data, after.components, after.width, after.height);
-        assert!(residual.is_none_or(|a| a.abs() <= 0.25), "angle {angle}: residual skew {residual:?}");
+        match deskew::estimate_skew(&after.data, after.components, after.width, after.height) {
+            deskew::SkewEstimate::AlreadyStraight => {}
+            deskew::SkewEstimate::Skewed { angle_deg, .. } => assert!(angle_deg.abs() <= 0.25, "angle {angle}: residual {angle_deg}"),
+            other => panic!("unexpected residual estimate for {angle}: {other:?}"),
+        }
 
         // Second pass is a no-op once straight.
         let second = s.enhance_scanned_pages(id, &[], ScanCleanSettings::deskew_only()).unwrap();
@@ -523,7 +539,9 @@ fn skewed_scans_are_straightened_in_place_for_positive_and_negative_angles() {
 fn sideways_stored_and_bilevel_skewed_scans_are_straightened() {
     // Sideways (vertical text lines in image space, e.g. /Rotate 90 scans).
     let px = tilted_scan_pixels(H, W, 1, 4.0, true);
-    let detected = deskew::estimate_skew_deg(&px, 1, H as u32, W as u32).expect("vertical skew detected");
+    let deskew::SkewEstimate::Skewed { angle_deg: detected, .. } = deskew::estimate_skew(&px, 1, H as u32, W as u32) else {
+        panic!("vertical skew should be detected");
+    };
     assert!((detected - 4.0).abs() <= 0.35, "detected {detected}");
 
     // 1-bit bilevel tilted scan stays 1-bit after deskew.
@@ -550,23 +568,88 @@ fn sideways_stored_and_bilevel_skewed_scans_are_straightened() {
     assert_eq!(img.dict.int(b"BitsPerComponent"), Some(1));
     let after = samples(&s, id);
     assert!(after.bilevel);
-    assert!(deskew::estimate_skew_deg(&after.data, 1, after.width, after.height).is_none_or(|a| a.abs() <= 0.25));
+    match deskew::estimate_skew(&after.data, 1, after.width, after.height) {
+        deskew::SkewEstimate::AlreadyStraight => {}
+        deskew::SkewEstimate::Skewed { angle_deg, .. } => assert!(angle_deg.abs() <= 0.25, "residual {angle_deg}"),
+        other => panic!("unexpected residual: {other:?}"),
+    }
 }
 
 #[test]
-fn deskew_leaves_straight_blank_striped_and_soft_masked_images_untouched() {
-    // Straight scan: no-op.
-    let (mut s, id) = open(grey_scan());
+fn deskew_preserves_corner_content_or_refuses_to_clip_and_rejects_steep_tilts() {
+    // 1. A tilted scan with a dark marker near the top-right corner and room at the bottom:
+    //    translation keeps the corner marker completely inside the straightened image.
+    let mut px = tilted_scan_pixels(W, H, 1, 4.0, false);
+    for y in 4..12 {
+        for x in 280..292 {
+            px[y * W + x] = 15;
+        }
+    }
+    match deskew::deskew_samples(&px, 1, W as u32, H as u32, false) {
+        deskew::DeskewOutcome::Straightened { data, .. } => {
+            // The shifted marker must remain visible as dark ink near the top-right, not clipped.
+            let top_right_dark = (0..35).flat_map(|y| data[y * W + 250..y * W + W].iter().copied()).filter(|&v| v < 80).count();
+            assert!(top_right_dark >= 60, "corner marker should be preserved, found {top_right_dark} dark px");
+        }
+        other => panic!("expected Straightened with shift-to-fit, got {other:?}"),
+    }
+
+    // 2. A tilted scan with dark markers in BOTH top-right and bottom-left extremes that cannot
+    //    fit after rotation: must refuse with WouldClipEdges instead of clipping silently.
+    let mut full = tilted_scan_pixels(W, H, 1, 5.0, false);
+    for y in 0..8 {
+        for x in (W - 8)..W {
+            full[y * W + x] = 15;
+        }
+    }
+    for y in (H - 8)..H {
+        for x in 0..8 {
+            full[y * W + x] = 15;
+        }
+    }
+    assert_eq!(deskew::deskew_samples(&full, 1, W as u32, H as u32, false), deskew::DeskewOutcome::WouldClipEdges);
+
+    // 3. A scan tilted by 10° (beyond ±8°): must be rejected as TooSkewed, never partially rotated.
+    let steep = tilted_scan_pixels(W, H, 1, 10.0, false);
+    assert!(matches!(deskew::deskew_samples(&steep, 1, W as u32, H as u32, false), deskew::DeskewOutcome::TooSkewed(a) if a > 8.0));
+}
+
+#[test]
+fn deskew_leaves_straight_blank_ocr_shared_striped_and_masked_images_untouched() {
+    // Straight raw scan: AlreadyStraight.
+    let straight_raw = raw_scan_pdf(&format!("/Width {W} /Height {H} /ColorSpace /DeviceGray /BitsPerComponent 8"), &scan_pixels(1));
+    let (mut s, id) = open(straight_raw);
     let report = s.enhance_scanned_pages(id, &[], ScanCleanSettings::deskew_only()).unwrap();
     assert_eq!(report.images, 0);
     assert!(report.skipped.first().is_some_and(|k| k.reason.contains("already straight")), "{report:?}");
 
-    // Blank white image: None.
-    assert_eq!(deskew::estimate_skew_deg(&vec![250u8; W * H], 1, W as u32, H as u32), None);
-    // Tiny image: None.
-    assert_eq!(deskew::estimate_skew_deg(&vec![0u8; 32 * 32], 1, 32, 32), None);
+    // Blank white image and tiny image report distinct non-straight outcomes.
+    assert_eq!(deskew::estimate_skew(&vec![250u8; W * H], 1, W as u32, H as u32), deskew::SkewEstimate::NoConfidentSkew);
+    assert_eq!(deskew::estimate_skew(&vec![0u8; 32 * 32], 1, 32, 32), deskew::SkewEstimate::TooSmall);
 
-    // Striped scan (two 50% -> actually 40% strips): deskew_only refuses to tear partial strips.
+    // Page with existing OCR text layer: skipped with clear reason instead of misaligning text.
+    let tilted = tilted_scan_pixels(W, H, 1, 4.0, false);
+    let (mut s, id) = open(scan_pdf(&format!("/Width {W} /Height {H} /ColorSpace /DeviceGray /BitsPerComponent 8"), &tilted));
+    let report = s.enhance_scanned_pages(id, &[], ScanCleanSettings::deskew_only()).unwrap();
+    assert_eq!(report.images, 0);
+    assert!(report.skipped.first().is_some_and(|k| k.reason.contains("text layer")), "{report:?}");
+
+    // Shared image on two pages when only page 1 is selected: refused so unselected page 2 stays untouched.
+    let shared_two = Pdf::new()
+        .obj("<< /Type /Catalog /Pages 2 0 R >>")
+        .obj("<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>")
+        .obj(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {W} {H}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>"))
+        .stream(&format!("/Type /XObject /Subtype /Image /Width {W} /Height {H} /ColorSpace /DeviceGray /BitsPerComponent 8"), &tilted)
+        .stream("", format!("q {W} 0 0 {H} 0 0 cm /Im0 Do Q"))
+        .obj(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {W} {H}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 7 0 R >>"))
+        .stream("", format!("q {W} 0 0 {H} 0 0 cm /Im0 Do Q"))
+        .build();
+    let (mut s, id) = open(shared_two);
+    let report = s.enhance_scanned_pages(id, &[0], ScanCleanSettings::deskew_only()).unwrap();
+    assert_eq!(report.images, 0);
+    assert!(report.skipped.first().is_some_and(|k| k.reason.contains("shared with another page")), "{report:?}");
+
+    // Striped scan (two 35% strips): refuses to tear partial strips.
     let strip = tilted_scan_pixels(W, 140, 1, 4.0, false);
     let striped = Pdf::new()
         .obj("<< /Type /Catalog /Pages 2 0 R >>")
@@ -581,18 +664,19 @@ fn deskew_leaves_straight_blank_striped_and_soft_masked_images_untouched() {
     assert_eq!(report.images, 0);
     assert!(report.skipped.iter().all(|k| k.reason.contains("strip")), "{report:?}");
 
-    // Soft-masked image: deskew_only refuses to misalign the mask.
-    let tilted = tilted_scan_pixels(W, H, 1, 4.0, false);
-    let smask_pdf = Pdf::new()
-        .obj("<< /Type /Catalog /Pages 2 0 R >>")
-        .obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
-        .obj(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {W} {H}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 6 0 R >>"))
-        .stream(&format!("/Type /XObject /Subtype /Image /Width {W} /Height {H} /ColorSpace /DeviceGray /BitsPerComponent 8 /SMask 5 0 R"), &tilted)
-        .stream(&format!("/Type /XObject /Subtype /Image /Width {W} /Height {H} /ColorSpace /DeviceGray /BitsPerComponent 8"), vec![255u8; W * H])
-        .stream("", format!("q {W} 0 0 {H} 0 0 cm /Im0 Do Q"))
-        .build();
-    let (mut s, id) = open(smask_pdf);
-    let report = s.enhance_scanned_pages(id, &[], ScanCleanSettings::deskew_only()).unwrap();
-    assert_eq!(report.images, 0);
-    assert!(report.skipped.first().is_some_and(|k| k.reason.contains("soft mask")), "{report:?}");
+    // Soft-masked and explicit-masked images: refused in both deskew-only and combined modes.
+    for (mask_key, expected_word) in [("/SMask 5 0 R", "soft mask"), ("/Mask 5 0 R", "image mask")] {
+        let masked_pdf = Pdf::new()
+            .obj("<< /Type /Catalog /Pages 2 0 R >>")
+            .obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+            .obj(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {W} {H}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 6 0 R >>"))
+            .stream(&format!("/Type /XObject /Subtype /Image /Width {W} /Height {H} /ColorSpace /DeviceGray /BitsPerComponent 8 {mask_key}"), &tilted)
+            .stream(&format!("/Type /XObject /Subtype /Image /Width {W} /Height {H} /ImageMask true /BitsPerComponent 1"), vec![0xFFu8; W / 8 * H])
+            .stream("", format!("q {W} 0 0 {H} 0 0 cm /Im0 Do Q"))
+            .build();
+        let (mut s, id) = open(masked_pdf);
+        let report = s.enhance_scanned_pages(id, &[], ScanCleanSettings { deskew: true, ..ScanCleanSettings::at(50) }).unwrap();
+        assert_eq!(report.images, 0, "{mask_key}: {report:?}");
+        assert!(report.skipped.first().is_some_and(|k| k.reason.contains(expected_word)), "{mask_key}: {report:?}");
+    }
 }

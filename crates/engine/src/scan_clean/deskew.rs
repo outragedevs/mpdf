@@ -9,13 +9,17 @@
 //!    block-minimum luminance, so thin 1 px form rules survive downsampling.
 //! 2. Ignore the outermost 4% border margin (copier edges / book gutters), threshold the
 //!    interior with Otsu's method, and reject blank or nearly solid pages.
-//! 3. Score candidate skew angles in `[-MAX_ANGLE_DEG, +MAX_ANGLE_DEG]` using the differential
-//!    projection-profile energy `Σ (p[i+1] − p[i])²` along both horizontal and vertical axes.
-//!    Using both axes handles upright pages, sideways-stored scans (`/Rotate 90`), and
-//!    boxed forms alike, while differential energy ignores flat margins.
-//! 4. Refine around the coarse winner in 0.1° steps. Leave straight or ambiguous pages untouched.
-//! 5. Rotate the full-resolution samples in place around the image centre: bilinear
-//!    interpolation for grey/RGB (with paper-tone border fill), nearest-neighbour for 1-bit.
+//! 3. Score candidate skew angles across `[-SEARCH_MAX_DEG, +SEARCH_MAX_DEG]` using the
+//!    differential projection-profile energy `Σ (p[i+1] − p[i])²` along both horizontal and
+//!    vertical axes. Searching beyond [`MAX_ANGLE_DEG`] distinguishes true `±8°` skew from steeper
+//!    tilts that exceed the straightening limit.
+//! 4. Refine around the coarse winner in 0.1° steps.
+//! 5. Check the rotated bounding box of all dark foreground pixels: if needed, translate (without
+//!    scaling) so every foreground pixel stays inside the frame; if foreground spans edge-to-edge
+//!    and would still clip, refuse with [`DeskewOutcome::WouldClipEdges`] instead of dropping
+//!    content silently.
+//! 6. Rotate the full-resolution samples in place: bilinear interpolation with paper-tone border
+//!    fill for grey/RGB, nearest-neighbour for 1-bit.
 
 /// Longest side of the downsampled detection grid.
 const MAX_DETECT_DIM: usize = 600;
@@ -25,6 +29,9 @@ const MIN_SIDE: u32 = 64;
 const MIN_DETECT_SIDE: usize = 32;
 /// Maximum skew angle corrected, in degrees (either direction).
 const MAX_ANGLE_DEG: f64 = 8.0;
+/// Wider search range used to detect scans tilted past [`MAX_ANGLE_DEG`] so they are skipped
+/// rather than partially rotated.
+const SEARCH_MAX_DEG: f64 = 14.0;
 /// Coarse search step, in degrees.
 const COARSE_STEP_DEG: f64 = 0.5;
 /// Half-width of the fine search around the coarse winner, in degrees.
@@ -46,46 +53,86 @@ const MIN_INK_RATIO: f64 = 0.0005;
 /// Minimum channel value for corner fill on grey/RGB scans so dark pages don't get dark corners.
 const MIN_PAPER_FILL: u8 = 180;
 
-/// Estimate the skew angle (in degrees, `[-8, +8]`) and return the straightened image samples
-/// together with the detected angle, or `None` if the page is already straight, blank, too small
-/// or ambiguous.
-///
-/// Positive angles mean horizontal lines run downhill to the right in image coordinates (`+x`
-/// right, `+y` down); straightening rotates content counter-clockwise by `−angle`.
-pub(crate) fn deskew_samples(data: &[u8], components: usize, width: u32, height: u32, bilevel: bool) -> Option<(Vec<u8>, f64)> {
-    let angle = estimate_skew_deg(data, components, width, height)?;
-    let (w, h) = (width as usize, height as usize);
-    let fill = estimate_paper_fill(data, components, w, h, bilevel);
-    let rotated = rotate_samples(data, components, w, h, angle, bilevel, fill)?;
-    Some((rotated, angle))
+/// Result of attempting to straighten a single scan image.
+#[derive(Debug, PartialEq)]
+pub(crate) enum DeskewOutcome {
+    /// The image was straightened by rotating `−angle_deg`.
+    Straightened { data: Vec<u8>, angle_deg: f64 },
+    /// The scan is already straight (`|angle| < 0.15°`).
+    AlreadyStraight,
+    /// Too small or malformed to measure skew reliably.
+    TooSmall,
+    /// Blank, uniform, too dense, or no clear skew peak could be measured.
+    NoConfidentSkew,
+    /// A clear skew peak was found, but it exceeds `±8°`.
+    TooSkewed(f64),
+    /// Rotating by the detected angle would push foreground content outside the image bounds.
+    WouldClipEdges,
 }
 
-/// Estimate the skew angle of `data` in degrees (`[-MAX_ANGLE_DEG, +MAX_ANGLE_DEG]`), or `None`
-/// if no confident skew was found.
-pub(crate) fn estimate_skew_deg(data: &[u8], components: usize, width: u32, height: u32) -> Option<f64> {
+/// Internal result of skew angle estimation, carrying the Otsu ink threshold used for edge-clip
+/// checking.
+#[derive(Debug, PartialEq)]
+pub(crate) enum SkewEstimate {
+    Skewed { angle_deg: f64, ink_thresh: u8 },
+    AlreadyStraight,
+    TooSmall,
+    NoConfidentSkew,
+    TooSkewed(f64),
+}
+
+/// Estimate the skew angle (in degrees, `[-8, +8]`) and straighten `data` without clipping
+/// foreground content.
+pub(crate) fn deskew_samples(data: &[u8], components: usize, width: u32, height: u32, bilevel: bool) -> DeskewOutcome {
+    let (angle, ink_thresh) = match estimate_skew(data, components, width, height) {
+        SkewEstimate::Skewed { angle_deg, ink_thresh } => (angle_deg, ink_thresh),
+        SkewEstimate::AlreadyStraight => return DeskewOutcome::AlreadyStraight,
+        SkewEstimate::TooSmall => return DeskewOutcome::TooSmall,
+        SkewEstimate::NoConfidentSkew => return DeskewOutcome::NoConfidentSkew,
+        SkewEstimate::TooSkewed(a) => return DeskewOutcome::TooSkewed(a),
+    };
+    let (w, h) = (width as usize, height as usize);
+    let Some((shift_x, shift_y)) = fit_rotated_ink(data, components, w, h, angle, ink_thresh) else {
+        return DeskewOutcome::WouldClipEdges;
+    };
+    let fill = estimate_paper_fill(data, components, w, h, bilevel);
+    let Some(rotated) = rotate_samples(data, components, w, h, angle, (shift_x, shift_y), bilevel, fill) else {
+        return DeskewOutcome::TooSmall;
+    };
+    DeskewOutcome::Straightened { data: rotated, angle_deg: angle }
+}
+
+/// Estimate the skew angle of `data` in degrees.
+pub(crate) fn estimate_skew(data: &[u8], components: usize, width: u32, height: u32) -> SkewEstimate {
     if width < MIN_SIDE || height < MIN_SIDE || (components != 1 && components != 3) {
-        return None;
+        return SkewEstimate::TooSmall;
     }
     let (w, h) = (width as usize, height as usize);
-    let expected = w.checked_mul(h)?.checked_mul(components)?;
+    let Some(expected) = w.checked_mul(h).and_then(|n| n.checked_mul(components)) else {
+        return SkewEstimate::TooSmall;
+    };
     if data.len() != expected {
-        return None;
+        return SkewEstimate::TooSmall;
     }
 
-    let (luma, dw, dh) = downsample_min_luma(data, components, w, h)?;
+    let Some((luma, dw, dh)) = downsample_min_luma(data, components, w, h) else {
+        return SkewEstimate::TooSmall;
+    };
     if dw < MIN_DETECT_SIDE || dh < MIN_DETECT_SIDE {
-        return None;
+        return SkewEstimate::TooSmall;
     }
 
-    let ink = extract_interior_ink(&luma, dw, dh)?;
+    let Some((ink, ink_thresh)) = extract_interior_ink(&luma, dw, dh) else {
+        return SkewEstimate::NoConfidentSkew;
+    };
     let mut scorer = ProfileScorer::new(dw, dh);
     let zero_score = scorer.score(&ink, 0.0);
     if zero_score <= 0.0 {
-        return None;
+        return SkewEstimate::NoConfidentSkew;
     }
 
     let mut best = (0.0f64, zero_score);
-    let coarse_steps = (MAX_ANGLE_DEG / COARSE_STEP_DEG).round() as i32;
+    let coarse_steps = (SEARCH_MAX_DEG / COARSE_STEP_DEG).round() as i32;
     for k in -coarse_steps..=coarse_steps {
         let phi = f64::from(k) * COARSE_STEP_DEG;
         let s = scorer.score(&ink, phi);
@@ -97,7 +144,7 @@ pub(crate) fn estimate_skew_deg(data: &[u8], components: usize, width: u32, heig
     let coarse_angle = best.0;
     let fine_steps = (FINE_HALF_WINDOW_DEG / FINE_STEP_DEG).round() as i32;
     for k in -fine_steps..=fine_steps {
-        let phi = (coarse_angle + f64::from(k) * FINE_STEP_DEG).clamp(-MAX_ANGLE_DEG, MAX_ANGLE_DEG);
+        let phi = (coarse_angle + f64::from(k) * FINE_STEP_DEG).clamp(-SEARCH_MAX_DEG, SEARCH_MAX_DEG);
         let s = scorer.score(&ink, phi);
         if s > best.1 {
             best = (phi, s);
@@ -105,10 +152,81 @@ pub(crate) fn estimate_skew_deg(data: &[u8], components: usize, width: u32, heig
     }
 
     let (angle, best_score) = best;
-    if angle.abs() < MIN_ANGLE_DEG || best_score < zero_score * MIN_GAIN_RATIO {
+    if angle.abs() < MIN_ANGLE_DEG {
+        return SkewEstimate::AlreadyStraight;
+    }
+    if best_score < zero_score * MIN_GAIN_RATIO {
+        return SkewEstimate::NoConfidentSkew;
+    }
+    if angle.abs() > MAX_ANGLE_DEG {
+        return SkewEstimate::TooSkewed(angle);
+    }
+    SkewEstimate::Skewed { angle_deg: angle, ink_thresh }
+}
+
+/// Compute a pure translation `(shift_x, shift_y)` that keeps every foreground pixel (`luma <
+/// ink_thresh`) inside `[0, w - 1] × [0, h - 1]` after rotating by `−angle_deg` around the image
+/// centre. Returns `None` if the rotated foreground bounding box exceeds the image size so
+/// rotating in place would clip content.
+fn fit_rotated_ink(data: &[u8], components: usize, w: usize, h: usize, angle_deg: f64, ink_thresh: u8) -> Option<(f64, f64)> {
+    let phi = angle_deg.to_radians();
+    let (cos, sin) = (phi.cos(), phi.sin());
+    let cx = (w - 1) as f64 * 0.5;
+    let cy = (h - 1) as f64 * 0.5;
+    let row_stride = w.checked_mul(components)?;
+
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+
+    for y in 0..h {
+        let row = data.get(y * row_stride..(y + 1) * row_stride)?;
+        let dy = y as f64 - cy;
+        let base_fx = cx - cos * cx + sin * dy;
+        let base_fy = cy + sin * cx + cos * dy;
+        for x in 0..w {
+            let luma = if components == 1 {
+                row[x]
+            } else {
+                let off = x * 3;
+                ((77u32 * u32::from(row[off]) + 150 * u32::from(row[off + 1]) + 29 * u32::from(row[off + 2])) >> 8) as u8
+            };
+            if luma < ink_thresh {
+                let xf = x as f64;
+                let fx = base_fx + cos * xf;
+                let fy = base_fy - sin * xf;
+                min_x = min_x.min(fx);
+                max_x = max_x.max(fx);
+                min_y = min_y.min(fy);
+                max_y = max_y.max(fy);
+            }
+        }
+    }
+
+    if !min_x.is_finite() {
+        return Some((0.0, 0.0));
+    }
+    let lim_x = (w - 1) as f64;
+    let lim_y = (h - 1) as f64;
+    if max_x - min_x > lim_x || max_y - min_y > lim_y {
         return None;
     }
-    Some(angle)
+    let shift_x = if min_x < 0.0 {
+        -min_x
+    } else if max_x > lim_x {
+        lim_x - max_x
+    } else {
+        0.0
+    };
+    let shift_y = if min_y < 0.0 {
+        -min_y
+    } else if max_y > lim_y {
+        lim_y - max_y
+    } else {
+        0.0
+    };
+    Some((shift_x, shift_y))
 }
 
 /// Downsample `data` to at most [`MAX_DETECT_DIM`] pixels on its longer side using the darkest
@@ -156,8 +274,9 @@ fn downsample_min_luma(data: &[u8], components: usize, w: usize, h: usize) -> Op
     Some((grid, dw, dh))
 }
 
-/// Extract dark ink coordinates inside the 4% border margin using Otsu's threshold.
-fn extract_interior_ink(luma: &[u8], dw: usize, dh: usize) -> Option<Vec<(f64, f64)>> {
+/// Extract dark ink coordinates inside the 4% border margin using Otsu's threshold, returning the
+/// coordinates together with the threshold.
+fn extract_interior_ink(luma: &[u8], dw: usize, dh: usize) -> Option<(Vec<(f64, f64)>, u8)> {
     let mx = (dw * 4 / 100).max(2);
     let my = (dh * 4 / 100).max(2);
     if dw <= mx * 2 + 8 || dh <= my * 2 + 8 {
@@ -200,7 +319,7 @@ fn extract_interior_ink(luma: &[u8], dw: usize, dh: usize) -> Option<Vec<(f64, f
     if ink.len() < MIN_INK_PIXELS || !(MIN_INK_RATIO..=MAX_INK_RATIO).contains(&ratio) {
         return None;
     }
-    Some(ink)
+    Some((ink, thresh))
 }
 
 /// Classic Otsu threshold maximizing between-class variance on a 256-bin histogram.
@@ -245,7 +364,7 @@ struct ProfileScorer {
 
 impl ProfileScorer {
     fn new(dw: usize, dh: usize) -> Self {
-        let max_tan = MAX_ANGLE_DEG.to_radians().tan();
+        let max_tan = SEARCH_MAX_DEG.to_radians().tan();
         let shift_h = ((dw as f64 * 0.5) * max_tan).ceil() as i64 + 2;
         let shift_v = ((dh as f64 * 0.5) * max_tan).ceil() as i64 + 2;
         let len_h = (dh as i64 + 2 * shift_h + 2).max(2) as usize;
@@ -338,14 +457,26 @@ struct RotateGrid {
     row_stride: usize,
     cx: f64,
     cy: f64,
+    shift_x: f64,
+    shift_y: f64,
     cos: f64,
     sin: f64,
     fill: [u8; 3],
 }
 
-/// Rotate `data` by `−angle_deg` around its centre (inverse map rotates destination coordinates
-/// clockwise by `+angle_deg` into source coordinates).
-fn rotate_samples(data: &[u8], components: usize, w: usize, h: usize, angle_deg: f64, bilevel: bool, fill: [u8; 3]) -> Option<Vec<u8>> {
+/// Rotate `data` by `−angle_deg` around its centre and translate by `shift` so all ink stays
+/// within bounds (inverse map subtracts `shift` and rotates clockwise by `+angle_deg`).
+#[allow(clippy::too_many_arguments)]
+fn rotate_samples(
+    data: &[u8],
+    components: usize,
+    w: usize,
+    h: usize,
+    angle_deg: f64,
+    shift: (f64, f64),
+    bilevel: bool,
+    fill: [u8; 3],
+) -> Option<Vec<u8>> {
     let total = w.checked_mul(h)?.checked_mul(components)?;
     if data.len() != total || w == 0 || h == 0 {
         return None;
@@ -358,6 +489,8 @@ fn rotate_samples(data: &[u8], components: usize, w: usize, h: usize, angle_deg:
         row_stride: w * components,
         cx: (w - 1) as f64 * 0.5,
         cy: (h - 1) as f64 * 0.5,
+        shift_x: shift.0,
+        shift_y: shift.1,
         cos: phi.cos(),
         sin: phi.sin(),
         fill,
@@ -374,10 +507,11 @@ fn rotate_samples(data: &[u8], components: usize, w: usize, h: usize, angle_deg:
 
 fn rotate_nearest(data: &[u8], out: &mut [u8], g: &RotateGrid) {
     let (wi, hi) = (g.w as i64, g.h as i64);
+    let dx0 = -g.shift_x - g.cx;
     for (y, dst_row) in out.chunks_exact_mut(g.w).enumerate() {
-        let dy = y as f64 - g.cy;
-        let mut sx = g.cx - g.cos * g.cx - g.sin * dy;
-        let mut sy = g.cy - g.sin * g.cx + g.cos * dy;
+        let dy = y as f64 - g.shift_y - g.cy;
+        let mut sx = g.cx + g.cos * dx0 - g.sin * dy;
+        let mut sy = g.cy + g.sin * dx0 + g.cos * dy;
         for dst in dst_row.iter_mut() {
             let xi = sx.round() as i64;
             let yi = sy.round() as i64;
@@ -397,10 +531,11 @@ fn rotate_nearest(data: &[u8], out: &mut [u8], g: &RotateGrid) {
 fn rotate_bilinear(data: &[u8], out: &mut [u8], g: &RotateGrid) {
     let max_x = (g.w - 1) as f64;
     let max_y = (g.h - 1) as f64;
+    let dx0 = -g.shift_x - g.cx;
     for (y, dst_row) in out.chunks_exact_mut(g.row_stride).enumerate() {
-        let dy = y as f64 - g.cy;
-        let mut sx = g.cx - g.cos * g.cx - g.sin * dy;
-        let mut sy = g.cy - g.sin * g.cx + g.cos * dy;
+        let dy = y as f64 - g.shift_y - g.cy;
+        let mut sx = g.cx + g.cos * dx0 - g.sin * dy;
+        let mut sy = g.cy + g.sin * dx0 + g.cos * dy;
         for dst in dst_row.chunks_exact_mut(g.components) {
             if sx >= 0.0 && sy >= 0.0 && sx < max_x && sy < max_y {
                 let x0 = sx as usize;

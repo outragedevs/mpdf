@@ -292,7 +292,7 @@ pub fn tools() -> Vec<ToolDef> {
                 }),
                 &["doc"],
             )),
-        t("page_deskew_scan", "Straighten scan", "Straighten slightly tilted scanned pages (±8°) in place without changing paper brightness, shadows or specks. Leaves already-straight pages, comments, links, form fields and OCR text untouched. Returns pages_cleaned (1-based), images (rewritten), not_scanned and skipped. One undoable step; none when nothing changed.")
+        t("page_deskew_scan", "Straighten scan", "Straighten slightly tilted scanned pages (±8°) in place without changing paper brightness, shadows or specks. Leaves already-straight pages untouched, and skips (with a reason) pages that already have a text/OCR layer, masked or striped scans, shared images outside the chosen pages, tilts beyond ±8°, or scans where rotation would clip edge content. Returns pages_cleaned (1-based), images (rewritten), not_scanned and skipped. One undoable step; none when nothing changed.")
             .cmd("ocr.deskew")
             .with(schema(
                 json!({

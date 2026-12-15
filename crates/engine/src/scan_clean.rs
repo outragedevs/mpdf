@@ -110,13 +110,13 @@ pub struct SkippedImage {
     pub reason: String,
 }
 
-/// One image to clean: its object, its name, the pages that draw it, and whether every
-/// placement is a full-page, square-pixel scan safe to deskew in place.
+/// One image to clean: its object, its name, the pages that draw it, and any reason it must not
+/// be deskewed in place.
 struct Target {
     object: ObjRef,
     name: String,
     pages: Vec<usize>,
-    deskew_ok: bool,
+    deskew_block: Option<&'static str>,
 }
 
 /// What cleaning scanned pages needs, independent of the session.
@@ -161,7 +161,7 @@ impl Session {
         let mut targets: Vec<Target> = Vec::new();
         // Form artwork already reported, and where in `report.skipped`.
         let mut forms_reported: Vec<(ObjRef, usize)> = Vec::new();
-        for page in wanted {
+        for &page in &wanted {
             let Some(info) = doc.info.pages.get(page) else { continue };
             // Ordinary images and scan-holding Forms are classified together, so a page that
             // mixes them gets its images cleaned and its Forms reported.
@@ -188,6 +188,7 @@ impl Session {
                     }
                 }
             }
+            let page_has_text = settings.deskew && !doc.text_lines(page).is_empty();
             for (image, share) in images.into_iter().filter(|(_, share)| *share >= PART_OF_SCAN) {
                 let Some(object) = image.object else {
                     report.skipped.push(SkippedImage {
@@ -197,15 +198,40 @@ impl Session {
                     });
                     continue;
                 };
-                let can_deskew = placement_can_deskew(&image, share);
+                let block = if page_has_text {
+                    Some("its page already has a text layer (such as OCR text), which straightening would misalign")
+                } else if settings.deskew && !placement_can_deskew(&image, share) {
+                    Some("it is a partial strip of a page or stretched, so straightening it alone would distort the page")
+                } else {
+                    None
+                };
                 match targets.iter_mut().find(|t| t.object == object) {
                     Some(t) => {
-                        t.deskew_ok &= can_deskew;
+                        if t.deskew_block.is_none() {
+                            t.deskew_block = block;
+                        }
                         if !t.pages.contains(&page) {
                             t.pages.push(page);
                         }
                     }
-                    None => targets.push(Target { object, name: image.name, pages: vec![page], deskew_ok: can_deskew }),
+                    None => targets.push(Target { object, name: image.name, pages: vec![page], deskew_block: block }),
+                }
+            }
+        }
+        // When deskewing only a subset of pages, refuse to rotate an image object that an
+        // unselected page also draws, so unselected pages are never changed out of scope.
+        if settings.deskew && wanted.len() < all && !targets.is_empty() {
+            for other in 0..all {
+                if wanted.binary_search(&other).is_ok() {
+                    continue;
+                }
+                for image in doc.page_images(other) {
+                    let Some(object) = image.object else { continue };
+                    if let Some(t) = targets.iter_mut().find(|t| t.object == object)
+                        && t.deskew_block.is_none()
+                    {
+                        t.deskew_block = Some("it is shared with another page that was not selected");
+                    }
                 }
             }
         }
@@ -260,7 +286,7 @@ impl ScanCleanJob {
                 return Err(EditError::Cancelled);
             }
             let mut skip = |reason: String| report.skipped.push(SkippedImage { pages: target.pages.clone(), name: target.name.clone(), reason });
-            match clean_image(&cos, target.object, target.deskew_ok, settings, &mut budget) {
+            match clean_image(&cos, target.object, target.deskew_block, settings, &mut budget) {
                 Ok(Some(stream)) => {
                     images.push((target.object, stream));
                     changed_pages.extend(target.pages.iter().copied());
@@ -310,7 +336,7 @@ fn placement_can_deskew(image: &pdfcraft_edit::PageImage, share: f64) -> bool {
 fn clean_image(
     cos: &pdfcraft_cos::Document,
     object: ObjRef,
-    deskew_ok: bool,
+    deskew_block: Option<&'static str>,
     settings: ScanCleanSettings,
     budget: &mut pdfcraft_cos::ImageBudget,
 ) -> Result<Option<Stream>, String> {
@@ -323,13 +349,15 @@ fn clean_image(
     if matches!(s.dict.get(b"Mask").map(|m| cos.resolve(m)).as_deref(), Some(Object::Array(_))) {
         return Err("it has a colour-key mask, which cleaning would change".into());
     }
-    let has_smask = s.dict.get(b"SMask").is_some();
-    if settings.is_deskew_only() {
-        if has_smask {
+    if settings.deskew {
+        if s.dict.get(b"SMask").is_some() {
             return Err("it has a soft mask, which straightening would misalign".into());
         }
-        if !deskew_ok {
-            return Err("it is a partial strip of a page or stretched, so straightening it alone would distort the page".into());
+        if s.dict.get(b"Mask").is_some() {
+            return Err("it has an explicit image mask, which straightening would misalign".into());
+        }
+        if let Some(reason) = deskew_block {
+            return Err(reason.into());
         }
     }
     let samples = optimize::decode_samples(cos, s, budget).map_err(|e| e.to_string())?;
@@ -354,12 +382,27 @@ fn clean_image(
             samples.data.clone()
         }
     };
-    if settings.deskew
-        && deskew_ok
-        && !has_smask
-        && let Some((straightened, _angle)) = deskew::deskew_samples(&cleaned, samples.components, samples.width, samples.height, samples.bilevel)
-    {
-        cleaned = straightened;
+    if settings.deskew {
+        match deskew::deskew_samples(&cleaned, samples.components, samples.width, samples.height, samples.bilevel) {
+            deskew::DeskewOutcome::Straightened { data, .. } => cleaned = data,
+            deskew::DeskewOutcome::AlreadyStraight => {}
+            deskew::DeskewOutcome::TooSmall => {
+                if settings.is_deskew_only() || cleaned == samples.data {
+                    return Err("it is too small to measure skew reliably".into());
+                }
+            }
+            deskew::DeskewOutcome::NoConfidentSkew => {
+                if settings.is_deskew_only() || cleaned == samples.data {
+                    return Err("no reliable skew angle could be measured".into());
+                }
+            }
+            deskew::DeskewOutcome::TooSkewed(_) => {
+                return Err("its skew exceeds the ±8° straightening limit".into());
+            }
+            deskew::DeskewOutcome::WouldClipEdges => {
+                return Err("straightening it would clip content near the edges".into());
+            }
+        }
     }
     if cleaned == samples.data {
         return Ok(None);
