@@ -208,7 +208,7 @@ mod tests {
         app.set_option("language", "en").unwrap();
         app.open_bytes("notes.txt", None, b"hello".to_vec()).unwrap();
         let (_, doc) = app.active_ids().unwrap();
-        app.scan_clean_run = Some(crate::scan_clean_ui::ScanCleanRun { doc, progress: Arc::default() });
+        app.scan_clean_run = Some(crate::scan_clean_ui::ScanCleanRun { doc, deskew_only: false, progress: Arc::default() });
         app.run_optimize(doc, &Settings::default(), &[], None);
         assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some("Scanned pages are already being enhanced"));
         assert!(app.optimize_run.is_none());

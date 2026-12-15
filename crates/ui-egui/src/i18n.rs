@@ -1196,6 +1196,13 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("Narrower boxes", "Kästchen schmaler"),
     ("Wider boxes", "Kästchen breiter"),
     ("Place boxed text", "Kästchentext übernehmen"),
+    ("Straighten scan", "Scan begradigen"),
+    ("Straighten skewed pages", "Schiefe Seiten begradigen"),
+    ("Automatically straightens slightly tilted scanned pages (±8°) in place.", "Begradigt leicht schiefe gescannte Seiten (±8°) direkt im Bild."),
+    ("Straightening scans… image {d} of {t}", "Scans werden begradigt… Bild {d} von {t}"),
+    ("No scanned pages needed straightening.", "Keine gescannten Seiten mussten begradigt werden."),
+    ("Straightening the scanned pages was cancelled", "Das Begradigen der gescannten Seiten wurde abgebrochen"),
+    ("Couldn't straighten the scanned pages", "Die gescannten Seiten konnten nicht begradigt werden"),
 ];
 
 /// This fork's German for plural wordings ([`trn`]) no catalog has as a plural: the English
@@ -1206,6 +1213,12 @@ const LOCAL_DE_PLURAL: &[(&str, &str, &str, &str)] = &[
         "This document contains {n} interactive form fields.",
         "Dieses Dokument enthält {n} interaktives Formularfeld.",
         "Dieses Dokument enthält {n} interaktive Formularfelder.",
+    ),
+    (
+        "Straightened the scan on {n} page.",
+        "Straightened the scans on {n} pages.",
+        "Der Scan auf {n} Seite wurde begradigt.",
+        "Die Scans auf {n} Seiten wurden begradigt.",
     ),
     ("then {n} more action", "then {n} more actions", "dann {n} weitere Aktion", "dann {n} weitere Aktionen"),
     ("{n} match", "{n} matches", "{n} Treffer", "{n} Treffer"),

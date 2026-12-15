@@ -261,7 +261,8 @@ impl Edit {
             Edit::MarkTagArtifact { .. } => Label::of("Mark content as artifact"),
             Edit::LayoutTableToBlocks { .. } => Label::of("Change tag properties"),
             Edit::AddOcrText { .. } => Label::of("Recognize text"),
-            Edit::EnhanceScan { .. } => Label::of("Enhance scanned file"),
+            Edit::EnhanceScan { deskew_only: true, .. } => Label::of("Straighten scan"),
+            Edit::EnhanceScan { deskew_only: false, .. } => Label::of("Enhance scanned file"),
             Edit::ApplyScriptChanges { .. } => Label::of("Run JavaScript"),
             Edit::XfaEvent { .. } => Label::of("Run form script"),
             // The level is the standard's own name ("PDF/A-2b"), so it goes in as it stands.

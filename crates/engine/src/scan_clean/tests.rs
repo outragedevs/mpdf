@@ -182,7 +182,7 @@ fn despeckle_is_its_own_switch() {
     // Despeckle alone, at level 0, changes nothing but the specks.
     let (mut s, id) = open(grey_scan());
     let before = samples(&s, id);
-    s.enhance_scanned_pages(id, &[], ScanCleanSettings { level: 0, edge_shadows: false, despeckle: true }).unwrap();
+    s.enhance_scanned_pages(id, &[], ScanCleanSettings { level: 0, edge_shadows: false, despeckle: true, deskew: false }).unwrap();
     let after = samples(&s, id);
     let changed: Vec<usize> = before.data.iter().zip(&after.data).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i).collect();
     let mut specks: Vec<usize> = SPECKS.iter().map(|&(x, y)| y * W + x).collect();
@@ -190,7 +190,7 @@ fn despeckle_is_its_own_switch() {
     assert_eq!(changed, specks);
     // Nothing to do: no undo step, and the report says why.
     let (mut s, id) = open(grey_scan());
-    let report = s.enhance_scanned_pages(id, &[], ScanCleanSettings { level: 0, edge_shadows: false, despeckle: false }).unwrap();
+    let report = s.enhance_scanned_pages(id, &[], ScanCleanSettings { level: 0, edge_shadows: false, despeckle: false, deskew: false }).unwrap();
     assert_eq!(report.images, 0);
     assert!(report.pages.is_empty());
     assert_eq!(report.skipped.len(), 1);
@@ -422,7 +422,7 @@ fn edge_shadow_removal_whitens_the_gutter_background_removal_alone_leaves() {
     // On its own, at level 0, it lightens the gutter's paper to the paper beside it.
     let (mut s, id) = open(grey_scan());
     let before = samples(&s, id);
-    s.enhance_scanned_pages(id, &[0], ScanCleanSettings { level: 0, edge_shadows: true, despeckle: false }).unwrap();
+    s.enhance_scanned_pages(id, &[0], ScanCleanSettings { level: 0, edge_shadows: true, despeckle: false, deskew: false }).unwrap();
     let after = samples(&s, id);
     assert!(grey_at(&after, 3, 40).abs_diff(grey_at(&before, 150, 40)) <= 4, "{} vs {}", grey_at(&after, 3, 40), grey_at(&before, 150, 40));
     assert_eq!(grey_at(&after, 150, 40), grey_at(&before, 150, 40), "the middle is left alone");
@@ -460,4 +460,139 @@ fn only_the_chosen_pages_scan_is_cleaned() {
         assert_eq!(was.raw, now.raw, "the other image's stream bytes");
         assert_eq!(s.get(id).unwrap().can_undo(), Some("Enhance scanned file"));
     }
+}
+
+/// Synthetic scan with crisp horizontal text bars tilted by `angle_deg` (positive = downhill to the right).
+fn tilted_scan_pixels(w: usize, h: usize, n: usize, angle_deg: f64, vertical_lines: bool) -> Vec<u8> {
+    let phi = angle_deg.to_radians();
+    let (cos, sin) = (phi.cos(), phi.sin());
+    let (cx, cy) = ((w - 1) as f64 * 0.5, (h - 1) as f64 * 0.5);
+    let mut out = Vec::with_capacity(w * h * n);
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f64 - cx;
+            let dy = y as f64 - cy;
+            // Inverse of rotating an upright page clockwise by +angle_deg.
+            let ux = cx + cos * dx + sin * dy;
+            let uy = cy - sin * dx + cos * dy;
+            let (ix, iy) = (ux.round() as i64, uy.round() as i64);
+            let ink = if vertical_lines {
+                (60..w as i64 - 60).contains(&ix) && ((ix - 60).rem_euclid(36) < 5) && (60..h as i64 - 60).contains(&iy)
+            } else {
+                (60..h as i64 - 60).contains(&iy) && ((iy - 60).rem_euclid(36) < 5) && (60..w as i64 - 60).contains(&ix)
+            };
+            let v: [u8; 3] = if ink { [25, 25, 30] } else { [235, 235, 228] };
+            for &c in v.iter().take(n) {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn skewed_scans_are_straightened_in_place_for_positive_and_negative_angles() {
+    for angle in [3.5_f64, -5.0_f64] {
+        let px = tilted_scan_pixels(W, H, 3, angle, false);
+        let detected = deskew::estimate_skew_deg(&px, 3, W as u32, H as u32).expect("skew should be detected");
+        assert!((detected - angle).abs() <= 0.35, "angle {angle}: detected {detected}");
+
+        let (mut s, id) =
+            open(scan_pdf(&format!("/Width {W} /Height {H} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode"), &jpeg(&px, 3)));
+        let before_bytes = s.get(id).unwrap().bytes.clone();
+        let report = s.enhance_scanned_pages(id, &[], ScanCleanSettings::deskew_only()).unwrap();
+        assert_eq!(report.images, 1, "angle {angle}: {report:?}");
+        assert_eq!(report.pages, vec![0, 2]);
+        assert_eq!(s.get(id).unwrap().can_undo(), Some("Straighten scan"));
+
+        let after = samples(&s, id);
+        let residual = deskew::estimate_skew_deg(&after.data, after.components, after.width, after.height);
+        assert!(residual.is_none_or(|a| a.abs() <= 0.25), "angle {angle}: residual skew {residual:?}");
+
+        // Second pass is a no-op once straight.
+        let second = s.enhance_scanned_pages(id, &[], ScanCleanSettings::deskew_only()).unwrap();
+        assert_eq!(second.images, 0, "already straight on second pass: {second:?}");
+
+        // Undo restores the exact original file.
+        s.undo(id).unwrap();
+        assert_eq!(s.get(id).unwrap().bytes, before_bytes);
+    }
+}
+
+#[test]
+fn sideways_stored_and_bilevel_skewed_scans_are_straightened() {
+    // Sideways (vertical text lines in image space, e.g. /Rotate 90 scans).
+    let px = tilted_scan_pixels(H, W, 1, 4.0, true);
+    let detected = deskew::estimate_skew_deg(&px, 1, H as u32, W as u32).expect("vertical skew detected");
+    assert!((detected - 4.0).abs() <= 0.35, "detected {detected}");
+
+    // 1-bit bilevel tilted scan stays 1-bit after deskew.
+    let grey = tilted_scan_pixels(256, 256, 1, -3.0, false);
+    let mut bits = vec![0xFFu8; 256 / 8 * 256];
+    for y in 0..256 {
+        for x in 0..256 {
+            if grey[y * 256 + x] < 128 {
+                bits[y * (256 / 8) + x / 8] &= !(0x80 >> (x % 8));
+            }
+        }
+    }
+    let bytes = Pdf::new()
+        .obj("<< /Type /Catalog /Pages 2 0 R >>")
+        .obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+        .obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 256 256] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>")
+        .stream("/Type /XObject /Subtype /Image /Width 256 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 1", &bits)
+        .stream("", "q 256 0 0 256 0 0 cm /Im0 Do Q")
+        .build();
+    let (mut s, id) = open(bytes);
+    let report = s.enhance_scanned_pages(id, &[], ScanCleanSettings::deskew_only()).unwrap();
+    assert_eq!(report.images, 1, "{report:?}");
+    let Object::Stream(img) = &*object(&s, id, 4) else { panic!("image") };
+    assert_eq!(img.dict.int(b"BitsPerComponent"), Some(1));
+    let after = samples(&s, id);
+    assert!(after.bilevel);
+    assert!(deskew::estimate_skew_deg(&after.data, 1, after.width, after.height).is_none_or(|a| a.abs() <= 0.25));
+}
+
+#[test]
+fn deskew_leaves_straight_blank_striped_and_soft_masked_images_untouched() {
+    // Straight scan: no-op.
+    let (mut s, id) = open(grey_scan());
+    let report = s.enhance_scanned_pages(id, &[], ScanCleanSettings::deskew_only()).unwrap();
+    assert_eq!(report.images, 0);
+    assert!(report.skipped.first().is_some_and(|k| k.reason.contains("already straight")), "{report:?}");
+
+    // Blank white image: None.
+    assert_eq!(deskew::estimate_skew_deg(&vec![250u8; W * H], 1, W as u32, H as u32), None);
+    // Tiny image: None.
+    assert_eq!(deskew::estimate_skew_deg(&vec![0u8; 32 * 32], 1, 32, 32), None);
+
+    // Striped scan (two 50% -> actually 40% strips): deskew_only refuses to tear partial strips.
+    let strip = tilted_scan_pixels(W, 140, 1, 4.0, false);
+    let striped = Pdf::new()
+        .obj("<< /Type /Catalog /Pages 2 0 R >>")
+        .obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+        .obj(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {W} {H}] /Resources << /XObject << /Im0 4 0 R /Im1 5 0 R >> >> /Contents 6 0 R >>"))
+        .stream(&format!("/Type /XObject /Subtype /Image /Width {W} /Height 140 /ColorSpace /DeviceGray /BitsPerComponent 8"), &strip)
+        .stream(&format!("/Type /XObject /Subtype /Image /Width {W} /Height 140 /ColorSpace /DeviceGray /BitsPerComponent 8"), &strip)
+        .stream("", format!("q {W} 0 0 140 0 260 cm /Im0 Do Q q {W} 0 0 140 0 120 cm /Im1 Do Q"))
+        .build();
+    let (mut s, id) = open(striped);
+    let report = s.enhance_scanned_pages(id, &[], ScanCleanSettings::deskew_only()).unwrap();
+    assert_eq!(report.images, 0);
+    assert!(report.skipped.iter().all(|k| k.reason.contains("strip")), "{report:?}");
+
+    // Soft-masked image: deskew_only refuses to misalign the mask.
+    let tilted = tilted_scan_pixels(W, H, 1, 4.0, false);
+    let smask_pdf = Pdf::new()
+        .obj("<< /Type /Catalog /Pages 2 0 R >>")
+        .obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+        .obj(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {W} {H}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 6 0 R >>"))
+        .stream(&format!("/Type /XObject /Subtype /Image /Width {W} /Height {H} /ColorSpace /DeviceGray /BitsPerComponent 8 /SMask 5 0 R"), &tilted)
+        .stream(&format!("/Type /XObject /Subtype /Image /Width {W} /Height {H} /ColorSpace /DeviceGray /BitsPerComponent 8"), vec![255u8; W * H])
+        .stream("", format!("q {W} 0 0 {H} 0 0 cm /Im0 Do Q"))
+        .build();
+    let (mut s, id) = open(smask_pdf);
+    let report = s.enhance_scanned_pages(id, &[], ScanCleanSettings::deskew_only()).unwrap();
+    assert_eq!(report.images, 0);
+    assert!(report.skipped.first().is_some_and(|k| k.reason.contains("soft mask")), "{report:?}");
 }

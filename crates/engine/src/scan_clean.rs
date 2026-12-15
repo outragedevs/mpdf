@@ -18,6 +18,8 @@
 //! [`ScanCleanJob::run`] cleans anywhere (a worker thread), and [`Session::apply_scan_clean`]
 //! makes the result one undoable step, "Enhance scanned file" (the name the Scan & OCR tool has).
 
+mod deskew;
+
 use pdfcraft_cos::{ObjRef, Object, Stream};
 
 use crate::camera_clean::{CleanUp, MAX_LEVEL, clean_samples};
@@ -46,8 +48,12 @@ pub struct ScanCleanSettings {
     /// border) are lightened to the paper next to them, line by line, before the level applies.
     pub edge_shadows: bool,
     /// Despeckle: isolated dark specks (dust, scanner noise), dark pixels with at most one dark
-    /// neighbour, turn white. The only change a black and white (1-bit) scan takes.
+    /// neighbour, turn white.
     pub despeckle: bool,
+    /// Deskew: straighten slightly tilted scanned pages (±8°) in place. Full-page scans with
+    /// square pixels and no soft mask are rotated around their centre; already-straight pages are
+    /// left untouched.
+    pub deskew: bool,
 }
 
 impl ScanCleanSettings {
@@ -55,12 +61,22 @@ impl ScanCleanSettings {
     /// despeckling from [`DESPECKLE_FROM`] as the camera tool does.
     pub fn at(level: u8) -> Self {
         let level = level.min(MAX_LEVEL);
-        Self { level, edge_shadows: level > 0, despeckle: level >= DESPECKLE_FROM }
+        Self { level, edge_shadows: level > 0, despeckle: level >= DESPECKLE_FROM, deskew: false }
+    }
+
+    /// Straighten skewed scanned pages without changing paper brightness, shadows or specks.
+    pub fn deskew_only() -> Self {
+        Self { level: 0, edge_shadows: false, despeckle: false, deskew: true }
+    }
+
+    /// Whether only straightening (no colour, shadow or speck cleaning) is enabled.
+    pub fn is_deskew_only(self) -> bool {
+        self.deskew && self.level == 0 && !self.edge_shadows && !self.despeckle
     }
 
     /// Whether these settings change anything at all.
     pub fn changes_something(self) -> bool {
-        self.level > 0 || self.edge_shadows || self.despeckle
+        self.level > 0 || self.edge_shadows || self.despeckle || self.deskew
     }
 }
 
@@ -94,11 +110,13 @@ pub struct SkippedImage {
     pub reason: String,
 }
 
-/// One image to clean: its object, its name and the pages that draw it.
+/// One image to clean: its object, its name, the pages that draw it, and whether every
+/// placement is a full-page, square-pixel scan safe to deskew in place.
 struct Target {
     object: ObjRef,
     name: String,
     pages: Vec<usize>,
+    deskew_ok: bool,
 }
 
 /// What cleaning scanned pages needs, independent of the session.
@@ -114,6 +132,7 @@ pub struct ScanCleanJob {
 /// The cleaned images, ready for [`Session::apply_scan_clean`], and the report.
 pub struct ScanCleaned {
     images: Vec<(ObjRef, Stream)>,
+    deskew_only: bool,
     generation: u64,
     pub report: ScanCleanReport,
 }
@@ -129,7 +148,7 @@ impl Session {
         }
         let editor = doc.editor.as_ref().ok_or_else(|| EditError::ReadOnly(String::new()))?;
         if let Some(p) = editor.cos.permissions() {
-            check_permission(&Edit::EnhanceScan { images: Vec::new() }, &p)?;
+            check_permission(&Edit::EnhanceScan { images: Vec::new(), deskew_only: settings.is_deskew_only() }, &p)?;
         }
         let all = doc.info.pages.len();
         let mut wanted: Vec<usize> = if pages.is_empty() { (0..all).collect() } else { pages.to_vec() };
@@ -169,7 +188,7 @@ impl Session {
                     }
                 }
             }
-            for (image, _) in images.into_iter().filter(|(_, share)| *share >= PART_OF_SCAN) {
+            for (image, share) in images.into_iter().filter(|(_, share)| *share >= PART_OF_SCAN) {
                 let Some(object) = image.object else {
                     report.skipped.push(SkippedImage {
                         pages: vec![page],
@@ -178,10 +197,15 @@ impl Session {
                     });
                     continue;
                 };
+                let can_deskew = placement_can_deskew(&image, share);
                 match targets.iter_mut().find(|t| t.object == object) {
-                    Some(t) if !t.pages.contains(&page) => t.pages.push(page),
-                    Some(_) => {}
-                    None => targets.push(Target { object, name: image.name, pages: vec![page] }),
+                    Some(t) => {
+                        t.deskew_ok &= can_deskew;
+                        if !t.pages.contains(&page) {
+                            t.pages.push(page);
+                        }
+                    }
+                    None => targets.push(Target { object, name: image.name, pages: vec![page], deskew_ok: can_deskew }),
                 }
             }
         }
@@ -197,7 +221,7 @@ impl Session {
             return Err(EditError::Invalid("the document changed while its scans were being cleaned up; nothing was changed, try again".into()));
         }
         if !cleaned.images.is_empty() {
-            self.apply(id, Edit::EnhanceScan { images: cleaned.images })?;
+            self.apply(id, Edit::EnhanceScan { images: cleaned.images, deskew_only: cleaned.deskew_only })?;
         }
         Ok(cleaned.report)
     }
@@ -236,12 +260,16 @@ impl ScanCleanJob {
                 return Err(EditError::Cancelled);
             }
             let mut skip = |reason: String| report.skipped.push(SkippedImage { pages: target.pages.clone(), name: target.name.clone(), reason });
-            match clean_image(&cos, target.object, settings, &mut budget) {
+            match clean_image(&cos, target.object, target.deskew_ok, settings, &mut budget) {
                 Ok(Some(stream)) => {
                     images.push((target.object, stream));
                     changed_pages.extend(target.pages.iter().copied());
                 }
-                Ok(None) => skip("it is already clean: nothing changes at these settings".into()),
+                Ok(None) => {
+                    let msg =
+                        if settings.is_deskew_only() { "it is already straight" } else { "it is already clean: nothing changes at these settings" };
+                    skip(msg.into());
+                }
                 Err(reason) => skip(reason),
             }
         }
@@ -250,8 +278,31 @@ impl ScanCleanJob {
         report.images = images.len();
         report.pages = changed_pages;
         report.skipped.sort_by_key(|s| s.pages.first().copied());
-        Ok(ScanCleaned { images, generation, report })
+        Ok(ScanCleaned { images, deskew_only: settings.is_deskew_only(), generation, report })
     }
+}
+
+/// Whether one placement of a raster scan covers enough of the page and has near-square,
+/// orthogonal pixels so rotating its pixel buffer in place will not tear a striped scan or shear
+/// an anamorphic (e.g. 200 × 100 dpi fax) image.
+fn placement_can_deskew(image: &pdfcraft_edit::PageImage, share: f64) -> bool {
+    if share < 0.5 || image.width == 0 || image.height == 0 {
+        return false;
+    }
+    let [a, b, c, d, _, _] = image.matrix;
+    let len_u = a.hypot(b);
+    let len_v = c.hypot(d);
+    if !len_u.is_finite() || !len_v.is_finite() || len_u <= 1e-6 || len_v <= 1e-6 {
+        return false;
+    }
+    let ortho = (a * c + b * d).abs() / (len_u * len_v);
+    if ortho > 0.05 {
+        return false;
+    }
+    let scale_x = len_u / f64::from(image.width);
+    let scale_y = len_v / f64::from(image.height);
+    let aspect = (scale_x / scale_y).max(scale_y / scale_x);
+    aspect.is_finite() && aspect <= 1.15
 }
 
 /// Image `object` cleaned with `settings`: the new stream, `None` when nothing changes, or why it
@@ -259,6 +310,7 @@ impl ScanCleanJob {
 fn clean_image(
     cos: &pdfcraft_cos::Document,
     object: ObjRef,
+    deskew_ok: bool,
     settings: ScanCleanSettings,
     budget: &mut pdfcraft_cos::ImageBudget,
 ) -> Result<Option<Stream>, String> {
@@ -271,20 +323,44 @@ fn clean_image(
     if matches!(s.dict.get(b"Mask").map(|m| cos.resolve(m)).as_deref(), Some(Object::Array(_))) {
         return Err("it has a colour-key mask, which cleaning would change".into());
     }
-    let samples = optimize::decode_samples(cos, s, budget).map_err(|e| e.to_string())?;
-    let cleaned = if samples.bilevel {
-        if !settings.despeckle {
-            return Err("it is black and white, which only Despeckle changes, and Despeckle is off".into());
+    let has_smask = s.dict.get(b"SMask").is_some();
+    if settings.is_deskew_only() {
+        if has_smask {
+            return Err("it has a soft mask, which straightening would misalign".into());
         }
-        clean_samples(&samples.data, 1, samples.width, samples.height, CleanUp { level: 0, edge_shadows: false, despeckle: true })
+        if !deskew_ok {
+            return Err("it is a partial strip of a page or stretched, so straightening it alone would distort the page".into());
+        }
+    }
+    let samples = optimize::decode_samples(cos, s, budget).map_err(|e| e.to_string())?;
+    let mut cleaned = if samples.bilevel {
+        if !settings.despeckle && !settings.deskew {
+            return Err("it is black and white, which only Despeckle or Straighten changes, and both are off".into());
+        }
+        if settings.despeckle {
+            clean_samples(&samples.data, 1, samples.width, samples.height, CleanUp { level: 0, edge_shadows: false, despeckle: true })
+                .ok_or("its samples don't match its size")?
+        } else {
+            samples.data.clone()
+        }
     } else {
         if !settings.changes_something() {
             return Ok(None);
         }
-        let how = CleanUp { level: settings.level, edge_shadows: settings.edge_shadows, despeckle: settings.despeckle };
-        clean_samples(&samples.data, samples.components, samples.width, samples.height, how)
+        if settings.level > 0 || settings.edge_shadows || settings.despeckle {
+            let how = CleanUp { level: settings.level, edge_shadows: settings.edge_shadows, despeckle: settings.despeckle };
+            clean_samples(&samples.data, samples.components, samples.width, samples.height, how).ok_or("its samples don't match its size")?
+        } else {
+            samples.data.clone()
+        }
+    };
+    if settings.deskew
+        && deskew_ok
+        && !has_smask
+        && let Some((straightened, _angle)) = deskew::deskew_samples(&cleaned, samples.components, samples.width, samples.height, samples.bilevel)
+    {
+        cleaned = straightened;
     }
-    .ok_or("its samples don't match its size")?;
     if cleaned == samples.data {
         return Ok(None);
     }
