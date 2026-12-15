@@ -5597,8 +5597,8 @@ fn comb_text_draws_centered_cells_respects_spaces_and_rotations() {
         let shape = Shape::Typewriter { rect, font_size: 12.0 };
         let mut style = Style::default_for(&shape);
         style.comb_pitch = Some(pitch);
-        let idx = add_annotation(&mut doc, &NewAnnotation { page: 0, shape, style, contents: "DE 12".into(), author: "Ada".into() }, &meta("c1"))
-            .unwrap();
+        let idx =
+            add_annotation(&mut doc, &NewAnnotation { page: 0, shape, style, contents: "DE 12".into(), author: "Ada".into() }, &meta("c1")).unwrap();
         let d = &list(&doc, 0)[idx];
         assert_eq!(comb_pitch_of(d), Some(pitch), "turn={turn}");
         let ap = ap_content(&doc, d);
@@ -5630,8 +5630,7 @@ fn comb_text_resize_set_pitch_and_validation() {
     let shape = Shape::Typewriter { rect: [100.0, 700.0, 160.0, 718.0], font_size: 12.0 };
     let mut style = Style::default_for(&shape);
     style.comb_pitch = Some(15.0);
-    let idx = add_annotation(&mut doc, &NewAnnotation { page: 0, shape, style, contents: "1234".into(), author: "Ada".into() }, &meta("c1"))
-        .unwrap();
+    let idx = add_annotation(&mut doc, &NewAnnotation { page: 0, shape, style, contents: "1234".into(), author: "Ada".into() }, &meta("c1")).unwrap();
 
     // Resizing horizontally updates /PCCombPitch proportionally (80 pt / 4 cells = 20 pt).
     set_rect(&mut doc, 0, idx, [100.0, 700.0, 180.0, 718.0], &meta("c2")).unwrap();
@@ -5668,8 +5667,8 @@ fn comb_text_narrow_resize_glyph_fit_circle_border_graphemes_and_rotated_clear()
     let shape = Shape::Typewriter { rect: [100.0, 700.0, 250.0, 718.0], font_size: 12.0 };
     let mut style = Style::default_for(&shape);
     style.comb_pitch = Some(15.0);
-    let idx = add_annotation(&mut doc, &NewAnnotation { page: 0, shape, style, contents: "WWWWWWWWWW".into(), author: "Ada".into() }, &meta("g1"))
-        .unwrap();
+    let idx =
+        add_annotation(&mut doc, &NewAnnotation { page: 0, shape, style, contents: "WWWWWWWWWW".into(), author: "Ada".into() }, &meta("g1")).unwrap();
     set_rect(&mut doc, 0, idx, [100.0, 700.0, 130.0, 718.0], &meta("g2")).unwrap();
     let d = &list(&doc, 0)[idx];
     assert_eq!(comb_pitch_of(d), Some(MIN_COMB_PITCH));
@@ -5686,18 +5685,51 @@ fn comb_text_narrow_resize_glyph_fit_circle_border_graphemes_and_rotated_clear()
     let rc: Vec<f64> = list(&doc, 0)[idx].get(b"Rect").unwrap().as_array().unwrap().iter().filter_map(Object::as_f64).collect();
     assert!(rc[2] - rc[0] >= 10.0 * 16.0, "circle must wrap full 160 pt comb row: {rc:?}");
 
-    // 3. Combining marks stay in one grapheme cell, and huge /Contents inside a small rect is bounded.
+    // 3. Combining marks stay in one grapheme cell; creating > MAX_COMB_CELLS is rejected, while
+    // an externally authored PDF with huge /Contents stays bounded when generating its appearance.
     assert_eq!(comb_cells("a\u{0308}b"), vec!["a\u{0308}", "b"]);
-    let huge = "X".repeat(20_000);
+    let huge = "X".repeat(MAX_COMB_CELLS + 5);
     let shape2 = Shape::Typewriter { rect: [50.0, 500.0, 110.0, 518.0], font_size: 10.0 };
     let mut style2 = Style::default_for(&shape2);
     style2.comb_pitch = Some(10.0);
-    let idx2 = add_annotation(&mut doc, &NewAnnotation { page: 0, shape: shape2, style: style2, contents: huge, author: "Ada".into() }, &meta("g6"))
-        .unwrap();
-    let ap2 = ap_content(&doc, &list(&doc, 0)[idx2]);
+    assert!(
+        add_annotation(&mut doc, &NewAnnotation { page: 0, shape: shape2, style: style2, contents: huge.clone(), author: "Ada".into() }, &meta("g6"))
+            .is_err()
+    );
+    // Externally authored comb annotation with indirect /PCCombPitch and huge /Contents.
+    let mut ext = document_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [4 0 R] >>",
+        format!(
+            "<< /Type /Annot /Subtype /FreeText /IT /FreeTextTypeWriter /Rect [50 500 110 518] /DA (/Helv 10 Tf 0 0 0 rg) /PCCombPitch 5 0 R /Contents ({huge}) >>"
+        )
+        .as_bytes(),
+        b"10.0",
+    ]);
+    let ext_r = ObjRef::new(4, 0);
+    set_appearance(&mut ext, ext_r).unwrap();
+    let ap2 = ap_content(&ext, &list(&ext, 0)[0]);
     assert!(ap2.matches("Tj").count() <= 10, "huge comb contents bounded to visible cells: {}", ap2.matches("Tj").count());
+    // Indirect /PCCombPitch is also recognised during set_rect (4 chars at 20 pt).
+    let mut ext2 = document_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [4 0 R] >>",
+        b"<< /Type /Annot /Subtype /FreeText /IT /FreeTextTypeWriter /Border [0 0 0] /Rect [50 500 110 518] /DA (/Helv 10 Tf 0 0 0 rg) /PCCombPitch 5 0 R /Contents (1234) >>",
+        b"15.0",
+    ]);
+    set_rect(&mut ext2, 0, 0, [50.0, 500.0, 130.0, 518.0], &meta("e1")).unwrap();
+    assert!((comb_pitch_of(&list(&ext2, 0)[0]).unwrap() - 20.0).abs() < 0.05);
 
-    // 4. Clearing comb_pitch on a 90°-rotated page keeps displayed top-left and displayed width.
+    // 4. Clearing comb_pitch on a normal TextBox without comb_pitch is a no-op (keeps manual rect).
+    let tb_shape = Shape::TextBox { rect: [40.0, 400.0, 200.0, 480.0], font_size: 12.0 };
+    let tb_idx = add_annotation(&mut doc, &new(0, tb_shape), &meta("tb1")).unwrap();
+    let before_rect = list(&doc, 0)[tb_idx].get(b"Rect").cloned();
+    set_comb_pitch(&mut doc, 0, tb_idx, None, &meta("tb2")).unwrap();
+    assert_eq!(list(&doc, 0)[tb_idx].get(b"Rect"), before_rect.as_ref());
+
+    // 5. Clearing comb_pitch on a 90°-rotated page keeps displayed top-left and displayed width.
     let mut rot = document_of(&[
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
@@ -5707,8 +5739,12 @@ fn comb_text_narrow_resize_glyph_fit_circle_border_graphemes_and_rotated_clear()
     let srot = Shape::Typewriter { rect: [100.0, 200.0, 100.0 + dh, 200.0 + dw], font_size: 12.0 };
     let mut strot = Style::default_for(&srot);
     strot.comb_pitch = Some(15.0);
-    let ridx = add_annotation(&mut rot, &NewAnnotation { page: 0, shape: srot, style: strot, contents: "DE891234".into(), author: "Ada".into() }, &meta("r1"))
-        .unwrap();
+    let ridx = add_annotation(
+        &mut rot,
+        &NewAnnotation { page: 0, shape: srot, style: strot, contents: "DE891234".into(), author: "Ada".into() },
+        &meta("r1"),
+    )
+    .unwrap();
     set_comb_pitch(&mut rot, 0, ridx, None, &meta("r2")).unwrap();
     let rr: Vec<f64> = list(&rot, 0)[ridx].get(b"Rect").unwrap().as_array().unwrap().iter().filter_map(Object::as_f64).collect();
     // Displayed top-left on a 90° page is (x0, y0) = (100, 200), displayed width is y1 - y0 = dw.

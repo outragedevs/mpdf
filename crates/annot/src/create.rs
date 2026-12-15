@@ -311,13 +311,16 @@ pub(crate) fn on_side(rect: [f64; 4], side: Side, end: [f64; 2]) -> bool {
     }
 }
 
-fn apply_comb_pitch(d: &mut Dict, shape: &Shape, pitch: Option<f64>) -> Result<(), AnnotError> {
+fn apply_comb_pitch(d: &mut Dict, shape: &Shape, pitch: Option<f64>, contents: &str) -> Result<(), AnnotError> {
     let Some(p) = pitch else { return Ok(()) };
     if !matches!(shape, Shape::TextBox { .. } | Shape::Typewriter { .. }) {
         return Err(AnnotError::Invalid("comb pitch applies only to text boxes and typewriter text".into()));
     }
     let p = crate::valid_comb_pitch(p)
         .ok_or_else(|| AnnotError::Invalid(format!("comb pitch must be {}\u{2013}{} pt", crate::MIN_COMB_PITCH, crate::MAX_COMB_PITCH)))?;
+    if crate::comb_cells_limited(contents, crate::MAX_COMB_CELLS + 1).len() > crate::MAX_COMB_CELLS {
+        return Err(AnnotError::Invalid(format!("boxed text can hold at most {} characters", crate::MAX_COMB_CELLS)));
+    }
     d.set(b"PCCombPitch".to_vec(), Object::Real(p));
     Ok(())
 }
@@ -500,7 +503,7 @@ pub fn add_annotation(doc: &mut Document, new: &NewAnnotation, meta: &Meta) -> R
         }
         _ => {}
     }
-    apply_comb_pitch(&mut d, &new.shape, style.comb_pitch)?;
+    apply_comb_pitch(&mut d, &new.shape, style.comb_pitch, &new.contents)?;
     match &new.shape {
         Shape::TextBox { font_size, .. } | Shape::Typewriter { font_size, .. } | Shape::Callout { font_size, .. } => {
             if matches!(new.shape, Shape::Typewriter { .. }) {

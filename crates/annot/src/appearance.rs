@@ -1448,20 +1448,9 @@ fn shaped_border(
     Some(rect)
 }
 
-fn draw_comb_text(
-    out: &mut Vec<u8>,
-    fonts: &mut Dict,
-    style: crate::text_style::TextStyle,
-    text: &str,
-    rect: [f64; 4],
-    bw: f64,
-    pitch: f64,
-) {
-    const MAX_DRAWN_COMB_CELLS: usize = 4096;
+fn draw_comb_text(out: &mut Vec<u8>, fonts: &mut Dict, style: crate::text_style::TextStyle, text: &str, rect: [f64; 4], bw: f64, pitch: f64) {
     let crate::text_style::TextStyle { face, size, .. } = style;
-    let visible = (((rect[2] - rect[0] - 2.0 * bw).max(0.0) / pitch).ceil().max(0.0) as usize)
-        .saturating_add(1)
-        .min(MAX_DRAWN_COMB_CELLS);
+    let visible = (((rect[2] - rect[0] - 2.0 * bw).max(0.0) / pitch).ceil().max(0.0) as usize).saturating_add(1).min(crate::MAX_COMB_CELLS);
     let cells = crate::comb_cells_limited(text, visible);
     let cell_strs: Vec<String> = cells.iter().map(|&g| g.to_owned()).collect();
     let (pieces_per_cell, shaped) = shaped_text::appearance_lines(&cell_strs, fonts);
@@ -1639,7 +1628,17 @@ fn draw_free_text(context: &AppearanceContext<'_>, mut drawing: AppearanceDrawin
                 2 => rect[2] - pad - lw,
                 _ => rect[0] + pad,
             };
-            shaped.show_line(&mut out, pieces, x, y, size, crate::text_style::resource_name(face), win_ansi, |s| face.text_width(s, size), &mut current);
+            shaped.show_line(
+                &mut out,
+                pieces,
+                x,
+                y,
+                size,
+                crate::text_style::resource_name(face),
+                win_ansi,
+                |s| face.text_width(s, size),
+                &mut current,
+            );
             y -= size * 1.2;
         }
     }

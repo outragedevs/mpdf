@@ -14200,11 +14200,9 @@ fn fill_sign_comb_text_end_to_end() {
     let list4 = ok(&mut a, "comment_list", json!({"doc": doc}));
     assert!(list4["comments"][0].get("comb_pitch").is_none(), "{list4}");
 
-    // Out-of-range comb_pitch is refused with a helpful message.
-    let bad = err(
-        &mut a,
-        "fill_sign_add",
-        json!({"doc": doc, "page": 1, "type": "comb_text", "at": [60, 200], "text": "123", "comb_pitch": 1.0}),
-    );
+    // Out-of-range comb_pitch and conflicting comb_pitch + rect are refused with helpful messages.
+    let bad = err(&mut a, "fill_sign_add", json!({"doc": doc, "page": 1, "type": "comb_text", "at": [60, 200], "text": "123", "comb_pitch": 1.0}));
     assert!(bad.to_string().contains("comb_pitch"), "{bad}");
+    let conflict = err(&mut a, "comment_edit", json!({"doc": doc, "page": 1, "index": 1, "comb_pitch": 16.0, "rect": [60, 120, 160, 140]}));
+    assert!(conflict.to_string().contains("comb_pitch"), "{conflict}");
 }

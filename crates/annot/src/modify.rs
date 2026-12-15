@@ -302,6 +302,10 @@ pub fn set_contents(doc: &mut Document, page: usize, index: usize, text: &str, m
     let before = annot_dict(doc, r);
     let free_text = before.name(b"Subtype") == Some(b"FreeText");
     refuse_undrawable_thai(free_text, text)?;
+    if free_text && comb_pitch_in(doc, &before).is_some() && crate::comb_cells_limited(text, crate::MAX_COMB_CELLS + 1).len() > crate::MAX_COMB_CELLS
+    {
+        return Err(AnnotError::Invalid(format!("boxed text can hold at most {} characters", crate::MAX_COMB_CELLS)));
+    }
     let snug = free_text && is_snug(&before);
     // The text keeps the look it is drawn with (`/DA`, or `/DS` where it sets one).
     let style = text_style::text_style(&before, text_style::dr_face(doc, &before));
@@ -356,7 +360,7 @@ fn fitted_box(doc: &Document, r: ObjRef, text: &str) -> Option<[f64; 4]> {
     } else {
         text_box_of(&d).unwrap_or(rect)
     };
-    if let Some(pitch) = appearance::comb_pitch_of(&d) {
+    if let Some(pitch) = comb_pitch_in(doc, &d) {
         return Some(comb_fitted_rect(&d, tb, text, size, pitch, true));
     }
     let (x0, top) = (tb[0].min(tb[2]), tb[1].max(tb[3]));
@@ -370,6 +374,15 @@ fn fitted_box(doc: &Document, r: ObjRef, text: &str) -> Option<[f64; 4]> {
     };
     let height = appearance::text_lines_height(&pdfcraft_fonts::wrap_with(text, size, (w - 2.0 * pad).max(1.0), measure), size);
     Some([x0, top - height - 2.0 * pad - 2.0, x0 + w, top])
+}
+
+/// Read `/PCCombPitch` on a non-callout FreeText annotation, resolving indirect references just
+/// as appearance generation and the inspector do.
+fn comb_pitch_in(doc: &Document, d: &Dict) -> Option<f64> {
+    if d.name(b"Subtype") != Some(b"FreeText") || d.contains(b"CL") {
+        return None;
+    }
+    d.get(b"PCCombPitch").and_then(|o| doc.resolve(o).as_f64()).and_then(crate::valid_comb_pitch)
 }
 
 /// Build a user-space rect of displayed `(dw, dh)` anchored at the displayed top-left corner of
@@ -722,7 +735,7 @@ pub fn set_rect(doc: &mut Document, page: usize, index: usize, rect: [f64; 4], m
         }
         (shape, Some(was)) => shape.inside(rect, border_width_of(&d), was),
     };
-    if subtype == "FreeText" && appearance::comb_pitch_of(&d).is_some() {
+    if subtype == "FreeText" && comb_pitch_in(doc, &d).is_some() {
         let norm = normalize(rect);
         if !finite(&norm) || norm[2] <= norm[0] || norm[3] <= norm[1] {
             return Err(AnnotError::Invalid("invalid rectangle (too small)".into()));
@@ -734,11 +747,7 @@ pub fn set_rect(doc: &mut Document, page: usize, index: usize, rect: [f64; 4], m
         let new_pitch = ((new_dw - 2.0 * bw) / cells as f64).clamp(crate::MIN_COMB_PITCH, crate::MAX_COMB_PITCH);
         // Never leave the box narrower than its clamped cells need, or trailing characters clip.
         let min_dw = cells as f64 * new_pitch + 2.0 * bw;
-        let fitted = if new_dw + 1e-4 < min_dw {
-            rect_from_displayed_top_left(appearance::text_turn(&d), norm, min_dw, new_dh)
-        } else {
-            norm
-        };
+        let fitted = if new_dw + 1e-4 < min_dw { rect_from_displayed_top_left(appearance::text_turn(&d), norm, min_dw, new_dh) } else { norm };
         let before = d;
         doc.update_dict(r, |d| {
             d.set(b"PCCombPitch".to_vec(), Object::Real(new_pitch));
@@ -1232,7 +1241,9 @@ fn style_one(doc: &mut Document, r: ObjRef, change: StyleChange, meta: &Meta) ->
     // (or shrinks) by the change on every side and the text keeps its place and its lines.
     // So does a text box inside an oval or a circle, which goes around it again.
     let shape = if free_text { BorderShape::of(&d) } else { BorderShape::Rectangle };
-    let typewriter = free_text && (d.name(b"IT") == Some(b"FreeTextTypeWriter") || shape != BorderShape::Rectangle) && !d.contains(b"CL");
+    let typewriter = free_text
+        && (d.name(b"IT") == Some(b"FreeTextTypeWriter") || shape != BorderShape::Rectangle || comb_pitch_in(doc, &d).is_some())
+        && !d.contains(b"CL");
     // A border style given by reference (`/BS 5 0 R`, ISO 32000-2 §7.3.10): its width and other
     // entries, which a new width keeps.
     let direct = crate::draw::with_direct_values(doc, &d);
@@ -1346,7 +1357,7 @@ pub fn set_font_size(doc: &mut Document, page: usize, index: usize, size: f64, m
         (true, Some(fit)) => apply_text_box(doc, r, fit, meta, false),
         (false, Some(fit)) => {
             let cur = annot_dict(doc, r);
-            if appearance::comb_pitch_of(&cur).is_some() {
+            if comb_pitch_in(doc, &cur).is_some() {
                 apply_text_box(doc, r, fit, meta, false)
             } else {
                 // Keep the top and sides; only the bottom edge moves, and only downwards.
@@ -1374,11 +1385,22 @@ pub fn set_comb_pitch(doc: &mut Document, page: usize, index: usize, pitch: Opti
         return Err(AnnotError::Invalid("only text boxes and typewriter text have box spacing".into()));
     }
     let pitch = match pitch {
-        Some(p) => Some(crate::valid_comb_pitch(p).ok_or_else(|| {
-            AnnotError::Invalid(format!("comb pitch must be {}\u{2013}{} pt", crate::MIN_COMB_PITCH, crate::MAX_COMB_PITCH))
-        })?),
+        Some(p) => Some(
+            crate::valid_comb_pitch(p)
+                .ok_or_else(|| AnnotError::Invalid(format!("comb pitch must be {}\u{2013}{} pt", crate::MIN_COMB_PITCH, crate::MAX_COMB_PITCH)))?,
+        ),
         None => None,
     };
+    let had_pitch = comb_pitch_in(doc, &d).is_some();
+    if pitch.is_none() && !had_pitch {
+        return Ok(());
+    }
+    if pitch.is_some() {
+        let cur_text = text_value(doc, &d, b"Contents").unwrap_or_default();
+        if crate::comb_cells_limited(&cur_text, crate::MAX_COMB_CELLS + 1).len() > crate::MAX_COMB_CELLS {
+            return Err(AnnotError::Invalid(format!("boxed text can hold at most {} characters", crate::MAX_COMB_CELLS)));
+        }
+    }
     refuse_foreign_text(doc, &d)?;
     let before = d;
     doc.update_dict(r, |d| {
@@ -1408,7 +1430,8 @@ pub fn set_comb_pitch(doc: &mut Document, page: usize, index: usize, pitch: Opti
                 let longest = text.lines().map(|l| measure(l, size)).fold(0.0, f64::max);
                 (longest + 2.0 * pad + 4.0).clamp(40.0, 300.0)
             };
-            let dh = appearance::text_lines_height(&pdfcraft_fonts::wrap_with(&text, size, (dw - 2.0 * pad).max(1.0), measure), size) + 2.0 * pad + 2.0;
+            let dh =
+                appearance::text_lines_height(&pdfcraft_fonts::wrap_with(&text, size, (dw - 2.0 * pad).max(1.0), measure), size) + 2.0 * pad + 2.0;
             Some(rect_from_displayed_top_left(appearance::text_turn(&cur), tb, dw, dh))
         }
         _ => None,

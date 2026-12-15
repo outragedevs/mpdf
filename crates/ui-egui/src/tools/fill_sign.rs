@@ -548,21 +548,27 @@ pub(crate) fn page_input(cx: PageToolContext<'_>, input: PageInput<'_>, free: bo
         }
     } else {
         if tool == FillTool::CombText && view.fill_text.is_none() {
-            // Subtle 5-cell guide preview with cell 1 centred on the cursor at true PDF scale so
-            // the user can aim straight into the first printed box before clicking.
-            let zoom = xf.zoom();
+            // Subtle 5-cell guide preview with cell 1 centred on the cursor at true PDF scale,
+            // following the page's displayed axes even when the view is rotated.
+            let rotation = i64::from(p.rotation);
             let (_, box_h) = pdfcraft_engine::comb_box_size("A", text_size, pitch, 0.0);
-            let cell_w = (pitch as f32 * zoom).max(0.5);
-            let cell_h = (box_h as f32 * zoom).max(0.5);
-            let origin = pos2(pointer.x - cell_w * 0.5, pointer.y - cell_h * 0.5);
-            let guide = egui::Rect::from_min_size(origin, vec2(cell_w * 5.0, cell_h));
+            let origin_u = pdfcraft_engine::displayed_offset(rotation, at, -pitch * 0.5, box_h * 0.5);
+            let to_scr = |u: [f64; 2]| {
+                let v = p.user_to_view(u[0] as f32, u[1] as f32);
+                xf.norm_to_screen(v[0] / xf.pw, v[1] / xf.ph)
+            };
+            let o = to_scr(origin_u);
+            let step_r = to_scr(pdfcraft_engine::displayed_offset(rotation, origin_u, pitch, 0.0)) - o;
+            let step_d = to_scr(pdfcraft_engine::displayed_offset(rotation, origin_u, 0.0, -box_h)) - o;
+            let corners = [o, o + step_r * 5.0, o + step_r * 5.0 + step_d, o + step_d];
+            let guide = egui::Rect::from_points(&corners);
             let painter = ui.painter().with_clip_rect(xf.rect);
             let stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 120, 214, 140));
             painter.rect_filled(guide, 0.0, Color32::from_rgba_unmultiplied(0, 120, 214, 20));
             painter.rect_stroke(guide, 0.0, stroke, egui::StrokeKind::Inside);
             for k in 1..5 {
-                let x = origin.x + k as f32 * cell_w;
-                painter.line_segment([pos2(x, guide.top()), pos2(x, guide.bottom())], stroke);
+                let a = o + step_r * k as f32;
+                painter.line_segment([a, a + step_d], stroke);
             }
         }
         view.cursor.claim(
@@ -762,19 +768,35 @@ fn comb_type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info: 
     let tb = view.fill_text.clone()?;
     let pitch = tb.comb_pitch.and_then(pdfcraft_engine::valid_comb_pitch).unwrap_or(pdfcraft_engine::DEFAULT_COMB_PITCH);
     let xf = view.page_xform(tb.page)?;
-    let v = info.pages.get(tb.page)?.user_to_view(tb.at[0] as f32, tb.at[1] as f32);
-    let pos = xf.norm_to_screen(v[0] / xf.pw, v[1] / xf.ph);
+    let page_info = info.pages.get(tb.page)?;
+    let page_rot = i64::from(page_info.rotation);
+    let to_scr = |u: [f64; 2]| {
+        let v = page_info.user_to_view(u[0] as f32, u[1] as f32);
+        xf.norm_to_screen(v[0] / xf.pw, v[1] / xf.ph)
+    };
     let zoom = xf.zoom().max(0.05);
     let (_, box_h) = pdfcraft_engine::comb_box_size(&tb.text, tb.size, pitch, 0.0);
-    // Keep true PDF cell scale in the live grid so guides never drift relative to the committed PDF.
-    let cell_w = (pitch as f32 * zoom).max(0.5);
-    let cell_h = (box_h as f32 * zoom).max(0.5);
+    // Compute cell basis vectors in screen space so the live grid & handle follow both page
+    // rotation and View ▸ Rotate View 1:1 with the committed PDF annotation.
+    let origin = to_scr(tb.at);
+    let step_r = to_scr(pdfcraft_engine::displayed_offset(page_rot, tb.at, pitch, 0.0)) - origin;
+    let step_d = to_scr(pdfcraft_engine::displayed_offset(page_rot, tb.at, 0.0, -box_h)) - origin;
+    let axis_r = step_r.normalized();
     let cells = pdfcraft_engine::comb_cells(&tb.text);
     let shown_cells = cells.len().max(4);
-    let row_w = shown_cells as f32 * cell_w;
+    let corners = [origin, origin + step_r * shown_cells as f32, origin + step_r * shown_cells as f32 + step_d, origin + step_d];
+    let row_rect = egui::Rect::from_points(&corners);
+    let handle_center = origin + step_r * shown_cells as f32 + step_d * 0.5;
+    let handle_size = if axis_r.x.abs() >= axis_r.y.abs() { vec2(12.0, step_d.length().max(20.0)) } else { vec2(step_d.length().max(20.0), 12.0) };
+    let handle_rect = egui::Rect::from_center_size(handle_center, handle_size);
+    let cells_bounds = row_rect.union(handle_rect);
     let bar_h = 34.0_f32;
     let viewport = view.viewport_rect();
-    let bar_pos = if pos.y - bar_h - 4.0 >= viewport.top() { pos2(pos.x, pos.y - bar_h - 4.0) } else { pos2(pos.x, pos.y + cell_h + 4.0) };
+    let bar_pos = if row_rect.top() - bar_h - 4.0 >= viewport.top() {
+        pos2(row_rect.left(), row_rect.top() - bar_h - 4.0)
+    } else {
+        pos2(row_rect.left(), row_rect.bottom() + 4.0)
+    };
 
     let pass = ctx.cumulative_pass_nr();
     let controls_open = egui::Popup::is_any_open(ctx) || view.fill_comb_controls_pass >= pass.saturating_sub(1);
@@ -791,30 +813,25 @@ fn comb_type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info: 
     }
     let accent = Color32::from_rgb(0, 120, 214);
 
-    // 1. Live translucent cells & 1:1 right-edge drag handle, fixed at the exact PDF top-left `pos`.
+    // 1. Live translucent cells & 1:1 end-edge drag handle, aligned 1:1 with the PDF box.
     egui::Area::new(egui::Id::unique(("fill-comb-cells", view.view_key())))
         .fade_in(false)
         .order(egui::Order::Foreground)
-        .fixed_pos(pos)
+        .fixed_pos(cells_bounds.min)
         .constrain_to(viewport)
         .constrain(false)
         .show(ctx, |ui| {
             let Some(t) = view.fill_text.as_ref() else { return };
-            let (alloc_rect, _) = ui.allocate_exact_size(vec2(row_w + 12.0, cell_h.max(20.0)), Sense::hover());
-            let row_rect = egui::Rect::from_min_size(alloc_rect.min, vec2(row_w, cell_h));
+            let _ = ui.allocate_exact_size(cells_bounds.size().max(vec2(1.0, 1.0)), Sense::hover());
             let painter = ui.painter();
             painter.rect_filled(row_rect, 0.0, Color32::from_rgba_unmultiplied(255, 255, 255, 115));
             let line = Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 120, 214, 165));
             painter.rect_stroke(row_rect, 0.0, line, egui::StrokeKind::Inside);
             for k in 1..shown_cells {
-                let x = row_rect.left() + k as f32 * cell_w;
-                painter.line_segment([pos2(x, row_rect.top()), pos2(x, row_rect.bottom())], line);
+                let a = origin + step_r * k as f32;
+                painter.line_segment([a, a + step_d], line);
             }
-            let widest = cells
-                .iter()
-                .filter(|&&g| g != " ")
-                .map(|g| pdfcraft_engine::annot_text::text_width(g, t.size))
-                .fold(0.0_f64, f64::max);
+            let widest = cells.iter().filter(|&&g| g != " ").map(|g| pdfcraft_engine::annot_text::text_width(g, t.size)).fold(0.0_f64, f64::max);
             let draw_size = pdfcraft_engine::comb_fit_font_size(t.size, pitch, widest);
             let font = egui::FontId::proportional((draw_size as f32 * zoom).max(1.0));
             let text_col = crate::comments::color32(t.color);
@@ -822,16 +839,16 @@ fn comb_type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info: 
                 if g == " " {
                     continue;
                 }
-                let center = pos2(row_rect.left() + (i as f32 + 0.5) * cell_w, row_rect.center().y);
+                let center = origin + step_r * (i as f32 + 0.5) + step_d * 0.5;
                 painter.text(center, egui::Align2::CENTER_CENTER, g, font.clone(), text_col);
             }
-            // 1:1 right-edge drag handle: dragging it left/right stretches or shrinks cell pitch
-            // so the last character lands squarely inside the last printed box on the scan.
-            let handle_rect = egui::Rect::from_center_size(pos2(row_rect.right(), row_rect.center().y), vec2(12.0, cell_h.max(20.0)));
+            // 1:1 end-edge drag handle along the row's text axis: dragging it stretches or shrinks
+            // cell pitch so the last character lands squarely inside the last printed box.
             let handle = ui.allocate_rect(handle_rect, Sense::drag()).on_hover_text(tl!("Drag to match box width"));
             let dragging = handle.dragged_by(egui::PointerButton::Primary);
             if dragging {
-                let delta_pt = f64::from(handle.drag_delta().x) / f64::from(zoom);
+                let delta_along = handle.drag_delta().dot(axis_r);
+                let delta_pt = f64::from(delta_along) / f64::from(zoom);
                 let denom = shown_cells.max(1) as f64;
                 next_pitch = (next_pitch + delta_pt / denom).clamp(pdfcraft_engine::MIN_COMB_PITCH, pdfcraft_engine::MAX_COMB_PITCH);
                 keep_focus = true;
@@ -839,12 +856,15 @@ fn comb_type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info: 
             if handle.drag_started_by(egui::PointerButton::Primary) || handle.drag_stopped_by(egui::PointerButton::Primary) || handle.hovered() {
                 keep_focus = true;
             }
-            let pill_w = if handle.hovered() || dragging { 8.0 } else { 6.0 };
-            let pill = egui::Rect::from_center_size(handle_rect.center(), vec2(pill_w, (cell_h * 0.8).clamp(14.0, 26.0)));
+            let thickness = if handle.hovered() || dragging { 8.0 } else { 6.0 };
+            let span = (step_d.length() * 0.8).clamp(14.0, 26.0);
+            let pill_size = if axis_r.x.abs() >= axis_r.y.abs() { vec2(thickness, span) } else { vec2(span, thickness) };
+            let pill = egui::Rect::from_center_size(handle_rect.center(), pill_size);
             ui.painter().rect_filled(pill, CornerRadius::same(3), accent);
         });
 
     // 2. Compact floating input & spacing bar directly above (or below) the cells.
+    let edit_w = (step_r.length() * shown_cells as f32).clamp(120.0, 260.0);
     egui::Area::new(egui::Id::unique(("fill-comb-bar", view.view_key())))
         .fade_in(false)
         .order(egui::Order::Foreground)
@@ -860,7 +880,6 @@ fn comb_type_box(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info: 
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.visuals_mut().text_cursor.stroke.color = crate::edit_text_ui::caret_color_on(Color32::WHITE);
-                        let edit_w = row_w.clamp(120.0, 260.0);
                         let r = ui
                             .add(
                                 egui::TextEdit::singleline(&mut t.text)

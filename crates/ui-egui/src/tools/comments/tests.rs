@@ -442,7 +442,7 @@ fn context_menu_colour_submenu_keeps_its_picker_open_and_a_swatch_closes_the_men
             points: Vec::new(),
             text_box: None,
             popup: None,
-        comb_pitch: None,
+            comb_pitch: None,
             no_rotate: false,
         }],
         ..Default::default()
@@ -645,7 +645,7 @@ fn markup_comment_markers_stay_inside_turned_and_zoomed_pages() {
                     points: Vec::new(),
                     text_box: None,
                     popup: None,
-        comb_pitch: None,
+                    comb_pitch: None,
                 };
                 let marker = cx.comment_marker_rect(&a).expect("commented markup has a marker");
                 assert!((marker.width() - 12.0).abs() < 0.001 && (marker.height() - 12.0).abs() < 0.001, "{marker:?}");

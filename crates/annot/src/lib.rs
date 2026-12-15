@@ -25,6 +25,7 @@ mod lookup;
 mod modify;
 mod types;
 
+pub use appearance::comb_pitch_of;
 #[cfg(test)]
 use create::num_array;
 pub use create::{
@@ -40,16 +41,15 @@ pub use lookup::{
     has_visible_fill_sign, is_fill_sign, isolate_annotation, isolate_annotations, page_refs, picture_rotation, set_annots, signature_image,
 };
 pub(crate) use modify::n;
-pub use appearance::comb_pitch_of;
 pub use modify::{
     add_reply, add_text_replacement, deletable, delete_annotation, erase_ink, fillable, goes_with, lift_annotation, move_annotation, release_members,
     set_border_color, set_border_shape, set_comb_pitch, set_contents, set_fill, set_font_size, set_locked, set_marked, set_part_opacity, set_points,
     set_popup, set_rect, set_review_state, set_style, with_replies_and_popups,
 };
 pub use types::{
-    AttachIcon, BorderShape, DEFAULT_COMB_PITCH, FillMark, LineEnding, MAX_COMB_PITCH, MIN_COMB_PITCH, Markup, Meta, NOTE_SIZE, NewAnnotation,
-    NoteIcon, OverlayFont, OverlayLook, ReviewState, Rgb, Shape, StampGroup, StampKind, Style, StyleChange, TextReplacement, comb_box_size,
-    comb_cells, comb_cells_limited, comb_fit_font_size, ortho, rect_quad, valid_comb_pitch,
+    AttachIcon, BorderShape, DEFAULT_COMB_PITCH, FillMark, LineEnding, MAX_COMB_CELLS, MAX_COMB_PITCH, MIN_COMB_PITCH, Markup, Meta, NOTE_SIZE,
+    NewAnnotation, NoteIcon, OverlayFont, OverlayLook, ReviewState, Rgb, Shape, StampGroup, StampKind, Style, StyleChange, TextReplacement,
+    comb_box_size, comb_cells, comb_cells_limited, comb_fit_font_size, ortho, rect_quad, valid_comb_pitch,
 };
 
 pub mod appearance;

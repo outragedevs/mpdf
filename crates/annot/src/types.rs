@@ -846,6 +846,9 @@ pub const MAX_COMB_PITCH: f64 = 120.0;
 /// Default cell pitch (pt) for boxed / comb text (~5.0 mm, standard DIN 5008 form box width).
 pub const DEFAULT_COMB_PITCH: f64 = 14.2;
 
+/// Maximum number of grapheme cells a comb text annotation can hold and draw.
+pub const MAX_COMB_CELLS: usize = 4096;
+
 /// Valid comb cell pitch in points, or `None` when non-finite or out of range.
 pub fn valid_comb_pitch(pitch: f64) -> Option<f64> {
     (pitch.is_finite() && (MIN_COMB_PITCH..=MAX_COMB_PITCH).contains(&pitch)).then_some(pitch)

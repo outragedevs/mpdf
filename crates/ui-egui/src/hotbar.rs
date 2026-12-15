@@ -518,10 +518,8 @@ pub(crate) fn active_tool_controls(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: 
         if resp.clicked() || resp.has_focus() {
             keep_comb_open = true;
         }
-        let size_popup = egui::Popup::menu(&resp)
-            .align(egui::RectAlign::RIGHT_START)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| {
+        let size_popup =
+            egui::Popup::menu(&resp).align(egui::RectAlign::RIGHT_START).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                 ui.set_min_width(180.0);
                 ui.label(egui::RichText::new(tl!("Font size")).font(theme::semibold(12.0)));
                 let size = ui.add(

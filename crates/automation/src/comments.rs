@@ -596,11 +596,7 @@ impl Automation {
         }
         let comb_pitch = match requested_pitch {
             Some(p) => Some(pdfcraft_engine::valid_comb_pitch(p).ok_or_else(|| {
-                ToolError::InvalidArgs(format!(
-                    "comb_pitch must be {}–{} pt",
-                    pdfcraft_engine::MIN_COMB_PITCH,
-                    pdfcraft_engine::MAX_COMB_PITCH
-                ))
+                ToolError::InvalidArgs(format!("comb_pitch must be {}–{} pt", pdfcraft_engine::MIN_COMB_PITCH, pdfcraft_engine::MAX_COMB_PITCH))
             })?),
             None if kind == "comb_text" => Some(pdfcraft_engine::DEFAULT_COMB_PITCH),
             None => None,
@@ -818,18 +814,20 @@ impl Automation {
             let pitch = if raw_pitch.as_str().is_some_and(|s| s.eq_ignore_ascii_case("none")) {
                 None
             } else {
-                let p = raw_pitch
-                    .as_f64()
-                    .and_then(pdfcraft_engine::valid_comb_pitch)
-                    .ok_or_else(|| {
-                        ToolError::InvalidArgs(format!(
-                            "comb_pitch must be {}–{} pt or \"none\"",
-                            pdfcraft_engine::MIN_COMB_PITCH,
-                            pdfcraft_engine::MAX_COMB_PITCH
-                        ))
-                    })?;
+                let p = raw_pitch.as_f64().and_then(pdfcraft_engine::valid_comb_pitch).ok_or_else(|| {
+                    ToolError::InvalidArgs(format!(
+                        "comb_pitch must be {}–{} pt or \"none\"",
+                        pdfcraft_engine::MIN_COMB_PITCH,
+                        pdfcraft_engine::MAX_COMB_PITCH
+                    ))
+                })?;
                 Some(p)
             };
+            if pitch.is_some() && a.get("rect").is_some() {
+                return Err(ToolError::InvalidArgs(
+                    "pass either comb_pitch or rect, not both (resizing a boxed comment recalculates its comb_pitch)".into(),
+                ));
+            }
             edits.push(Edit::CombPitchAnnotation { page, index, pitch });
         }
         if let Some(r) = a.nums::<4>("rect")? {
