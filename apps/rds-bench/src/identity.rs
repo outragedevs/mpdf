@@ -132,10 +132,7 @@ pub fn effective_env(
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .filter(|(k, _)| MEASURED_ENV.iter().any(|p| k.to_ascii_uppercase().starts_with(p)))
         .collect();
-    for (k, v) in job {
-        env.retain(|existing, _| !existing.eq_ignore_ascii_case(k));
-        env.insert(k.clone(), v.clone());
-    }
+    env.extend(job.iter().map(|(k, v)| (k.clone(), v.clone())));
     env
 }
 
