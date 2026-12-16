@@ -124,9 +124,14 @@ pub(crate) fn scope_of(edit: &Edit) -> Scope {
     }
 }
 
-/// One undo/redo step: its label, the document state, its passwords, what it changed, and which
-/// pages its object numbers mean.
-pub(crate) type Snapshot = (Label, pdfcraft_cos::Document, Keys, Scope, crate::page_record::PageIds);
+/// Deduplicated `(ptr, len)` list of heap-allocated overlay streams (not borrowing the document's
+/// backing file buffer) cached once per snapshot so `trim_history_to_budget` never rescans older
+/// snapshots' modified objects.
+pub(crate) type OverlayStreams = Arc<Vec<(usize, usize)>>;
+
+/// One undo/redo step: its label, the document state, its passwords, what it changed, which
+/// pages its object numbers mean, and its cached unborrowed overlay streams.
+pub(crate) type Snapshot = (Label, pdfcraft_cos::Document, Keys, Scope, crate::page_record::PageIds, OverlayStreams);
 
 /// Editing state of a document (absent when the document cannot be edited yet, e.g. encrypted).
 #[derive(Clone)]
@@ -158,6 +163,8 @@ pub(crate) struct Editor {
     pub(crate) field_appearances: pdfcraft_forms::FieldAppearanceCache,
     /// The text blocks last computed for one page, reused while the document is unchanged.
     pub(crate) text_blocks: TextBlocksCache,
+    /// Cached unborrowed overlay streams for `self.cos` at its current `ReadState`.
+    pub(crate) live_streams: Option<(pdfcraft_cos::ReadState, OverlayStreams)>,
 }
 
 /// One page's text blocks ([`pdfcraft_edit::text_blocks`]) and the document state they were read
@@ -194,19 +201,35 @@ impl Editor {
         Ok(blocks)
     }
 
+    /// Cached unborrowed overlay streams for `self.cos`, recomputed only when `self.cos`'s
+    /// `ReadState` changed since the last query.
+    pub(crate) fn current_streams(&mut self) -> OverlayStreams {
+        if let Some((state, streams)) = &self.live_streams
+            && state.matches(&self.cos)
+        {
+            return streams.clone();
+        }
+        let streams = collect_overlay_streams(&self.cos);
+        self.live_streams = Some((self.cos.read_state(), streams.clone()));
+        streams
+    }
+
     /// Enforce [`MAX_UNDO`] and a byte budget (`max_extra_bytes`) on extra backing buffers and
     /// unshared overlay streams pinned by `undo` and `redo` beyond `self.cos` and `self.saved`.
     /// Always retains at least the most recent undo step (when `undo` is non-empty) so single-step
-    /// Undo never breaks even on PDFs larger than `max_extra_bytes`.
+    /// Undo never breaks even on PDFs larger than `max_extra_bytes`. Redo entries beyond the
+    /// budget (including a just-undone edit larger than `max_extra_bytes`) are dropped so undoing
+    /// a huge edit actually releases its memory.
     pub(crate) fn trim_history_to_budget(&mut self, max_extra_bytes: usize) {
         if self.undo.len() > MAX_UNDO {
             let excess = self.undo.len() - MAX_UNDO;
             self.undo.drain(..excess);
         }
-        let (mut seen_bases, mut seen_objs, mut seen_streams) = self.seed_live_buffers();
+        let live_streams = self.current_streams();
+        let (mut seen_bases, mut seen_streams) = self.seed_live_buffers(&live_streams);
         let mut used = 0usize;
         for i in (0..self.undo.len()).rev() {
-            let delta = snapshot_delta(&self.undo[i].1, &seen_bases, &seen_objs, &seen_streams);
+            let delta = snapshot_delta(&self.undo[i].1, &self.undo[i].5, &seen_bases, &seen_streams);
             let next = used.saturating_add(delta.bytes);
             let is_newest = i + 1 == self.undo.len();
             if !is_newest && next > max_extra_bytes {
@@ -214,71 +237,82 @@ impl Editor {
                 break;
             }
             used = next;
-            delta.commit(&mut seen_bases, &mut seen_objs, &mut seen_streams);
+            delta.commit(&mut seen_bases, &mut seen_streams);
         }
         for i in (0..self.redo.len()).rev() {
-            let delta = snapshot_delta(&self.redo[i].1, &seen_bases, &seen_objs, &seen_streams);
+            let delta = snapshot_delta(&self.redo[i].1, &self.redo[i].5, &seen_bases, &seen_streams);
             let next = used.saturating_add(delta.bytes);
             if next > max_extra_bytes {
                 self.redo.drain(..=i);
                 break;
             }
             used = next;
-            delta.commit(&mut seen_bases, &mut seen_objs, &mut seen_streams);
+            delta.commit(&mut seen_bases, &mut seen_streams);
         }
     }
 
     /// Extra backing-file and overlay-stream bytes currently pinned by `undo` and `redo` beyond
     /// the live document (`self.cos` and `self.saved`).
     #[cfg(test)]
-    pub(crate) fn extra_history_bytes(&self) -> usize {
-        let (mut seen_bases, mut seen_objs, mut seen_streams) = self.seed_live_buffers();
+    pub(crate) fn extra_history_bytes(&mut self) -> usize {
+        let live_streams = self.current_streams();
+        let (mut seen_bases, mut seen_streams) = self.seed_live_buffers(&live_streams);
         let mut total = 0usize;
         for snap in self.undo.iter().rev().chain(self.redo.iter().rev()) {
-            let delta = snapshot_delta(&snap.1, &seen_bases, &seen_objs, &seen_streams);
+            let delta = snapshot_delta(&snap.1, &snap.5, &seen_bases, &seen_streams);
             total = total.saturating_add(delta.bytes);
-            delta.commit(&mut seen_bases, &mut seen_objs, &mut seen_streams);
+            delta.commit(&mut seen_bases, &mut seen_streams);
         }
         total
     }
 
-    fn seed_live_buffers(&self) -> (HashSet<usize>, HashSet<usize>, HashSet<(usize, usize)>) {
+    fn seed_live_buffers(&self, live_streams: &[(usize, usize)]) -> (HashSet<usize>, HashSet<(usize, usize)>) {
         let mut seen_bases = HashSet::new();
         seen_bases.insert(Arc::as_ptr(self.cos.bytes()) as usize);
         seen_bases.insert(Arc::as_ptr(&self.saved) as usize);
-        let mut seen_objs = HashSet::new();
-        let mut seen_streams = HashSet::new();
-        if self.cos.is_modified() {
-            let base = self.cos.bytes();
-            for num in self.cos.modified_objects() {
-                let obj = self.cos.get(pdfcraft_cos::ObjRef::new(num, self.cos.generation(num)));
-                if !seen_objs.insert(Arc::as_ptr(&obj) as usize) {
-                    continue;
-                }
-                if let pdfcraft_cos::Object::Stream(s) = obj.as_ref()
-                    && !borrows_base(s.raw.as_ptr(), s.raw.len(), base)
-                {
-                    seen_streams.insert((s.raw.as_ptr() as usize, s.raw.len()));
-                }
+        let seen_streams: HashSet<(usize, usize)> = live_streams.iter().copied().collect();
+        (seen_bases, seen_streams)
+    }
+}
+
+/// Collect deduplicated `(ptr, len)` keys for heap-allocated streams in `cos`'s overlay that do
+/// not borrow from `cos.bytes()`.
+pub(crate) fn collect_overlay_streams(cos: &pdfcraft_cos::Document) -> OverlayStreams {
+    if !cos.is_modified() {
+        return Arc::new(Vec::new());
+    }
+    let base = cos.bytes();
+    let mut seen_objs = HashSet::new();
+    let mut seen_streams = HashSet::new();
+    let mut streams = Vec::new();
+    for num in cos.modified_objects() {
+        let obj = cos.get(pdfcraft_cos::ObjRef::new(num, cos.generation(num)));
+        if !seen_objs.insert(Arc::as_ptr(&obj) as usize) {
+            continue;
+        }
+        if let pdfcraft_cos::Object::Stream(s) = obj.as_ref()
+            && !borrows_base(s.raw.as_ptr(), s.raw.len(), base)
+        {
+            let key = (s.raw.as_ptr() as usize, s.raw.len());
+            if seen_streams.insert(key) {
+                streams.push(key);
             }
         }
-        (seen_bases, seen_objs, seen_streams)
     }
+    Arc::new(streams)
 }
 
 struct SnapshotDelta {
     bytes: usize,
     new_base: Option<usize>,
-    new_objs: Vec<usize>,
     new_streams: Vec<(usize, usize)>,
 }
 
 impl SnapshotDelta {
-    fn commit(self, seen_bases: &mut HashSet<usize>, seen_objs: &mut HashSet<usize>, seen_streams: &mut HashSet<(usize, usize)>) {
+    fn commit(self, seen_bases: &mut HashSet<usize>, seen_streams: &mut HashSet<(usize, usize)>) {
         if let Some(b) = self.new_base {
             seen_bases.insert(b);
         }
-        seen_objs.extend(self.new_objs);
         seen_streams.extend(self.new_streams);
     }
 }
@@ -293,8 +327,8 @@ fn borrows_base(ptr: *const u8, len: usize, base: &[u8]) -> bool {
 
 fn snapshot_delta(
     cos: &pdfcraft_cos::Document,
+    streams: &[(usize, usize)],
     seen_bases: &HashSet<usize>,
-    seen_objs: &HashSet<usize>,
     seen_streams: &HashSet<(usize, usize)>,
 ) -> SnapshotDelta {
     let mut bytes = 0usize;
@@ -306,30 +340,15 @@ fn snapshot_delta(
         bytes = bytes.saturating_add(base_buf.len());
         Some(base_ptr)
     };
-    let mut new_objs = Vec::new();
     let mut new_streams = Vec::new();
-    if cos.is_modified() {
-        let mut local_objs = HashSet::new();
-        let mut local_streams = HashSet::new();
-        for num in cos.modified_objects() {
-            let obj = cos.get(pdfcraft_cos::ObjRef::new(num, cos.generation(num)));
-            let obj_ptr = Arc::as_ptr(&obj) as usize;
-            if seen_objs.contains(&obj_ptr) || !local_objs.insert(obj_ptr) {
-                continue;
-            }
-            new_objs.push(obj_ptr);
-            if let pdfcraft_cos::Object::Stream(s) = obj.as_ref()
-                && !borrows_base(s.raw.as_ptr(), s.raw.len(), base_buf)
-            {
-                let key = (s.raw.as_ptr() as usize, s.raw.len());
-                if !seen_streams.contains(&key) && local_streams.insert(key) {
-                    bytes = bytes.saturating_add(s.raw.len());
-                    new_streams.push(key);
-                }
-            }
+    for &(ptr, len) in streams {
+        let key = (ptr, len);
+        if !seen_streams.contains(&key) {
+            bytes = bytes.saturating_add(len);
+            new_streams.push(key);
         }
     }
-    SnapshotDelta { bytes, new_base, new_objs, new_streams }
+    SnapshotDelta { bytes, new_base, new_streams }
 }
 
 /// What an edit is called in the Edit menu and in the history ("Undo Rotate pages"), in two parts:
@@ -439,11 +458,13 @@ mod tests {
             appearances: AppearanceCache::default(),
             field_appearances: pdfcraft_forms::FieldAppearanceCache::default(),
             text_blocks: TextBlocksCache::default(),
+            live_streams: None,
         }
     }
 
     fn snap(name: &'static str, cos: pdfcraft_cos::Document) -> Snapshot {
-        (Label::of(name), cos, Keys::default(), Scope::Full, crate::page_record::PageIds::default())
+        let streams = collect_overlay_streams(&cos);
+        (Label::of(name), cos, Keys::default(), Scope::Full, crate::page_record::PageIds::default(), streams)
     }
 
     #[test]

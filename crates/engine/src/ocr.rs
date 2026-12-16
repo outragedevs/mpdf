@@ -171,6 +171,9 @@ impl EngineCache {
 
 /// The engines built so far (see [`recognizers`] and [`install`]).
 static ENGINES: Mutex<Option<EngineCache>> = Mutex::new(None);
+/// Serializes disk model loading so concurrent OCR starts do not parse duplicate ONNX weights in
+/// parallel, while leaving `ENGINES` unlocked for fast availability checks.
+static LOAD_LOCK: Mutex<()> = Mutex::new(());
 
 /// Share an ocrs recogniser loaded some other way than from the model files [`Models::find`]
 /// looks for, such as with [`Ocr::from_bytes`]. From then on [`recognizers`] hands it out and the engine counts as available.
@@ -230,7 +233,12 @@ pub fn recognizers() -> Result<Recognizers, String> {
     if let Some(primary) = ENGINES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(EngineCache::get_loaded) {
         return Ok(Recognizers { primary });
     }
-    // Load ONNX models outside the mutex so availability checks do not block while reading disk.
+    // Serialize cold disk loads so two concurrent OCR starts share one model instance instead of
+    // parsing two 20 MiB copies in parallel, while keeping `ENGINES` free for status checks.
+    let _loading = LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(primary) = ENGINES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(EngineCache::get_loaded) {
+        return Ok(Recognizers { primary });
+    }
     let loaded: Arc<dyn Recognizer> = Arc::new(pdfcraft_ocr::OcrsRecognizer::find().map_err(|_| models_missing())?);
     let mut slot = ENGINES.lock().unwrap_or_else(|e| e.into_inner());
     let primary = slot.get_or_insert_with(EngineCache::default).store_disk(loaded);
@@ -252,7 +260,7 @@ pub fn available() -> bool {
 /// UI thread every frame, so the answer is cached ([`NEGATIVE_TTL`] while the models are
 /// missing).
 pub fn engine_unavailable_reason() -> Option<String> {
-    (!models_installed_cached()).then(models_missing)
+    (!ocrs_loaded() && !models_installed_cached()).then(models_missing)
 }
 
 /// What a started job expects of the document when its result is applied: the same open

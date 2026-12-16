@@ -515,14 +515,11 @@ impl PdfCraftApp {
 
     /// Recognize text in the files on a worker thread (inline in tests).
     fn run_ocr_files(&mut self, files: Vec<(String, Vec<u8>)>, settings: OcrSettings, dir: std::path::PathBuf) {
-        // The engines are built (and named if they cannot be) before anything starts.
-        let recognizers = match pdfcraft_engine::ocr::recognizers() {
-            Ok(r) => r,
-            Err(why) => {
-                self.notify_error(why);
-                return;
-            }
-        };
+        // Reject immediately if no models are installed (cached probe, zero disk load on UI thread).
+        if let Some(why) = pdfcraft_engine::ocr::engine_unavailable_reason() {
+            self.notify_error(why);
+            return;
+        }
         let progress = Arc::new(Mutex::new(BatchProgress { total: files.len(), ..Default::default() }));
         let p = progress.clone();
         // The summary is written on the worker thread: draw it in the UI's language.
@@ -534,9 +531,14 @@ impl PdfCraftApp {
             let write = move |name: &str, r: &pdfcraft_engine::ocr::FileResult| {
                 crate::editing::write_atomically(&dir.join(name).to_string_lossy(), &r.bytes).map_err(|e| e.to_string())
             };
-            // A panic in the recognizer still ends the batch with a summary (#3919).
-            let msg = pdfcraft_engine::guard(|| run_batch_files(files, settings, &recognizers, javascript, &p, write))
-                .unwrap_or_else(|panic| failed(&panic));
+            // Load ONNX models on the worker thread so the UI never blocks while reading disk,
+            // and drop `recognizers` as soon as the batch finishes. A panic in the recognizer
+            // still ends the batch with a summary (#3919).
+            let msg = pdfcraft_engine::guard(|| match pdfcraft_engine::ocr::recognizers() {
+                Ok(recognizers) => run_batch_files(files, settings, &recognizers, javascript, &p, write),
+                Err(why) => failed(&why),
+            })
+            .unwrap_or_else(|panic| failed(&panic));
             if let Ok(mut s) = p.lock() {
                 s.done = s.total;
                 s.message = Some(msg);
