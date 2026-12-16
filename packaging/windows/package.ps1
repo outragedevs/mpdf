@@ -73,9 +73,15 @@ if (-not $Version) {
   }
 }
 if (-not $Version) { throw 'could not read [workspace.package] version from Cargo.toml' }
-if (-not $env:PDFCRAFT_VERSION -and $env:PDFCRAFT_BUILD_LABEL) {
-  $safeLabel = ($env:PDFCRAFT_BUILD_LABEL.Trim() -replace '[^A-Za-z0-9._-]', '-')
-  if ($safeLabel) { $Version = "$Version-$safeLabel" }
+$safeLabel = if ($env:PDFCRAFT_BUILD_LABEL) { ($env:PDFCRAFT_BUILD_LABEL.Trim() -replace '[^A-Za-z0-9._-]', '-') } else { '' }
+if (-not $env:PDFCRAFT_VERSION) {
+  if ($safeLabel) {
+    $Version = "$Version-$safeLabel"
+  } elseif ($WithoutTemplates) {
+    $Version = "$Version-notemplates"
+  }
+} elseif ($WithoutTemplates -and $Version -notmatch '-') {
+  $Version = "$Version-notemplates"
 }
 # MSI ProductVersion is numeric (major.minor.build); pre-release tags are dropped there.
 $MsiVersion = ($Version -split '-')[0]
