@@ -248,22 +248,20 @@ impl PdfCraftApp {
     /// Keep hidden-tab parking running while the window is minimized or occluded, and release
     /// active-view rasters and render pools after [`crate::canvas::PARK_POOL_AFTER`].
     pub(crate) fn maintain_hidden_window(&mut self, ctx: &egui::Context) {
+        let window_hidden = ctx.input(|i| i.viewport().visible() == Some(false) || i.viewport().minimized == Some(true));
         if crate::effects::take_idle_release_request(ctx) {
-            if !in_ui_pass(ctx) {
+            let still_hidden = window_hidden || ctx.input(|i| i.viewport().minimized.is_none() && i.viewport().occluded != Some(false));
+            if still_hidden && !in_ui_pass(ctx) {
                 let retry = self.release_idle_resources(ctx);
                 crate::effects::set_idle_release_retry(ctx, retry);
+            } else {
+                crate::effects::set_idle_release_retry(ctx, None);
             }
             return;
         }
         // Forced UI passes on a hidden window (such as `RequestPaintWhileHidden` / `ui screenshot`)
         // are actively rendering the document and must not clear rasters beforehand.
-        if in_ui_pass(ctx) {
-            self.window_hidden_since = None;
-            self.window_idle_released = false;
-            return;
-        }
-        let window_hidden = ctx.input(|i| i.viewport().visible() == Some(false) || i.viewport().minimized == Some(true));
-        if !window_hidden {
+        if in_ui_pass(ctx) || !window_hidden {
             self.window_hidden_since = None;
             self.window_idle_released = false;
             return;

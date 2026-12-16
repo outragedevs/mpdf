@@ -405,9 +405,13 @@ impl Handler<'_> {
             self.frame(event_loop, true);
             if let Some(running) = self.running.as_mut() {
                 let retry = pdfcraft_ui_egui::effects::take_idle_release_retry(&running.ctx);
-                running.flush_hidden_textures();
-                running.painter.release_buffer();
-                running.idle_release.note_release(retry, now);
+                if running.window_hidden() {
+                    running.flush_hidden_textures();
+                    running.painter.release_buffer();
+                    running.idle_release.note_release(retry, now);
+                } else {
+                    running.idle_release.update(false, now);
+                }
             }
         }
         self.follow_session();
@@ -927,14 +931,15 @@ impl<'a> Running<'a> {
         })
     }
 
-    /// Whether the shown window is currently minimized or occluded and no screenshot/paint is
-    /// pending on it.
+    /// Whether the shown window is currently minimized, hidden, or reported occluded, and no
+    /// screenshot/paint is pending on it. Reads live window state rather than cached
+    /// `ViewportInfo::minimized` so a restore right at the idle deadline is noticed immediately.
     fn window_hidden(&self) -> bool {
         if !self.shown || self.actions.iter().any(ActionRequested::wants_paint) {
             return false;
         }
         let size = self.window.inner_size();
-        hidden(&self.window) || self.info.visible() == Some(false) || size.width == 0 || size.height == 0
+        hidden(&self.window) || self.info.occluded == Some(true) || size.width == 0 || size.height == 0
     }
 
     /// Apply any pending egui texture changes (in particular texture frees from suspended views)
