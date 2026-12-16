@@ -440,3 +440,36 @@ fn action_wizard_streams_paths_and_reports_missing_file() {
     assert!(std::fs::read(dir.join("out/good.pdf")).unwrap().starts_with(b"%PDF"));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// If the output folder is the same as the input folder and a later input file disappears before
+/// its turn, an earlier file's numbered output must skip that reserved path instead of writing
+/// onto it and having the loop re-process its own output as the missing input.
+#[test]
+fn action_wizard_skips_missing_later_input_paths_when_naming_results() {
+    let dir = std::env::temp_dir().join(format!("pdfcraft-actions-reserved-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = Session::new().create_from_text("t", "Draft report").unwrap();
+    std::fs::write(dir.join("Raport.pdf"), &*src).unwrap();
+    // `Raport (2).pdf` was selected as the second input but moved/deleted before processing.
+    let d = dir.clone();
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.run_inline = true;
+        app.export_dir_override = Some(d.to_string_lossy().into_owned());
+        app.action_files_override =
+            Some(vec![d.join("Raport.pdf").to_string_lossy().into_owned(), d.join("Raport (2).pdf").to_string_lossy().into_owned()]);
+        app
+    });
+    h.run_steps(2);
+    assert!(h.state_mut().execute("actions.distribution"));
+    h.run_steps(2);
+    h.get_by_label("Start").click();
+    h.run_steps(3);
+    let toast = h.state().toast.clone().unwrap().0;
+    assert!(toast.starts_with("Prepare for Distribution: 1 file done; failed: Raport (2).pdf:"), "{toast}");
+    assert!(!dir.join("Raport (2).pdf").exists(), "must never write result onto a reserved missing input path");
+    assert!(std::fs::read(dir.join("Raport (3).pdf")).unwrap().starts_with(b"%PDF"));
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
-use pdfcraft_cos::{Algorithm, Bytes, Dict, Document, NewEncryption, Object, SaveOptions, Stream, write_full};
+use pdfcraft_cos::{Algorithm, Dict, Document, NewEncryption, Object, SaveOptions, Stream, write_full};
 use pdfcraft_render::{PageRenderer, RenderRequest, RenderWarning};
 
 use crate::export::ExportSource;
@@ -222,16 +222,17 @@ pub fn same_destination(a: &Path, b: &Path) -> bool {
     false
 }
 
-/// Encoded image payload for one page.
+/// Encoded image payload for one page. Each buffer is exact-sized before storing so `Stream::flate`
+/// or JPEG encoder scratch capacity is never retained across pages.
 enum PageImage {
     /// Lossless 1-bit `DeviceGray` stream encoded with `FlateDecode`.
-    BilevelFlate(Bytes),
+    BilevelFlate(Vec<u8>),
     /// Lossless 8-bit `DeviceGray` stream encoded with `FlateDecode` + PNG Up predictor (`/Predictor 12`).
-    GrayFlateUp(Bytes),
+    GrayFlateUp(Vec<u8>),
     /// Lossy 8-bit `DeviceGray` stream encoded with `DCTDecode`.
     GrayJpeg(Vec<u8>),
     /// Lossless 8-bit `DeviceRGB` stream encoded with `FlateDecode` + PNG Up predictor (`/Predictor 12`).
-    RgbFlateUp(Bytes),
+    RgbFlateUp(Vec<u8>),
     /// Lossy 8-bit `DeviceRGB` stream encoded with 4:4:4 `DCTDecode` (no chroma subsampling).
     RgbJpeg(Vec<u8>),
 }
@@ -239,8 +240,7 @@ enum PageImage {
 impl PageImage {
     fn encoded_len(&self) -> usize {
         match self {
-            Self::BilevelFlate(b) | Self::GrayFlateUp(b) | Self::RgbFlateUp(b) => b.len(),
-            Self::GrayJpeg(b) | Self::RgbJpeg(b) => b.len(),
+            Self::BilevelFlate(b) | Self::GrayFlateUp(b) | Self::GrayJpeg(b) | Self::RgbFlateUp(b) | Self::RgbJpeg(b) => b.len(),
         }
     }
 }
@@ -340,7 +340,7 @@ fn page_geometry(page: usize, size: Option<&(f32, f32)>, px_w: u32, px_h: u32, u
 
 /// Apply PNG Up row prediction (filter byte `2`, ISO 32000-2 §7.4.4.4 `/Predictor 12`) and
 /// Flate-compress `raw` (`height` rows of `row_bytes` each).
-fn encode_flate_png_up(raw: &[u8], row_bytes: usize, height: usize) -> Result<Bytes, FixedPdfError> {
+fn encode_flate_png_up(raw: &[u8], row_bytes: usize, height: usize) -> Result<Vec<u8>, FixedPdfError> {
     let stride = row_bytes.checked_add(1).ok_or(FixedPdfError::OutOfMemory)?;
     let pred_len = stride.checked_mul(height).ok_or(FixedPdfError::OutOfMemory)?;
     let mut predicted = Vec::new();
@@ -363,11 +363,13 @@ fn encode_flate_png_up(raw: &[u8], row_bytes: usize, height: usize) -> Result<By
     }
     let stream = Stream::flate(Dict::new(), &predicted);
     drop(predicted);
-    Ok(stream.raw)
+    // `Stream::flate` reserves ~50% of uncompressed input capacity inside `Bytes`; copy out the
+    // compressed bytes into an exact-sized `Vec` so multi-MiB spare capacity is released at once.
+    Ok(stream.raw.to_vec())
 }
 
 /// Pack a pure binary (0 or 255) grayscale buffer into 1-bit MSB-first rows and Flate-compress.
-fn encode_bilevel_flate(gray: &[u8], width: usize, height: usize) -> Result<Bytes, FixedPdfError> {
+fn encode_bilevel_flate(gray: &[u8], width: usize, height: usize) -> Result<Vec<u8>, FixedPdfError> {
     let row_bytes = width.div_ceil(8);
     let total = row_bytes.checked_mul(height).ok_or(FixedPdfError::OutOfMemory)?;
     let mut packed = Vec::new();
@@ -389,7 +391,7 @@ fn encode_bilevel_flate(gray: &[u8], width: usize, height: usize) -> Result<Byte
     }
     let stream = Stream::flate(Dict::new(), &packed);
     drop(packed);
-    Ok(stream.raw)
+    Ok(stream.raw.to_vec())
 }
 
 /// Fast compressibility pre-check before allocating full-page PNG-Up / Flate buffers.
@@ -494,10 +496,13 @@ fn encode_page_image(
             embed_metadata: false,
             ..Default::default()
         };
-        let jpeg = craft_image_codecs::encode(&img, craft_image_codecs::Format::Jpeg, &opts).map_err(|e| FixedPdfError::Encode(e.to_string()))?;
+        let mut jpeg = craft_image_codecs::encode(&img, craft_image_codecs::Format::Jpeg, &opts).map_err(|e| FixedPdfError::Encode(e.to_string()))?;
         match flate {
             Some(f) if f.len() <= jpeg.len() => Ok(PageImage::GrayFlateUp(f)),
-            _ => Ok(PageImage::GrayJpeg(jpeg)),
+            _ => {
+                jpeg.shrink_to_fit();
+                Ok(PageImage::GrayJpeg(jpeg))
+            }
         }
     } else {
         let rgb_len = pixels.len().checked_mul(3).ok_or(FixedPdfError::OutOfMemory)?;
@@ -529,10 +534,13 @@ fn encode_page_image(
             embed_metadata: false,
             ..Default::default()
         };
-        let jpeg = craft_image_codecs::encode(&img, craft_image_codecs::Format::Jpeg, &opts).map_err(|e| FixedPdfError::Encode(e.to_string()))?;
+        let mut jpeg = craft_image_codecs::encode(&img, craft_image_codecs::Format::Jpeg, &opts).map_err(|e| FixedPdfError::Encode(e.to_string()))?;
         match flate {
             Some(f) if f.len() <= jpeg.len() => Ok(PageImage::RgbFlateUp(f)),
-            _ => Ok(PageImage::RgbJpeg(jpeg)),
+            _ => {
+                jpeg.shrink_to_fit();
+                Ok(PageImage::RgbJpeg(jpeg))
+            }
         }
     }
 }
@@ -605,7 +613,7 @@ fn append_page(doc: &mut Document, tree: pdfcraft_cos::ObjRef, kids: &mut Vec<Ob
     img_dict.set(b"Subtype".to_vec(), Object::name("Image"));
     img_dict.set(b"Width".to_vec(), Object::Int(i64::from(p.width_px)));
     img_dict.set(b"Height".to_vec(), Object::Int(i64::from(p.height_px)));
-    let raw_stream: Bytes = match p.image {
+    let raw_stream = match p.image {
         PageImage::BilevelFlate(data) => {
             img_dict.set(b"ColorSpace".to_vec(), Object::name("DeviceGray"));
             img_dict.set(b"BitsPerComponent".to_vec(), Object::Int(1));
@@ -619,12 +627,11 @@ fn append_page(doc: &mut Document, tree: pdfcraft_cos::ObjRef, kids: &mut Vec<Ob
             img_dict.set(b"DecodeParms".to_vec(), png_up_decode_parms(1, p.width_px));
             data
         }
-        PageImage::GrayJpeg(mut data) => {
-            data.shrink_to_fit();
+        PageImage::GrayJpeg(data) => {
             img_dict.set(b"ColorSpace".to_vec(), Object::name("DeviceGray"));
             img_dict.set(b"BitsPerComponent".to_vec(), Object::Int(8));
             img_dict.set(b"Filter".to_vec(), Object::name("DCTDecode"));
-            Bytes::from(data)
+            data
         }
         PageImage::RgbFlateUp(data) => {
             img_dict.set(b"ColorSpace".to_vec(), Object::name("DeviceRGB"));
@@ -633,15 +640,14 @@ fn append_page(doc: &mut Document, tree: pdfcraft_cos::ObjRef, kids: &mut Vec<Ob
             img_dict.set(b"DecodeParms".to_vec(), png_up_decode_parms(3, p.width_px));
             data
         }
-        PageImage::RgbJpeg(mut data) => {
-            data.shrink_to_fit();
+        PageImage::RgbJpeg(data) => {
             img_dict.set(b"ColorSpace".to_vec(), Object::name("DeviceRGB"));
             img_dict.set(b"BitsPerComponent".to_vec(), Object::Int(8));
             img_dict.set(b"Filter".to_vec(), Object::name("DCTDecode"));
-            Bytes::from(data)
+            data
         }
     };
-    let img_ref = doc.add(Object::Stream(Stream { dict: img_dict, raw: raw_stream }));
+    let img_ref = doc.add(Object::Stream(Stream::from_raw(img_dict, raw_stream)));
 
     let mut xobj = Dict::new();
     xobj.set(b"Im0".to_vec(), Object::Ref(img_ref));
@@ -1346,5 +1352,16 @@ mod tests {
         assert_eq!(choose_workers_with_cores(10, &a3, 300.0, 4), 1);
         // Single page never spawns a worker pool.
         assert_eq!(choose_workers_with_cores(1, &a4[..1], 150.0, 4), 1);
+    }
+
+    #[test]
+    fn encode_flate_releases_overallocated_capacity() {
+        // Compress a 768 KiB uniform RGB raster: Stream::flate initially reserves ~384 KiB,
+        // whereas the compressed output is a few KiB. Verify the returned buffer does not retain
+        // the uncompressed-sized backing allocation.
+        let rgb = vec![255u8; 512 * 512 * 3];
+        let flate = encode_flate_png_up(&rgb, 512 * 3, 512).unwrap();
+        assert!(flate.len() < 16 * 1024, "expected tiny compressed payload, got {}", flate.len());
+        assert_eq!(flate.capacity(), flate.len(), "Flate output must not retain encoder spare capacity");
     }
 }

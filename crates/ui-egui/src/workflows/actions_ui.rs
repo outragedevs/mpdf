@@ -33,13 +33,53 @@ pub struct RunProgress {
     pub notes: Vec<String>,
 }
 
+/// Normalize a path for collision checks even when the file itself does not currently exist
+/// (by canonicalizing its existing parent directory when possible).
+fn normalize_path(path: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let parent_dir = if parent.as_os_str().is_empty() { std::path::Path::new(".") } else { parent };
+        if let Ok(canon_parent) = std::fs::canonicalize(parent_dir) {
+            return canon_parent.join(name);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Whether `candidate` refers to the same destination as a reserved input path. Compares parent
+/// directories and treats file names case-insensitively so Windows/macOS runs never write a
+/// result onto a missing later input path.
+fn same_reserved_path(candidate: &std::path::Path, reserved: &std::path::Path) -> bool {
+    if candidate == reserved {
+        return true;
+    }
+    let (Some(cp), Some(rp)) = (candidate.parent(), reserved.parent()) else {
+        return false;
+    };
+    let (Some(cn), Some(rn)) = (candidate.file_name(), reserved.file_name()) else {
+        return false;
+    };
+    let same_parent = if cfg!(any(target_os = "windows", target_os = "macos")) {
+        cp.to_string_lossy().eq_ignore_ascii_case(&rp.to_string_lossy())
+    } else {
+        cp == rp
+    };
+    same_parent && cn.to_string_lossy().to_lowercase() == rn.to_string_lossy().to_lowercase()
+}
+
 /// Keep each desktop result, including when input basenames repeat or an earlier run already
-/// used the name. The search is bounded and never falls back to an occupied destination.
-fn write_result(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::io::Result<std::path::PathBuf> {
+/// used the name. Paths in `reserved` (the batch's input files) are always skipped even if a
+/// file disappeared after selection, so an earlier result can never be written onto a later
+/// input path and re-processed. The search is bounded and never falls back to an occupied
+/// destination.
+fn write_result(dir: &std::path::Path, name: &str, bytes: &[u8], reserved: &[std::path::PathBuf]) -> std::io::Result<std::path::PathBuf> {
     use std::io::{Error, ErrorKind};
     let source = std::path::Path::new(name);
     let filename = source.file_name().ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;
     let stem = source.file_stem().unwrap_or(filename).to_string_lossy();
+    let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     for number in 1..=10_000 {
         let path = if number == 1 {
             dir.join(filename)
@@ -50,6 +90,10 @@ fn write_result(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::io::Res
             };
             dir.join(suffix)
         };
+        let candidate = canon_dir.join(path.file_name().unwrap_or(filename));
+        if reserved.iter().any(|r| same_reserved_path(&candidate, r)) {
+            continue;
+        }
         match std::fs::symlink_metadata(&path) {
             Ok(_) => continue,
             Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -142,6 +186,13 @@ impl PdfCraftApp {
         let javascript = self.session.javascript();
         let work = move || {
             crate::i18n::set_current(lang);
+            let reserved: Vec<std::path::PathBuf> = inputs
+                .iter()
+                .filter_map(|input| match input {
+                    ActionInput::Path(_, path) => Some(normalize_path(path)),
+                    ActionInput::Bytes(_, _) => None,
+                })
+                .collect();
             let (mut ok, mut failed, mut notes, mut warned) = (0, Vec::new(), Vec::new(), 0usize);
             for (i, input) in inputs.into_iter().enumerate() {
                 if let Ok(mut s) = p.lock() {
@@ -156,7 +207,7 @@ impl PdfCraftApp {
                 };
                 let r = pdfcraft_engine::actions::run_on(&action, &name, Arc::new(bytes), javascript, |_, _| {}).and_then(|r| {
                     // The notes name the file written (numbered when the name was taken).
-                    let written = write_result(&dir, &name, &r.bytes)
+                    let written = write_result(&dir, &name, &r.bytes, &reserved)
                         .map_err(|e| e.to_string())?
                         .file_name()
                         .map_or_else(|| name.clone(), |n| n.to_string_lossy().into_owned());
