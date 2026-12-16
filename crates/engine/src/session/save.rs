@@ -207,6 +207,7 @@ impl Session {
                 editor.saved_keys = keys;
                 editor.unsaved_file = false;
                 editor.no_revert_base = false;
+                editor.trim_history_to_budget(super::MAX_UNDO_EXTRA_BYTES);
                 fast_incremental = clean_incremental;
             }
         }
