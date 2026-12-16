@@ -416,10 +416,11 @@ impl Session {
         self.write_new(&out)
     }
 
-    /// Copy `pages` into a standalone PDF without pruning shared resources (so annotation
-    /// appearances referencing a page's `/Resources` stay intact), aborting before rewriting if
-    /// the copied streams or resulting PDF exceed `max_bytes`. Used by the UI page clipboard to
-    /// avoid pinning a large source PDF in RAM.
+    /// Copy `pages` into a standalone in-memory PDF without pruning shared resources (so
+    /// annotation appearances referencing a page's `/Resources` stay intact) and without
+    /// stripping typed password field values (since this buffer is never written to disk; saves
+    /// still strip them via `writable`), aborting before rewriting if copied streams or the
+    /// resulting PDF exceed `max_bytes`.
     pub fn copy_pages_subset(&self, id: DocId, pages: &[usize], max_bytes: usize) -> Result<Arc<Vec<u8>>, EditError> {
         let src = self.cos(id)?;
         if src.permissions().is_some_and(|p| !p.extract_pages()) {
@@ -429,14 +430,19 @@ impl Session {
             return Err(EditError::Write("copied page subset exceeds byte budget".into()));
         }
         // Called from UI copy actions outside the command `catch_unwind` guard (AGENTS.md §4).
-        let bytes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let out = pdfcraft_organize::extract_pages_lossless_bounded(src, pages, Some(max_bytes))?;
-            self.write_new(&out)
+        let bytes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Arc<Vec<u8>>, EditError> {
+            let out = pdfcraft_organize::extract_pages_for_clipboard(src, pages, max_bytes)?;
+            let opts = SaveOptions { mod_date: self.now().map(pdfcraft_cos::pdf_date), ..SaveOptions::default() };
+            let bytes = Arc::new(write_full(&out, &opts).map_err(|e| EditError::Write(e.to_string()))?);
+            if bytes.len() > max_bytes {
+                return Err(EditError::Write("copied page subset exceeds byte budget".into()));
+            }
+            let expected = pdfcraft_organize::page_count(&out)?;
+            pdfcraft_cos::Document::open(bytes.clone()).map_err(|e| EditError::Reopen(e.to_string()))?;
+            pdfcraft_render::check_pages(bytes.clone(), None, expected).map_err(|e| EditError::Reopen(e.to_string()))?;
+            Ok(bytes)
         }))
         .map_err(|_| EditError::Write("copying pages aborted unexpectedly".into()))??;
-        if bytes.len() > max_bytes {
-            return Err(EditError::Write("copied page subset exceeds byte budget".into()));
-        }
         Ok(bytes)
     }
 

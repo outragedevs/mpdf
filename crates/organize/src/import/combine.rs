@@ -5,13 +5,24 @@ use super::{
 
 /// A new document containing copies of `pages` from `src` without pruning shared resource
 /// dictionaries, so annotation appearances that reference a page's `/Resources` keep every
-/// XObject intact (used by page-clipboard copy).
+/// XObject intact.
 pub fn extract_pages_lossless(src: &Document, pages: &[usize]) -> Result<Document, OrganizeError> {
-    extract_pages_lossless_bounded(src, pages, None)
+    extract_pages_lossless_inner(src, pages, true, None)
 }
 
-/// [`extract_pages_lossless`] aborting early if total copied stream bytes exceed `max_stream_bytes`.
-pub fn extract_pages_lossless_bounded(src: &Document, pages: &[usize], max_stream_bytes: Option<usize>) -> Result<Document, OrganizeError> {
+/// [`extract_pages_lossless`] for the in-memory page clipboard: omits document-level metadata
+/// (`Info`, PDF/X output intents / ICC profiles) that pasting does not read, and aborts before
+/// copying if total copied stream bytes exceed `max_stream_bytes`.
+pub fn extract_pages_for_clipboard(src: &Document, pages: &[usize], max_stream_bytes: usize) -> Result<Document, OrganizeError> {
+    extract_pages_lossless_inner(src, pages, false, Some(max_stream_bytes))
+}
+
+fn extract_pages_lossless_inner(
+    src: &Document,
+    pages: &[usize],
+    carry_metadata: bool,
+    max_stream_bytes: Option<usize>,
+) -> Result<Document, OrganizeError> {
     let mut out = Document::new_empty();
     let mut labels = Vec::new();
     let mut has_labels = false;
@@ -33,13 +44,15 @@ pub fn extract_pages_lossless_bounded(src: &Document, pages: &[usize], max_strea
             crate::outline::relink_and_recount(&mut out, root, &top)?;
         }
     }
-    for key in crate::INFO_KEYS {
-        if let Some(v) = crate::info(src, key) {
-            crate::set_info(&mut out, key, &v)?;
+    if carry_metadata {
+        for key in crate::INFO_KEYS {
+            if let Some(v) = crate::info(src, key) {
+                crate::set_info(&mut out, key, &v)?;
+            }
         }
+        // After the title: the XMP packet repeats it.
+        crate::pdfx::carry(&mut out, Some(src), &crate::pdfx::PrintStandard::of(src), imported.objects)?;
     }
-    // After the title: the XMP packet repeats it.
-    crate::pdfx::carry(&mut out, Some(src), &crate::pdfx::PrintStandard::of(src), imported.objects)?;
     Ok(out)
 }
 

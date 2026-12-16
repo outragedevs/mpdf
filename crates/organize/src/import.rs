@@ -38,7 +38,7 @@ mod named_tests;
 use carry::{Mark, source_outline, write_outline_level};
 pub use combine::{
     CombineOutcome, Combiner, Run, SplitBy, combine, combine_grouped, combine_grouped_with, combine_selected, combine_selected_with, combine_with,
-    extract_pages, extract_pages_lossless, extract_pages_lossless_bounded, split, split_ranges,
+    extract_pages, extract_pages_for_clipboard, extract_pages_lossless, split, split_ranges,
 };
 pub(crate) use copy::{Copier, copy_object};
 use copy::{MAX_COPY_DEPTH, SKIP_ON_PAGE};
