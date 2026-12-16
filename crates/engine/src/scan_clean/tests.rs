@@ -747,3 +747,13 @@ fn deskew_leaves_straight_blank_ocr_shared_striped_and_masked_images_untouched()
         assert!(report.skipped.first().is_some_and(|k| k.reason.contains(expected_word)), "{mask_key}: {report:?}");
     }
 }
+
+#[test]
+fn scan_clean_enforces_memory_budget_without_mutating_document() {
+    let raw = raw_scan_pdf(&format!("/Width {W} /Height {H} /ColorSpace /DeviceGray /BitsPerComponent 8"), &scan_pixels(1));
+    let (s, id) = open(raw);
+    let job = s.scan_clean_job(id, &[], ScanCleanSettings::at(70)).unwrap();
+    let err = job.run_with_limit(&mut |_, _| true, 16).err().expect("expected memory limit error");
+    assert!(matches!(err, EditError::ScanCleanMemoryLimit { limit_mib: 1, page: 1 }), "got {err:?}");
+    assert!(s.get(id).unwrap().can_undo().is_none(), "document stays untouched after hitting memory limit");
+}

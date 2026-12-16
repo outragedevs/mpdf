@@ -167,16 +167,30 @@ pub fn encode_samples(old: &Stream, samples: &Samples, quality: u8) -> Option<St
             return None;
         }
         d.set(b"BitsPerComponent".to_vec(), Object::Int(1));
-        return Some(Stream::flate(d, &pack_bits(data, w, h, *inverted)?));
+        let packed = pack_bits(data, w, h, *inverted)?;
+        let stream = flate_stream(d, &packed);
+        drop(packed);
+        return Some(stream);
     }
     d.set(b"BitsPerComponent".to_vec(), Object::Int(8));
     if *as_jpeg {
-        let bytes = jpeg(data, n, w, h, quality)?;
+        let mut bytes = jpeg(data, n, w, h, quality)?;
+        bytes.shrink_to_fit();
         d.set(b"Filter".to_vec(), Object::name("DCTDecode"));
         Some(Stream::from_raw(d, bytes))
     } else {
-        Some(Stream::flate(d, data))
+        Some(flate_stream(d, data))
     }
+}
+
+/// Compress `data` with Flate and shrink the output buffer in place before wrapping it in
+/// `Stream` so `encode_flate`'s ~50% input pre-allocation is released without a second copy.
+fn flate_stream(mut dict: pdfcraft_cos::Dict, data: &[u8]) -> Stream {
+    dict.set(b"Filter".to_vec(), Object::name("FlateDecode"));
+    dict.remove(b"DecodeParms");
+    let mut raw = pdfcraft_filters::encode_flate(data);
+    raw.shrink_to_fit();
+    Stream::from_raw(dict, raw)
 }
 
 #[cfg(test)]

@@ -35,6 +35,9 @@ const QUALITY: u8 = 90;
 const PART_OF_SCAN: f64 = 0.1;
 /// Why a scan drawn through grouped Form artwork stays as it is.
 const IN_FORM: &str = "it is drawn inside grouped artwork (a form XObject), which can't be cleaned up yet";
+/// Cumulative cap on encoded cleaned image streams held in memory during one scan-clean job
+/// (256 MiB), preventing multi-hundred-page scan jobs from exhausting RAM on shared RDS hosts.
+const MAX_SCAN_CLEAN_BYTES: usize = 256 << 20;
 
 /// How scanned pages are cleaned up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -291,23 +294,38 @@ impl ScanCleanJob {
     /// `false` stops with [`EditError::Cancelled`]. A panic is returned as an error, so a worker
     /// thread always reports back.
     pub fn run(self, mut progress: impl FnMut(usize, usize) -> bool) -> Result<ScanCleaned, EditError> {
-        guard(move || self.work(&mut progress)).map_err(|m| EditError::Invalid(format!("cleaning up the scans failed unexpectedly ({m})")))?
+        self.run_with_limit(&mut progress, MAX_SCAN_CLEAN_BYTES)
     }
 
-    fn work(self, progress: &mut dyn FnMut(usize, usize) -> bool) -> Result<ScanCleaned, EditError> {
+    fn run_with_limit(self, progress: &mut dyn FnMut(usize, usize) -> bool, max_output_bytes: usize) -> Result<ScanCleaned, EditError> {
+        guard(move || self.work_with_limit(progress, max_output_bytes))
+            .map_err(|m| EditError::Invalid(format!("cleaning up the scans failed unexpectedly ({m})")))?
+    }
+
+    fn work_with_limit(self, progress: &mut dyn FnMut(usize, usize) -> bool, max_output_bytes: usize) -> Result<ScanCleaned, EditError> {
         let ScanCleanJob { cos, targets, settings, generation, mut report } = self;
         let total = targets.len();
         let mut images = Vec::new();
         let mut changed_pages: Vec<usize> = Vec::new();
+        let mut accumulated_bytes: usize = 0;
+        let limit_mib = (max_output_bytes >> 20).max(1);
         // One decoding allowance for the whole run, sized by the file.
         let mut budget = pdfcraft_cos::ImageBudget::new(&cos);
         for (done, target) in targets.into_iter().enumerate() {
             if !progress(done, total) {
                 return Err(EditError::Cancelled);
             }
+            let first_page = target.pages.first().copied().unwrap_or(0);
             let mut skip = |reason: String| report.skipped.push(SkippedImage { pages: target.pages.clone(), name: target.name.clone(), reason });
             match clean_image(&cos, target.object, target.deskew_block, settings, &mut budget) {
                 Ok(Some(stream)) => {
+                    let next = accumulated_bytes.checked_add(stream.raw.len());
+                    if next.is_none_or(|n| n > max_output_bytes) {
+                        return Err(EditError::ScanCleanMemoryLimit { limit_mib, page: first_page.saturating_add(1) });
+                    }
+                    if let Some(n) = next {
+                        accumulated_bytes = n;
+                    }
                     images.push((target.object, stream));
                     changed_pages.extend(target.pages.iter().copied());
                 }
@@ -430,16 +448,23 @@ fn clean_image(
             return Err(reason.into());
         }
     }
-    let samples = optimize::decode_samples(cos, s, budget).map_err(|e| e.to_string())?;
-    let mut cleaned = if samples.bilevel {
+    let optimize::Samples { width, height, components, data: orig_data, jpeg, bilevel, inverted } =
+        optimize::decode_samples(cos, s, budget).map_err(|e| e.to_string())?;
+    // Move `orig_data` directly when no pixel-cleaning pass runs (avoiding a full-page clone on
+    // deskew-only runs), and release `orig_data` as soon as `clean_samples` finishes so deskew
+    // never holds three full-resolution page buffers simultaneously.
+    let (mut cleaned, mut changed) = if bilevel {
         if !settings.despeckle && !settings.deskew {
             return Err("it is black and white, which only Despeckle or Straighten changes, and both are off".into());
         }
         if settings.despeckle {
-            clean_samples(&samples.data, 1, samples.width, samples.height, CleanUp { level: 0, edge_shadows: false, despeckle: true })
-                .ok_or("its samples don't match its size")?
+            let out = clean_samples(&orig_data, 1, width, height, CleanUp { level: 0, edge_shadows: false, despeckle: true })
+                .ok_or("its samples don't match its size")?;
+            let diff = out != orig_data;
+            drop(orig_data);
+            (out, diff)
         } else {
-            samples.data.clone()
+            (orig_data, false)
         }
     } else {
         if !settings.changes_something() {
@@ -447,22 +472,30 @@ fn clean_image(
         }
         if settings.level > 0 || settings.edge_shadows || settings.despeckle {
             let how = CleanUp { level: settings.level, edge_shadows: settings.edge_shadows, despeckle: settings.despeckle };
-            clean_samples(&samples.data, samples.components, samples.width, samples.height, how).ok_or("its samples don't match its size")?
+            let out = clean_samples(&orig_data, components, width, height, how).ok_or("its samples don't match its size")?;
+            let diff = out != orig_data;
+            drop(orig_data);
+            (out, diff)
         } else {
-            samples.data.clone()
+            (orig_data, false)
         }
     };
     if settings.deskew {
-        match deskew::deskew_samples(&cleaned, samples.components, samples.width, samples.height, samples.bilevel) {
-            deskew::DeskewOutcome::Straightened { data, .. } => cleaned = data,
+        match deskew::deskew_samples(&cleaned, components, width, height, bilevel) {
+            deskew::DeskewOutcome::Straightened { data, .. } => {
+                if !changed {
+                    changed = data != cleaned;
+                }
+                cleaned = data;
+            }
             deskew::DeskewOutcome::AlreadyStraight => {}
             deskew::DeskewOutcome::TooSmall => {
-                if settings.is_deskew_only() || cleaned == samples.data {
+                if settings.is_deskew_only() || !changed {
                     return Err("it is too small to measure skew reliably".into());
                 }
             }
             deskew::DeskewOutcome::NoConfidentSkew => {
-                if settings.is_deskew_only() || cleaned == samples.data {
+                if settings.is_deskew_only() || !changed {
                     return Err("no reliable skew angle could be measured".into());
                 }
             }
@@ -472,12 +505,15 @@ fn clean_image(
             deskew::DeskewOutcome::WouldClipEdges => {
                 return Err("straightening it would clip content near the edges".into());
             }
+            deskew::DeskewOutcome::OutOfMemory => {
+                return Err("not enough memory to straighten this image".into());
+            }
         }
     }
-    if cleaned == samples.data {
+    if !changed {
         return Ok(None);
     }
-    let cleaned = optimize::Samples { data: cleaned, ..samples };
+    let cleaned = optimize::Samples { width, height, components, data: cleaned, jpeg, bilevel, inverted };
     optimize::encode_samples(s, &cleaned, QUALITY).map(Some).ok_or_else(|| "it could not be written back".into())
 }
 

@@ -1322,6 +1322,10 @@ pub(crate) fn edit_error_text(error: &pdfcraft_engine::EditError) -> String {
             tl!("Print as image exceeded the {limit} MiB memory limit on page {page}. Choose a lower DPI or a smaller page range."),
             &[("limit", &limit_mib.to_string()), ("page", &page.to_string())],
         ),
+        pdfcraft_engine::EditError::ScanCleanMemoryLimit { limit_mib, page } => i18n::fmt(
+            tl!("Enhancing scans exceeded the {limit} MiB memory limit on page {page}. Choose a smaller page range."),
+            &[("limit", &limit_mib.to_string()), ("page", &page.to_string())],
+        ),
         other => other.to_string(),
     }
 }
