@@ -272,9 +272,14 @@ impl PdfCraftApp {
                 });
             }
             Err(e) => {
-                if deskew_only && matches!(e, EditError::ScanCleanMemoryLimit { .. }) {
+                if deskew_only
+                    && matches!(e, EditError::ScanCleanMemoryLimit { .. })
+                    && self.dialog.is_none()
+                    && self.active_ids().is_some_and(|(_, active)| active == doc)
+                {
                     // One-click Straighten runs on the whole document; open the Enhance dialog
-                    // pre-filled for deskew-only with a page range so the user can retry cleanly.
+                    // pre-filled for deskew-only with a page range so the user can retry cleanly
+                    // (only when this document is still active and no other dialog is open).
                     self.scan_clean_draft.settings = ScanCleanSettings::deskew_only();
                     self.scan_clean_draft.pages = OcrPages::Range;
                     self.dialog = Some(crate::Dialog::EnhanceScan);
