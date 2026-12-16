@@ -252,6 +252,9 @@ pub struct PageClip {
     pub name: String,
     pub bytes: std::sync::Arc<Vec<u8>>,
     pub pages: Vec<usize>,
+    /// True when `bytes` is a standalone PDF containing only `pages` in order, so pasting inserts
+    /// all of `bytes` instead of indexing into the full source document.
+    pub extracted: bool,
 }
 
 /// One page of a whole-document copy: its text as read for display, to read, or not to try

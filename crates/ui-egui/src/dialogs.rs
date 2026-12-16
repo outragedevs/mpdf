@@ -2189,6 +2189,14 @@ fn finish_close(app: &mut PdfCraftApp, dialog: Dialog, modal_closed: bool, req: 
             // Nothing of a file check the dialog left behind is checked or said later.
             app.marks_draft.forget_check();
         }
+        if dialog == Dialog::ReplacePages {
+            app.replace_draft = None;
+        }
+        if dialog == Dialog::Signature {
+            app.signature_draft = Default::default();
+            app.signature_photo = None;
+            app.signature_preview = None;
+        }
     } else {
         app.dialog = Some(req.next.unwrap_or(dialog));
     }
@@ -2201,6 +2209,8 @@ fn finish_close(app: &mut PdfCraftApp, dialog: Dialog, modal_closed: bool, req: 
     }
     if req.alt_now {
         app.save_alt_text();
+    } else if dialog == Dialog::AltText && app.dialog != Some(Dialog::AltText) {
+        app.alt_draft = Default::default();
     }
     // After the dialog has gone: Save and Rename may ask about a file changed on disk.
     if req.rename_now {
@@ -2210,6 +2220,8 @@ fn finish_close(app: &mut PdfCraftApp, dialog: Dialog, modal_closed: bool, req: 
     }
     if req.stamp_now {
         app.save_custom_stamp();
+    } else if dialog == Dialog::CreateStamp && app.dialog != Some(Dialog::CreateStamp) {
+        app.stamp_draft = Default::default();
     }
     if req.images_now {
         app.finish_image_import();
@@ -2365,5 +2377,64 @@ mod password_draft_tests {
             assert!(sign.password.is_empty());
             assert_eq!(sign.new_id, crate::sign_ui::NewIdDraft::default());
         }
+    }
+
+    #[test]
+    fn closing_dialogs_and_tabs_releases_large_retained_buffers() {
+        let mut app = PdfCraftApp::new();
+        let pdf = pdfcraft_engine::Session::new().create_blank(200.0, 200.0, 4).unwrap().to_vec();
+        app.open_bytes("big.pdf", None, pdf).unwrap();
+        let id = app.active_ids().unwrap().1;
+        // Copy 1 page from a 20-page PDF: clipboard stores the extracted subset (strictly smaller
+        // than the whole document) and pasting inserts the copied page.
+        let big_pdf = pdfcraft_engine::Session::new().create_blank(200.0, 200.0, 20).unwrap().to_vec();
+        app.open_bytes("twenty.pdf", None, big_pdf.clone()).unwrap();
+        let (big_idx, big_id) = app.active_ids().unwrap();
+        app.views[big_idx].select_pages(&[2]);
+        app.copy_pages(false);
+        let clip = app.page_clipboard.as_ref().expect("page clipboard set");
+        assert!(clip.extracted, "single-page copy extracts a subset instead of pinning the whole PDF");
+        assert_eq!(clip.pages, vec![2]);
+        assert!(clip.bytes.len() < big_pdf.len(), "extracted clip {} should be smaller than {}", clip.bytes.len(), big_pdf.len());
+        let before = app.session.get(big_id).unwrap().info.pages.len();
+        app.paste_pages();
+        assert_eq!(app.session.get(big_id).unwrap().info.pages.len(), before + 1);
+
+        // Snapshot tied to `id` is cleared when `id`'s last tab closes.
+        app.last_snapshot = Some((2, 2, pdfcraft_render::Pixels::from(vec![0u32; 4])));
+        app.last_snapshot_of = Some((id, 0, [0.0, 0.0, 10.0, 10.0]));
+        let idx = app.views.iter().position(|v| v.id == id).unwrap();
+        app.close_tab(idx);
+        assert!(app.last_snapshot.is_none());
+        assert!(app.last_snapshot_of.is_none());
+
+        // Closing ReplacePages / CreateStamp / AltText / Signature releases their drafts.
+        app.replace_draft = Some(crate::files::ReplaceDraft {
+            name: "r.pdf".into(),
+            bytes: std::sync::Arc::new(vec![1; 64]),
+            src_pages: 1,
+            from: 1,
+            to: 1,
+            src_from: 1,
+            pages: vec![0],
+            range_edited: false,
+            target: None,
+        });
+        finish_close(&mut app, Dialog::ReplacePages, true, &mut Pending::default());
+        assert!(app.replace_draft.is_none());
+
+        app.stamp_draft.data = std::sync::Arc::new(vec![2; 64]);
+        finish_close(&mut app, Dialog::CreateStamp, true, &mut Pending::default());
+        assert!(app.stamp_draft.data.is_empty());
+
+        app.alt_draft.texts = vec!["hello".into()];
+        finish_close(&mut app, Dialog::AltText, true, &mut Pending::default());
+        assert!(app.alt_draft.texts.is_empty());
+
+        app.signature_draft.text = "Alice".into();
+        finish_close(&mut app, Dialog::Signature, true, &mut Pending::default());
+        assert!(app.signature_draft.text.is_empty());
+        assert!(app.signature_photo.is_none());
+        assert!(app.signature_preview.is_none());
     }
 }

@@ -1543,6 +1543,11 @@ impl PdfCraftApp {
             }
             self.placed_signatures.remove(&id);
             self.redactions.remove(&id);
+            self.a11y_skipped.retain(|(doc, _)| *doc != id);
+            if self.last_snapshot_of.is_some_and(|(doc, ..)| doc == id) {
+                self.last_snapshot = None;
+                self.last_snapshot_of = None;
+            }
             self.forget_recovery(id);
             self.session.close(id);
         }

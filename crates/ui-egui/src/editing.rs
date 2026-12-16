@@ -771,7 +771,20 @@ impl PdfCraftApp {
             self.notify_tr("A document needs at least one page: copy instead");
             return;
         }
-        self.page_clipboard = Some(crate::PageClip { from: id, name: doc.name.clone(), bytes: doc.bytes.clone(), pages: pages.clone() });
+        // Extract only the copied subset so copying 1–2 pages from a large PDF does not pin the
+        // entire source document in RAM after the tab is edited or closed. Fall back to the full
+        // bytes when copying all pages, when the document is encrypted, or if extraction fails or
+        // does not shrink the buffer.
+        let (clip_bytes, extracted) = if !doc.info.encrypted
+            && pages.len() < n
+            && let Ok(sub) = self.session.extract(id, &pages)
+            && sub.len() < doc.bytes.len()
+        {
+            (sub, true)
+        } else {
+            (doc.bytes.clone(), false)
+        };
+        self.page_clipboard = Some(crate::PageClip { from: id, name: doc.name.clone(), bytes: clip_bytes, pages: pages.clone(), extracted });
         if cut {
             self.apply_edit(Edit::DeletePages { pages: pages.clone() });
         }
@@ -799,7 +812,7 @@ impl PdfCraftApp {
         if self.apply_edit(Edit::InsertPagesFrom {
             name: clip.name.clone(),
             bytes: clip.bytes.clone(),
-            pages: Some(clip.pages.clone()),
+            pages: (!clip.extracted).then(|| clip.pages.clone()),
             at,
             field_conflicts,
         }) {

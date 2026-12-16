@@ -32,6 +32,30 @@ pub enum TemplateError {
     Picture(String, SignatureImageError),
 }
 
+/// Backing bytes for a [`TemplatePicture`]: either a static slice compiled into `.rdata` (shared
+/// across OS processes with zero private heap at startup) or an owned buffer (tests/runtime).
+#[derive(Clone, Debug, PartialEq)]
+pub enum TemplateBytes {
+    Static(&'static [u8]),
+    Owned(Arc<Vec<u8>>),
+}
+
+impl TemplateBytes {
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Static(s) => s,
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+
+    pub fn to_arc(&self) -> Arc<Vec<u8>> {
+        match self {
+            Self::Static(s) => Arc::new(s.to_vec()),
+            Self::Owned(v) => Arc::clone(v),
+        }
+    }
+}
+
 /// One template picture: the name shown for it and its file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TemplatePicture {
@@ -39,12 +63,16 @@ pub struct TemplatePicture {
     pub name: String,
     /// The file name, kept as the picture's name in the document.
     pub file: String,
-    pub bytes: Arc<Vec<u8>>,
+    pub bytes: TemplateBytes,
 }
 
 impl TemplatePicture {
     pub fn new(name: &str, file: &str, bytes: Vec<u8>) -> Self {
-        Self { name: name.to_string(), file: file.to_string(), bytes: Arc::new(bytes) }
+        Self { name: name.to_string(), file: file.to_string(), bytes: TemplateBytes::Owned(Arc::new(bytes)) }
+    }
+
+    pub fn from_static(name: &str, file: &str, bytes: &'static [u8]) -> Self {
+        Self { name: name.to_string(), file: file.to_string(), bytes: TemplateBytes::Static(bytes) }
     }
 }
 
@@ -58,8 +86,8 @@ pub struct Templates {
 impl Templates {
     /// The pictures compiled into this build (none without `PDFCRAFT_TEMPLATES_DIR`).
     pub fn embedded() -> Self {
-        let own = |t: &pdfcraft_templates::Template| TemplatePicture::new(t.name, t.file, t.bytes.to_vec());
-        Self { cover: pdfcraft_templates::COVER.as_ref().map(own), stamps: pdfcraft_templates::STAMPS.iter().map(own).collect() }
+        let borrow = |t: &pdfcraft_templates::Template| TemplatePicture::from_static(t.name, t.file, t.bytes);
+        Self { cover: pdfcraft_templates::COVER.as_ref().map(borrow), stamps: pdfcraft_templates::STAMPS.iter().map(borrow).collect() }
     }
 
     /// The names of the stamps, in list order.
@@ -75,7 +103,7 @@ impl Templates {
             pages: vec![page],
             settings: Background { color: [1.0; 3], opacity: 1.0, scale: 1.0, replace_backdrop: true, stretch: true, source: None },
             replace: true,
-            file: Some(MarkFile { name: cover.file.clone(), bytes: cover.bytes.clone(), page: 0 }),
+            file: Some(MarkFile { name: cover.file.clone(), bytes: cover.bytes.to_arc(), page: 0 }),
         })
     }
 
@@ -85,7 +113,7 @@ impl Templates {
             return Err(TemplateError::NoStamps);
         }
         let found = self.stamps.iter().find(|s| s.name == name).ok_or_else(|| TemplateError::NotFound(name.to_string()))?;
-        StampPicture::prepare(&found.file, &found.bytes)
+        StampPicture::prepare(&found.file, found.bytes.as_slice())
     }
 }
 
@@ -237,5 +265,14 @@ mod tests {
             let (pw, ph) = (if page.0 > 0.0 { page.0 } else { 1.0 }, if page.1.is_finite() && page.1 > 0.0 { page.1 } else { 1.0 });
             assert!(r[2] <= pw + 1e-9 && r[3] <= ph + 1e-9, "{r:?}");
         }
+    }
+
+    #[test]
+    fn static_template_stays_zero_copy_until_needed() {
+        static DATA: &[u8] = &[1, 2, 3, 4];
+        let pic = TemplatePicture::from_static("cover", "cover.png", DATA);
+        assert!(matches!(pic.bytes, TemplateBytes::Static(s) if std::ptr::eq(s.as_ptr(), DATA.as_ptr())));
+        assert_eq!(pic.bytes.as_slice(), DATA);
+        assert_eq!(pic.bytes.to_arc().as_slice(), DATA);
     }
 }
