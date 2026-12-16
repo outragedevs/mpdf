@@ -26,9 +26,10 @@ param(
   # craft-fonts faces. Without CRAFT_FONTS_DIR this assertion is required: package.ps1 cannot
   # otherwise know whether the binaries need the fonts' OFL notices.
   [switch] $BuiltWithoutCraftFonts,
-  # Explicitly package a test/CI build without private office templates (PDFCRAFT_TEMPLATES_DIR).
-  # Without this switch, package.ps1 requires PDFCRAFT_TEMPLATES_DIR so a production build cannot
-  # accidentally ship without the office cover sheet and stamp buttons.
+  # Build-only (cannot be combined with -SkipBuild): explicitly build a test/CI package without
+  # private office templates (PDFCRAFT_TEMPLATES_DIR). Without this switch, package.ps1 requires
+  # PDFCRAFT_TEMPLATES_DIR during cargo build so a production build cannot accidentally ship
+  # without the office cover sheet and stamp buttons.
   [switch] $WithoutTemplates
 )
 $ErrorActionPreference = 'Stop'
@@ -43,12 +44,17 @@ if ($BuiltWithoutCraftFonts -and $env:CRAFT_FONTS_DIR) {
 if ($SkipBuild -and -not $env:CRAFT_FONTS_DIR -and -not $BuiltWithoutCraftFonts) {
   throw 'package.ps1 -SkipBuild needs CRAFT_FONTS_DIR to stage the OFL notices of embedded craft-fonts, or -BuiltWithoutCraftFonts when the binaries were built without it.'
 }
-$TemplatesDir = if ($env:PDFCRAFT_TEMPLATES_DIR) { $env:PDFCRAFT_TEMPLATES_DIR.Trim() } else { '' }
-if ($WithoutTemplates -and $TemplatesDir) {
-  throw '-WithoutTemplates cannot be combined with PDFCRAFT_TEMPLATES_DIR.'
+if ($WithoutTemplates -and $SkipBuild) {
+  throw '-WithoutTemplates controls cargo build and cannot be combined with -SkipBuild.'
 }
-if (-not $WithoutTemplates -and -not $TemplatesDir) {
-  throw 'package.ps1 requires PDFCRAFT_TEMPLATES_DIR so release packages embed the office templates, or pass -WithoutTemplates for a test/CI build without them.'
+if (-not $SkipBuild) {
+  $TemplatesDir = if ($env:PDFCRAFT_TEMPLATES_DIR) { $env:PDFCRAFT_TEMPLATES_DIR.Trim() } else { '' }
+  if ($WithoutTemplates -and $TemplatesDir) {
+    throw '-WithoutTemplates cannot be combined with PDFCRAFT_TEMPLATES_DIR.'
+  }
+  if (-not $WithoutTemplates -and -not $TemplatesDir) {
+    throw 'package.ps1 requires PDFCRAFT_TEMPLATES_DIR so release packages embed the office templates, or pass -WithoutTemplates for a test/CI build without them.'
+  }
 }
 
 function Invoke-Native([string] $What, [scriptblock] $Block) {
@@ -88,13 +94,22 @@ if (-not $SkipBuild) {
   # Static CRT: no VC++ redistributable needed. Scoped to the target so host build scripts and
   # proc-macros are unaffected.
   $flagVar = 'CARGO_TARGET_' + ($Target.ToUpper() -replace '-', '_') + '_RUSTFLAGS'
-  [Environment]::SetEnvironmentVariable($flagVar, '-C target-feature=+crt-static')
-  # Fail the build (rather than warn) if the icon/VERSIONINFO can't be embedded.
-  $env:PDFCRAFT_REQUIRE_WINRES = '1'
-  if (-not $WithoutTemplates) {
-    $env:PDFCRAFT_TEMPLATES_REQUIRED = '1'
+  $prevFlag = [Environment]::GetEnvironmentVariable($flagVar)
+  $prevWinres = $env:PDFCRAFT_REQUIRE_WINRES
+  $prevTemplatesReq = $env:PDFCRAFT_TEMPLATES_REQUIRED
+  try {
+    [Environment]::SetEnvironmentVariable($flagVar, '-C target-feature=+crt-static')
+    # Fail the build (rather than warn) if the icon/VERSIONINFO can't be embedded.
+    $env:PDFCRAFT_REQUIRE_WINRES = '1'
+    $env:PDFCRAFT_TEMPLATES_REQUIRED = if ($WithoutTemplates) { '0' } else { '1' }
+    Invoke-Native "cargo build ($Target)" { cargo build --release --locked -p pdfcraft -p pdfcraft-cli --target $Target }
+  } finally {
+    [Environment]::SetEnvironmentVariable($flagVar, $prevFlag)
+    [Environment]::SetEnvironmentVariable('PDFCRAFT_REQUIRE_WINRES', $prevWinres)
+    [Environment]::SetEnvironmentVariable('PDFCRAFT_TEMPLATES_REQUIRED', $prevTemplatesReq)
   }
-  Invoke-Native "cargo build ($Target)" { cargo build --release --locked -p pdfcraft -p pdfcraft-cli --target $Target }
+} else {
+  Write-Output 'Skipping cargo build: packaging pre-built binaries as-is (verify PDFCRAFT_TEMPLATES_DIR was set as intended at build time).'
 }
 
 $Bin = Join-Path $TargetDir "$Target\release"
