@@ -3544,6 +3544,8 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
         app.organize_zoom = view.grid_zoom();
         return;
     }
+    // Organize Pages queues its own sharp cell textures; leaving the grid drops them immediately.
+    view.grid_pages.clear();
 
     let avail = ui.available_rect_before_wrap();
     view.viewport_w = avail.width();

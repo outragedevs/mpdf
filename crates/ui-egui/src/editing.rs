@@ -771,7 +771,25 @@ impl PdfCraftApp {
             self.notify_tr("A document needs at least one page: copy instead");
             return;
         }
-        self.page_clipboard = Some(crate::PageClip { from: id, name: doc.name.clone(), bytes: doc.bytes.clone(), pages: pages.clone() });
+        // Extract only the copied subset so copying a few pages from a large PDF does not pin the
+        // entire source document in RAM after the tab is edited or closed. Bound the work by both
+        // page count (at most half the document and at most 16 pages) and copied bytes (at most
+        // 16 MiB and strictly smaller than the source PDF) before rewriting so large selections
+        // or single huge scanned pages stay fast on the UI thread, and use the lossless path so
+        // annotation appearances sharing a page's `/Resources` keep all of their XObjects.
+        const MAX_CLIPBOARD_EXTRACT_PAGES: usize = 16;
+        const MAX_CLIPBOARD_EXTRACT_BYTES: usize = 16 * 1024 * 1024;
+        let max_bytes = doc.bytes.len().saturating_sub(1).min(MAX_CLIPBOARD_EXTRACT_BYTES);
+        let (clip_bytes, extracted) = if !doc.info.encrypted
+            && pages.len() <= MAX_CLIPBOARD_EXTRACT_PAGES
+            && pages.len().saturating_mul(2) <= n
+            && let Ok(sub) = self.session.copy_pages_subset(id, &pages, max_bytes)
+        {
+            (sub, true)
+        } else {
+            (doc.bytes.clone(), false)
+        };
+        self.page_clipboard = Some(crate::PageClip { from: id, name: doc.name.clone(), bytes: clip_bytes, pages: pages.clone(), extracted });
         if cut {
             self.apply_edit(Edit::DeletePages { pages: pages.clone() });
         }
@@ -799,7 +817,7 @@ impl PdfCraftApp {
         if self.apply_edit(Edit::InsertPagesFrom {
             name: clip.name.clone(),
             bytes: clip.bytes.clone(),
-            pages: Some(clip.pages.clone()),
+            pages: (!clip.extracted).then(|| clip.pages.clone()),
             at,
             field_conflicts,
         }) {

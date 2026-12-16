@@ -86,9 +86,10 @@ use super::storage::FileStore;
 const WINDOW_KEY: &str = "window";
 const MEMORY_KEY: &str = "egui";
 
-/// The longest side of a texture egui may ask for. Nothing here limits it; this is what Direct3D
-/// offers, so pages are cut into tiles the same way as on a GPU.
-const MAX_TEXTURE_SIDE: usize = 16384;
+/// The longest side of a texture egui may ask for. Matches `TILE_THRESHOLD` (4096) in `ui-egui`,
+/// so page tiling is unchanged while keeping egui's font atlas width at 4096 px instead of 16384 px
+/// (4× less RAM for both the epaint atlas and the software composer's copy).
+const MAX_TEXTURE_SIDE: usize = 4096;
 
 /// Host hook run once the software runner's winit window exists, before the app is created.
 pub(crate) type WindowCreatedCallback<'a> = Box<dyn FnOnce(&Arc<Window>) + 'a>;

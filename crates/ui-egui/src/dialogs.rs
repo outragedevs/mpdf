@@ -2189,6 +2189,14 @@ fn finish_close(app: &mut PdfCraftApp, dialog: Dialog, modal_closed: bool, req: 
             // Nothing of a file check the dialog left behind is checked or said later.
             app.marks_draft.forget_check();
         }
+        if dialog == Dialog::ReplacePages {
+            app.replace_draft = None;
+        }
+        if dialog == Dialog::Signature {
+            app.signature_draft = Default::default();
+            app.signature_photo = None;
+            app.signature_preview = None;
+        }
     } else {
         app.dialog = Some(req.next.unwrap_or(dialog));
     }
@@ -2201,6 +2209,8 @@ fn finish_close(app: &mut PdfCraftApp, dialog: Dialog, modal_closed: bool, req: 
     }
     if req.alt_now {
         app.save_alt_text();
+    } else if dialog == Dialog::AltText && app.dialog != Some(Dialog::AltText) {
+        app.alt_draft = Default::default();
     }
     // After the dialog has gone: Save and Rename may ask about a file changed on disk.
     if req.rename_now {
@@ -2210,6 +2220,8 @@ fn finish_close(app: &mut PdfCraftApp, dialog: Dialog, modal_closed: bool, req: 
     }
     if req.stamp_now {
         app.save_custom_stamp();
+    } else if dialog == Dialog::CreateStamp && app.dialog != Some(Dialog::CreateStamp) {
+        app.stamp_draft = Default::default();
     }
     if req.images_now {
         app.finish_image_import();
@@ -2365,5 +2377,142 @@ mod password_draft_tests {
             assert!(sign.password.is_empty());
             assert_eq!(sign.new_id, crate::sign_ui::NewIdDraft::default());
         }
+    }
+
+    #[test]
+    fn closing_dialogs_and_tabs_releases_large_retained_buffers() {
+        let mut app = PdfCraftApp::new();
+        let pdf = pdfcraft_engine::Session::new().create_blank(200.0, 200.0, 4).unwrap().to_vec();
+        app.open_bytes("big.pdf", None, pdf).unwrap();
+        let id = app.active_ids().unwrap().1;
+        // Copy 1 page from a 20-page PDF: clipboard stores the extracted subset (strictly smaller
+        // than the whole document) and pasting inserts the copied page.
+        let big_pdf = pdfcraft_engine::Session::new().create_blank(200.0, 200.0, 20).unwrap().to_vec();
+        app.open_bytes("twenty.pdf", None, big_pdf.clone()).unwrap();
+        let (big_idx, big_id) = app.active_ids().unwrap();
+        app.views[big_idx].select_pages(&[2]);
+        app.copy_pages(false);
+        let clip = app.page_clipboard.as_ref().expect("page clipboard set");
+        assert!(clip.extracted, "single-page copy extracts a subset instead of pinning the whole PDF");
+        assert_eq!(clip.pages, vec![2]);
+        assert!(clip.bytes.len() < big_pdf.len(), "extracted clip {} should be smaller than {}", clip.bytes.len(), big_pdf.len());
+        let before = app.session.get(big_id).unwrap().info.pages.len();
+        app.paste_pages();
+        assert_eq!(app.session.get(big_id).unwrap().info.pages.len(), before + 1);
+
+        // Copying more than half of the pages skips subset extraction to avoid rewriting most of
+        // the document on the UI thread.
+        let many: Vec<usize> = (0..12).collect();
+        app.views[big_idx].select_pages(&many);
+        app.copy_pages(false);
+        assert!(!app.page_clipboard.as_ref().expect("clip").extracted);
+
+        // Lossless clipboard extraction preserves an XObject in a page's `/Resources` that is
+        // referenced only by an annotation appearance sharing that resource dictionary.
+        let shared_res_pdf = {
+            let mut d = pdfcraft_cos::Document::new_empty();
+            let mut seal = pdfcraft_cos::Dict::new();
+            seal.set(b"Type".to_vec(), pdfcraft_cos::Object::Name(b"XObject".to_vec()));
+            seal.set(b"Subtype".to_vec(), pdfcraft_cos::Object::Name(b"Form".to_vec()));
+            seal.set(b"BBox".to_vec(), pdfcraft_cos::Object::Array(vec![0.into(), 0.into(), 20.into(), 20.into()]));
+            let seal_ref = d.add(pdfcraft_cos::Object::Stream(pdfcraft_cos::Stream::from_raw(seal, b"0 0 20 20 re f".to_vec())));
+            let mut xobjs = pdfcraft_cos::Dict::new();
+            xobjs.set(b"Seal".to_vec(), pdfcraft_cos::Object::Ref(seal_ref));
+            let mut res = pdfcraft_cos::Dict::new();
+            res.set(b"XObject".to_vec(), pdfcraft_cos::Object::Dict(xobjs));
+            let res_ref = d.add(pdfcraft_cos::Object::Dict(res));
+            let mut ap_dict = pdfcraft_cos::Dict::new();
+            ap_dict.set(b"Type".to_vec(), pdfcraft_cos::Object::Name(b"XObject".to_vec()));
+            ap_dict.set(b"Subtype".to_vec(), pdfcraft_cos::Object::Name(b"Form".to_vec()));
+            ap_dict.set(b"BBox".to_vec(), pdfcraft_cos::Object::Array(vec![0.into(), 0.into(), 20.into(), 20.into()]));
+            ap_dict.set(b"Resources".to_vec(), pdfcraft_cos::Object::Ref(res_ref));
+            let ap_ref = d.add(pdfcraft_cos::Object::Stream(pdfcraft_cos::Stream::from_raw(ap_dict, b"/Seal Do".to_vec())));
+            let mut ap = pdfcraft_cos::Dict::new();
+            ap.set(b"N".to_vec(), pdfcraft_cos::Object::Ref(ap_ref));
+            let mut annot = pdfcraft_cos::Dict::new();
+            annot.set(b"Type".to_vec(), pdfcraft_cos::Object::Name(b"Annot".to_vec()));
+            annot.set(b"Subtype".to_vec(), pdfcraft_cos::Object::Name(b"Stamp".to_vec()));
+            annot.set(b"Rect".to_vec(), pdfcraft_cos::Object::Array(vec![0.into(), 0.into(), 20.into(), 20.into()]));
+            annot.set(b"AP".to_vec(), pdfcraft_cos::Object::Dict(ap));
+            let annot_ref = d.add(pdfcraft_cos::Object::Dict(annot));
+            let root = d.root().unwrap();
+            let pages_ref = d.get(root).as_dict().unwrap().get(b"Pages").and_then(pdfcraft_cos::Object::as_ref).unwrap();
+            let mut kids = Vec::new();
+            for page_i in 0..4 {
+                let mut page = pdfcraft_cos::Dict::new();
+                page.set(b"Type".to_vec(), pdfcraft_cos::Object::Name(b"Page".to_vec()));
+                page.set(b"Parent".to_vec(), pdfcraft_cos::Object::Ref(pages_ref));
+                page.set(b"MediaBox".to_vec(), pdfcraft_cos::Object::Array(vec![0.into(), 0.into(), 200.into(), 200.into()]));
+                if page_i == 0 {
+                    page.set(b"Resources".to_vec(), pdfcraft_cos::Object::Ref(res_ref));
+                    page.set(b"Annots".to_vec(), pdfcraft_cos::Object::Array(vec![pdfcraft_cos::Object::Ref(annot_ref)]));
+                } else {
+                    let filler = d.add(pdfcraft_cos::Object::Stream(pdfcraft_cos::Stream::from_raw(pdfcraft_cos::Dict::new(), vec![b' '; 4096])));
+                    page.set(b"Contents".to_vec(), pdfcraft_cos::Object::Ref(filler));
+                }
+                kids.push(pdfcraft_cos::Object::Ref(d.add(pdfcraft_cos::Object::Dict(page))));
+            }
+            d.update_dict(pages_ref, |pd| {
+                pd.set(b"Kids".to_vec(), pdfcraft_cos::Object::Array(kids));
+                pd.set(b"Count".to_vec(), 4i64);
+            })
+            .unwrap();
+            pdfcraft_cos::write_full(&d, &pdfcraft_cos::SaveOptions::default()).unwrap()
+        };
+        app.open_bytes("stamp.pdf", None, shared_res_pdf).unwrap();
+        let (s_idx, s_id) = app.active_ids().unwrap();
+        app.views[s_idx].select_pages(&[0]);
+        app.copy_pages(false);
+        let clip = app.page_clipboard.as_ref().expect("stamp clip");
+        assert!(clip.extracted, "single page extracted from padded 4-page doc");
+        app.paste_pages();
+        let pasted_doc = pdfcraft_cos::Document::open(app.session.get(s_id).unwrap().bytes.clone()).unwrap();
+        let pasted_root = pasted_doc.root().unwrap();
+        let pasted_pages_ref = pasted_doc.get(pasted_root).as_dict().unwrap().get(b"Pages").and_then(pdfcraft_cos::Object::as_ref).unwrap();
+        let pasted_kids = pasted_doc.get(pasted_pages_ref);
+        let pasted_page = pasted_kids.as_dict().unwrap().get(b"Kids").and_then(pdfcraft_cos::Object::as_array).unwrap()[1].as_ref().unwrap();
+        let pasted_page_obj = pasted_doc.get(pasted_page);
+        let pasted_res = pasted_doc.resolve(pasted_page_obj.as_dict().unwrap().get(b"Resources").unwrap());
+        let pasted_xobjs = pasted_doc.resolve(pasted_res.as_dict().unwrap().get(b"XObject").unwrap());
+        assert!(pasted_xobjs.as_dict().unwrap().get(b"Seal").is_some(), "stamp appearance XObject must be preserved after clipboard copy+paste");
+        // Byte budget aborts subset extraction early before rewriting oversized pages.
+        assert!(app.session.copy_pages_subset(s_id, &[2], 64).is_err(), "page with 4 KiB stream must respect 64-byte budget");
+
+        // Snapshot tied to `id` is cleared when `id`'s last tab closes.
+        app.last_snapshot = Some((2, 2, pdfcraft_render::Pixels::from(vec![0u32; 4])));
+        app.last_snapshot_of = Some((id, 0, [0.0, 0.0, 10.0, 10.0]));
+        let idx = app.views.iter().position(|v| v.id == id).unwrap();
+        app.close_tab(idx);
+        assert!(app.last_snapshot.is_none());
+        assert!(app.last_snapshot_of.is_none());
+
+        // Closing ReplacePages / CreateStamp / AltText / Signature releases their drafts.
+        app.replace_draft = Some(crate::files::ReplaceDraft {
+            name: "r.pdf".into(),
+            bytes: std::sync::Arc::new(vec![1; 64]),
+            src_pages: 1,
+            from: 1,
+            to: 1,
+            src_from: 1,
+            pages: vec![0],
+            range_edited: false,
+            target: None,
+        });
+        finish_close(&mut app, Dialog::ReplacePages, true, &mut Pending::default());
+        assert!(app.replace_draft.is_none());
+
+        app.stamp_draft.data = std::sync::Arc::new(vec![2; 64]);
+        finish_close(&mut app, Dialog::CreateStamp, true, &mut Pending::default());
+        assert!(app.stamp_draft.data.is_empty());
+
+        app.alt_draft.texts = vec!["hello".into()];
+        finish_close(&mut app, Dialog::AltText, true, &mut Pending::default());
+        assert!(app.alt_draft.texts.is_empty());
+
+        app.signature_draft.text = "Alice".into();
+        finish_close(&mut app, Dialog::Signature, true, &mut Pending::default());
+        assert!(app.signature_draft.text.is_empty());
+        assert!(app.signature_photo.is_none());
+        assert!(app.signature_preview.is_none());
     }
 }

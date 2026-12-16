@@ -327,6 +327,9 @@ impl Composer {
     /// whatever `draw` does, also when it draws nothing: egui checks that none is dropped unseen.
     pub(crate) fn take_in<R>(&mut self, delta: &mut TexturesDelta, draw: impl FnOnce(&mut Self) -> R) -> R {
         self.set_textures(delta);
+        // Drop uploaded `ColorImage` buffers before rasterization and GdiFlush so the raw upload
+        // copy and the packed ARGB texture do not coexist across the entire frame.
+        delta.set.clear();
         let result = draw(self);
         for id in &delta.free {
             self.textures.remove(id);
