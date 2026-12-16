@@ -196,8 +196,9 @@ impl Automation {
             settings.region = self.ocr_region(a, id, pages[0], &settings)?;
         }
         // Honest up front: the engines are built (and named if they cannot be) before anything
-        // is read or written.
-        pdfcraft_engine::ocr::recognizers().map_err(failed)?;
+        // is read or written. Keep the handle alive across `recognize_text` so disk-loaded models
+        // are not unloaded and immediately reloaded within the same tool call.
+        let _recognizers = pdfcraft_engine::ocr::recognizers().map_err(failed)?;
         let (found, out) = self.session.with_own_js_output(id, |s| s.recognize_text(id, &pages, settings)).map_err(failed)?;
         let warnings = out.errors;
         let words = found.iter().map(|p| p.words.len()).sum::<usize>();

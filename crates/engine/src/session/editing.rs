@@ -1,7 +1,7 @@
 #[cfg(test)]
 use super::check_refresh_panic;
 use super::{
-    Arc, DocId, Document, Edit, EditCtx, EditError, Label, MAX_UNDO, ObjectKind, OnceLock, RenderPool, SaveOptions, Scope, Session,
+    Arc, DocId, Document, Edit, EditCtx, EditError, Label, MAX_UNDO_EXTRA_BYTES, ObjectKind, OnceLock, RenderPool, SaveOptions, Scope, Session,
     XFA_REMOVED_PREFIX, XFA_SCRIPTS_OFF, carry_verdict_marks, check_permission, comment_list, display_bytes, display_config, guard, info_fields,
     inspect, js, keys_after, note_warnings, render_threads, run_edit, scan_colours, scope_of, shown_under_redactions, signatures_of, sync_xfa_state,
     undrawn_notices, uses_scripts, write_incremental, xfa, xfa_sync_datasets,
@@ -455,13 +455,11 @@ impl Session {
     /// script callbacks discarded.
     fn record_edit(doc: &mut Document, next: pdfcraft_cos::Document, edit: &Edit, label: Label, scope: Scope, cx: &EditCtx) -> Result<(), EditError> {
         let Some(editor) = doc.editor.as_mut() else { return Err(EditError::ReadOnly(String::new())) };
+        let previous_streams = editor.current_streams();
         let previous = std::mem::replace(&mut editor.cos, next);
         let keys = keys_after(edit).unwrap_or_else(|| editor.keys.clone());
         let previous_keys = std::mem::replace(&mut editor.keys, keys);
-        editor.undo.push((label, previous, previous_keys, scope, doc.numbering.now.clone()));
-        if editor.undo.len() > MAX_UNDO {
-            editor.undo.remove(0);
-        }
+        editor.undo.push((label, previous, previous_keys, scope, doc.numbering.now.clone(), previous_streams));
         editor.redo.clear();
         Self::adopt_keys(doc);
         let refreshed = guard(|| if scope == Scope::Content { Self::refresh_content(doc, Some(edit)) } else { Self::refresh_scoped(doc, scope) })
@@ -470,8 +468,9 @@ impl Session {
             discard_edit_callbacks(cx);
             // Roll back: the edit produced something we cannot display.
             if let Some(ed) = doc.editor.as_mut()
-                && let Some((_, prev, keys, _, ids)) = ed.undo.pop()
+                && let Some((_, prev, keys, _, ids, streams)) = ed.undo.pop()
             {
+                ed.live_streams = Some((prev.read_state(), streams));
                 ed.cos = prev;
                 doc.numbering.now = ids;
                 ed.keys = keys;
@@ -481,6 +480,9 @@ impl Session {
                 Self::show_released(doc);
             }
             return Err(e);
+        }
+        if let Some(ed) = doc.editor.as_mut() {
+            ed.trim_history_to_budget(MAX_UNDO_EXTRA_BYTES);
         }
         doc.dirty = true;
         if let Ok(mut runtime) = doc.js_runtime.lock() {
@@ -494,23 +496,26 @@ impl Session {
     pub fn undo(&mut self, id: DocId) -> Result<Label, EditError> {
         let doc = self.doc_mut(id)?;
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToUndo)?;
-        let (label, prev, keys, scope, ids) = editor.undo.pop().ok_or(EditError::NothingToUndo)?;
+        let current_streams = editor.current_streams();
+        let (label, prev, keys, scope, ids, prev_streams) = editor.undo.pop().ok_or(EditError::NothingToUndo)?;
         let renumbered = !doc.numbering.now.same_numbering(&ids);
+        editor.live_streams = Some((prev.read_state(), prev_streams.clone()));
         let current = std::mem::replace(&mut editor.cos, prev);
         let current_ids = doc.numbering.stepped(&editor.cos, ids);
         let current_keys = std::mem::replace(&mut editor.keys, keys);
-        editor.redo.push((label.clone(), current, current_keys, scope, current_ids));
+        editor.redo.push((label.clone(), current, current_keys, scope, current_ids, current_streams));
         Self::adopt_keys(doc);
         Self::restored_renumbered(doc, renumbered);
         let refreshed = guard(|| Self::refresh_restored(doc, scope)).unwrap_or_else(|m| Err(EditError::Reopen(m)));
         if let Err(e) = refreshed {
             if let Some(ed) = doc.editor.as_mut()
-                && let Some((label, current, current_keys, scope, ids)) = ed.redo.pop()
+                && let Some((label, current, current_keys, scope, ids, cur_streams)) = ed.redo.pop()
             {
+                ed.live_streams = Some((current.read_state(), cur_streams));
                 let prev = std::mem::replace(&mut ed.cos, current);
                 let keys = std::mem::replace(&mut ed.keys, current_keys);
                 let ids = std::mem::replace(&mut doc.numbering.now, ids);
-                ed.undo.push((label, prev, keys, scope, ids));
+                ed.undo.push((label, prev, keys, scope, ids, prev_streams));
             }
             Self::adopt_keys(doc);
             if !matches!(guard(|| Self::refresh(doc)), Ok(Ok(()))) {
@@ -525,6 +530,9 @@ impl Session {
         {
             sync_script_history(doc, previous, &editor.cos);
         }
+        if let Some(ed) = doc.editor.as_mut() {
+            ed.trim_history_to_budget(MAX_UNDO_EXTRA_BYTES);
+        }
         // The change whose exit ran is undone (or redone without its scripts): skip no exit.
         doc.xfa_exited.clear();
         doc.generation += 1;
@@ -535,23 +543,26 @@ impl Session {
     pub fn redo(&mut self, id: DocId) -> Result<Label, EditError> {
         let doc = self.doc_mut(id)?;
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToRedo)?;
-        let (label, next, keys, scope, ids) = editor.redo.pop().ok_or(EditError::NothingToRedo)?;
+        let current_streams = editor.current_streams();
+        let (label, next, keys, scope, ids, next_streams) = editor.redo.pop().ok_or(EditError::NothingToRedo)?;
         let renumbered = !doc.numbering.now.same_numbering(&ids);
+        editor.live_streams = Some((next.read_state(), next_streams.clone()));
         let current = std::mem::replace(&mut editor.cos, next);
         let current_ids = doc.numbering.stepped(&editor.cos, ids);
         let current_keys = std::mem::replace(&mut editor.keys, keys);
-        editor.undo.push((label.clone(), current, current_keys, scope, current_ids));
+        editor.undo.push((label.clone(), current, current_keys, scope, current_ids, current_streams));
         Self::adopt_keys(doc);
         Self::restored_renumbered(doc, renumbered);
         let refreshed = guard(|| Self::refresh_restored(doc, scope)).unwrap_or_else(|m| Err(EditError::Reopen(m)));
         if let Err(e) = refreshed {
             if let Some(ed) = doc.editor.as_mut()
-                && let Some((label, current, current_keys, scope, ids)) = ed.undo.pop()
+                && let Some((label, current, current_keys, scope, ids, cur_streams)) = ed.undo.pop()
             {
+                ed.live_streams = Some((current.read_state(), cur_streams));
                 let next = std::mem::replace(&mut ed.cos, current);
                 let keys = std::mem::replace(&mut ed.keys, current_keys);
                 let ids = std::mem::replace(&mut doc.numbering.now, ids);
-                ed.redo.push((label, next, keys, scope, ids));
+                ed.redo.push((label, next, keys, scope, ids, next_streams));
             }
             Self::adopt_keys(doc);
             if !matches!(guard(|| Self::refresh(doc)), Ok(Ok(()))) {
@@ -565,6 +576,9 @@ impl Session {
             && let Some((_, previous, ..)) = editor.undo.last()
         {
             sync_script_history(doc, previous, &editor.cos);
+        }
+        if let Some(ed) = doc.editor.as_mut() {
+            ed.trim_history_to_budget(MAX_UNDO_EXTRA_BYTES);
         }
         // The change whose exit ran is undone (or redone without its scripts): skip no exit.
         doc.xfa_exited.clear();

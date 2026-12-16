@@ -207,6 +207,7 @@ impl Session {
                 editor.saved_keys = keys;
                 editor.unsaved_file = false;
                 editor.no_revert_base = false;
+                editor.trim_history_to_budget(super::MAX_UNDO_EXTRA_BYTES);
                 fast_incremental = clean_incremental;
             }
         }
@@ -302,6 +303,7 @@ impl Session {
         editor.keys = keys;
         editor.undo.clear();
         editor.redo.clear();
+        editor.live_streams = None;
         Self::adopt_keys(doc);
         Self::sync_dirty(doc);
         // The changes whose exits ran are gone with the rest: skip no exit.

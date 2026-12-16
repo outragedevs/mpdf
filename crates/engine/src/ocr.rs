@@ -7,7 +7,7 @@
 //! while the document is still the one that was read — [`Session::apply_ocr_checked`] refuses a
 //! stale result with a named reason instead of writing into a changed document.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use pdfcraft_render::text::TextFilter;
@@ -137,24 +137,55 @@ pub struct Recognizers {
     pub primary: Arc<dyn Recognizer>,
 }
 
+#[derive(Default)]
 struct EngineCache {
-    ocrs: Option<Arc<dyn Recognizer>>,
+    /// Explicitly installed engine (e.g. web model download or tests via [`install`]): kept strong.
+    installed: Option<Arc<dyn Recognizer>>,
+    /// Disk-loaded ocrs engine: shared across concurrent jobs while running, and dropped once the
+    /// last active job finishes so idle windows do not pin ~20 MiB of ONNX weights for the whole
+    /// session.
+    loaded: Option<Weak<dyn Recognizer>>,
+}
+
+impl EngineCache {
+    fn get_loaded(&self) -> Option<Arc<dyn Recognizer>> {
+        self.installed.clone().or_else(|| self.loaded.as_ref().and_then(Weak::upgrade))
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.installed.is_some() || self.loaded.as_ref().is_some_and(|w| w.strong_count() > 0)
+    }
+
+    fn set_installed(&mut self, recognizer: Arc<dyn Recognizer>) {
+        self.installed = Some(recognizer);
+    }
+
+    fn store_disk(&mut self, recognizer: Arc<dyn Recognizer>) -> Arc<dyn Recognizer> {
+        if let Some(existing) = self.get_loaded() {
+            return existing;
+        }
+        self.loaded = Some(Arc::downgrade(&recognizer));
+        recognizer
+    }
 }
 
 /// The engines built so far (see [`recognizers`] and [`install`]).
 static ENGINES: Mutex<Option<EngineCache>> = Mutex::new(None);
+/// Serializes disk model loading so concurrent OCR starts do not parse duplicate ONNX weights in
+/// parallel, while leaving `ENGINES` unlocked for fast availability checks.
+static LOAD_LOCK: Mutex<()> = Mutex::new(());
 
 /// Share an ocrs recogniser loaded some other way than from the model files [`Models::find`]
 /// looks for, such as with [`Ocr::from_bytes`]. From then on [`recognizers`] hands it out and the engine counts as available.
 pub fn install(ocr: Ocr) -> Arc<dyn Recognizer> {
     let ocrs: Arc<dyn Recognizer> = Arc::new(pdfcraft_ocr::OcrsRecognizer::from_ocr(ocr));
-    ENGINES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| EngineCache { ocrs: None }).ocrs = Some(ocrs.clone());
+    ENGINES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(EngineCache::default).set_installed(ocrs.clone());
     ocrs
 }
 
 /// Whether an ocrs recogniser has been loaded (from the model files, or by [`install`]).
 fn ocrs_loaded() -> bool {
-    ENGINES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|c| c.ocrs.is_some())
+    ENGINES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(EngineCache::is_loaded)
 }
 
 /// How long a negative probe (models not there) is remembered: models installed while the app
@@ -196,15 +227,22 @@ pub fn engines_status() -> Vec<EngineStatus> {
     vec![EngineStatus { id: "ocrs", available: ocrs, why_not: (!ocrs).then(models_missing) }]
 }
 
-/// The engine a job reads with: built once and then handed out.
+/// The engine a job reads with: reused while another job holds it (or installed via [`install`]),
+/// and loaded from disk on demand so idle sessions do not retain the ONNX weights in RAM.
 pub fn recognizers() -> Result<Recognizers, String> {
-    let mut slot = ENGINES.lock().unwrap_or_else(|e| e.into_inner());
-    let cache = slot.get_or_insert_with(|| EngineCache { ocrs: None });
-    if cache.ocrs.is_none() {
-        // Cheap to re-attempt while the models are missing; expensive work is cached forever.
-        cache.ocrs = pdfcraft_ocr::OcrsRecognizer::find().ok().map(|r| Arc::new(r) as Arc<dyn Recognizer>);
+    if let Some(primary) = ENGINES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(EngineCache::get_loaded) {
+        return Ok(Recognizers { primary });
     }
-    Ok(Recognizers { primary: cache.ocrs.clone().ok_or_else(models_missing)? })
+    // Serialize cold disk loads so two concurrent OCR starts share one model instance instead of
+    // parsing two 20 MiB copies in parallel, while keeping `ENGINES` free for status checks.
+    let _loading = LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(primary) = ENGINES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(EngineCache::get_loaded) {
+        return Ok(Recognizers { primary });
+    }
+    let loaded: Arc<dyn Recognizer> = Arc::new(pdfcraft_ocr::OcrsRecognizer::find().map_err(|_| models_missing())?);
+    let mut slot = ENGINES.lock().unwrap_or_else(|e| e.into_inner());
+    let primary = slot.get_or_insert_with(EngineCache::default).store_disk(loaded);
+    Ok(Recognizers { primary })
 }
 
 /// Why the ocrs engine cannot run, in the end-user wording the UI catalogs translate (the
@@ -222,7 +260,7 @@ pub fn available() -> bool {
 /// UI thread every frame, so the answer is cached ([`NEGATIVE_TTL`] while the models are
 /// missing).
 pub fn engine_unavailable_reason() -> Option<String> {
-    (!models_installed_cached()).then(models_missing)
+    (!ocrs_loaded() && !models_installed_cached()).then(models_missing)
 }
 
 /// What a started job expects of the document when its result is applied: the same open
@@ -1504,5 +1542,46 @@ mod tests {
         }
         let errors = row[want.len()];
         assert!(errors * 100 <= want.len(), "{errors} word errors in {} words:\n{read}", want.len());
+    }
+
+    #[test]
+    fn engine_cache_unloads_disk_recognizer_when_jobs_finish_and_keeps_installed() {
+        let mut cache = EngineCache::default();
+        assert!(!cache.is_loaded());
+        assert!(cache.get_loaded().is_none());
+
+        // First active job loads from disk; a concurrent second job reuses the same Arc.
+        let first: Arc<dyn Recognizer> = Arc::new(Fake::new());
+        let handle1 = cache.store_disk(first);
+        assert!(cache.is_loaded());
+        let handle2 = cache.get_loaded().expect("concurrent job reuses active disk recognizer");
+        assert!(Arc::ptr_eq(&handle1, &handle2));
+        // Racing store_disk while already loaded returns the existing instance.
+        let racer: Arc<dyn Recognizer> = Arc::new(Fake::new());
+        let handle3 = cache.store_disk(racer);
+        assert!(Arc::ptr_eq(&handle1, &handle3));
+
+        // Dropping all active handles lets the weak reference expire so model RAM is freed.
+        drop(handle1);
+        drop(handle2);
+        drop(handle3);
+        assert!(!cache.is_loaded(), "disk-loaded recognizer must unload once active jobs drop");
+        assert!(cache.get_loaded().is_none());
+
+        // A later job can reload cleanly.
+        let reloaded: Arc<dyn Recognizer> = Arc::new(Fake::new());
+        let handle4 = cache.store_disk(reloaded);
+        assert!(cache.is_loaded());
+        drop(handle4);
+        assert!(!cache.is_loaded());
+
+        // Explicitly installed recognizers (via `ocr::install`) stay strongly retained.
+        let installed: Arc<dyn Recognizer> = Arc::new(Fake::new());
+        cache.set_installed(installed.clone());
+        assert!(cache.is_loaded());
+        let fetched = cache.get_loaded().expect("installed recognizer stays cached");
+        assert!(Arc::ptr_eq(&installed, &fetched));
+        drop(fetched);
+        assert!(cache.is_loaded(), "installed recognizer stays strong after job finishes");
     }
 }

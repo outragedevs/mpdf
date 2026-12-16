@@ -1,11 +1,18 @@
 //! Undo/redo: the editing state of a document, its snapshots and their labels.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::{AppearanceCache, Edit, EditError, Shape};
 
 /// Undo/redo depth. Snapshots share unchanged data, so this is memory-cheap.
 pub(crate) const MAX_UNDO: usize = 100;
+
+/// Upper bound on extra bytes retained by undo/redo snapshots beyond the live document's own
+/// backing buffer and overlay (`MAX_UNDO` still caps total steps). Bounds RAM across repeated
+/// `Ctrl+S` saves (each creating a new backing `Arc<Vec<u8>>`) and heavy stream-replacing edits
+/// such as `EnhanceScan`, while always keeping at least the most recent undo step.
+pub(crate) const MAX_UNDO_EXTRA_BYTES: usize = 128 * 1024 * 1024;
 
 /// The passwords that go with one state of a document (protection can change them).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -117,9 +124,14 @@ pub(crate) fn scope_of(edit: &Edit) -> Scope {
     }
 }
 
-/// One undo/redo step: its label, the document state, its passwords, what it changed, and which
-/// pages its object numbers mean.
-pub(crate) type Snapshot = (Label, pdfcraft_cos::Document, Keys, Scope, crate::page_record::PageIds);
+/// Deduplicated `(ptr, len)` list of heap-allocated overlay streams (not borrowing the document's
+/// backing file buffer) cached once per snapshot so `trim_history_to_budget` never rescans older
+/// snapshots' modified objects.
+pub(crate) type OverlayStreams = Arc<Vec<(usize, usize)>>;
+
+/// One undo/redo step: its label, the document state, its passwords, what it changed, which
+/// pages its object numbers mean, and its cached unborrowed overlay streams.
+pub(crate) type Snapshot = (Label, pdfcraft_cos::Document, Keys, Scope, crate::page_record::PageIds, OverlayStreams);
 
 /// Editing state of a document (absent when the document cannot be edited yet, e.g. encrypted).
 #[derive(Clone)]
@@ -151,6 +163,8 @@ pub(crate) struct Editor {
     pub(crate) field_appearances: pdfcraft_forms::FieldAppearanceCache,
     /// The text blocks last computed for one page, reused while the document is unchanged.
     pub(crate) text_blocks: TextBlocksCache,
+    /// Cached unborrowed overlay streams for `self.cos` at its current `ReadState`.
+    pub(crate) live_streams: Option<(pdfcraft_cos::ReadState, OverlayStreams)>,
 }
 
 /// One page's text blocks ([`pdfcraft_edit::text_blocks`]) and the document state they were read
@@ -186,6 +200,157 @@ impl Editor {
         }
         Ok(blocks)
     }
+
+    /// Cached unborrowed overlay streams for `self.cos`, recomputed only when `self.cos`'s
+    /// `ReadState` changed since the last query.
+    pub(crate) fn current_streams(&mut self) -> OverlayStreams {
+        if let Some((state, streams)) = &self.live_streams
+            && state.matches(&self.cos)
+        {
+            return streams.clone();
+        }
+        let streams = collect_overlay_streams(&self.cos);
+        self.live_streams = Some((self.cos.read_state(), streams.clone()));
+        streams
+    }
+
+    /// Enforce [`MAX_UNDO`] and a byte budget (`max_extra_bytes`) on extra backing buffers and
+    /// unshared overlay streams pinned by `undo` and `redo` beyond `self.cos` and `self.saved`.
+    /// Always retains at least the most recent undo step (when `undo` is non-empty) so single-step
+    /// Undo never breaks even on PDFs larger than `max_extra_bytes`. Redo entries beyond the
+    /// budget (including a just-undone edit larger than `max_extra_bytes`) are dropped so undoing
+    /// a huge edit actually releases its memory.
+    pub(crate) fn trim_history_to_budget(&mut self, max_extra_bytes: usize) {
+        if self.undo.len() > MAX_UNDO {
+            let excess = self.undo.len() - MAX_UNDO;
+            self.undo.drain(..excess);
+        }
+        let live_streams = self.current_streams();
+        let (mut seen_bases, mut seen_streams) = self.seed_live_buffers(&live_streams);
+        let mut used = 0usize;
+        for i in (0..self.undo.len()).rev() {
+            let delta = snapshot_delta(&self.undo[i].1, &self.undo[i].5, &seen_bases, &seen_streams);
+            let next = used.saturating_add(delta.bytes);
+            let is_newest = i + 1 == self.undo.len();
+            // Never drop a zero-cost step (e.g. light edits sharing the mandatory newest step's
+            // base): dropping it would free 0 bytes.
+            if !is_newest && delta.bytes > 0 && next > max_extra_bytes {
+                self.undo.drain(..=i);
+                break;
+            }
+            used = next;
+            delta.commit(&mut seen_bases, &mut seen_streams);
+        }
+        for i in (0..self.redo.len()).rev() {
+            let delta = snapshot_delta(&self.redo[i].1, &self.redo[i].5, &seen_bases, &seen_streams);
+            let next = used.saturating_add(delta.bytes);
+            if delta.bytes > 0 && next > max_extra_bytes {
+                self.redo.drain(..=i);
+                break;
+            }
+            used = next;
+            delta.commit(&mut seen_bases, &mut seen_streams);
+        }
+    }
+
+    /// Extra backing-file and overlay-stream bytes currently pinned by `undo` and `redo` beyond
+    /// the live document (`self.cos` and `self.saved`).
+    #[cfg(test)]
+    pub(crate) fn extra_history_bytes(&mut self) -> usize {
+        let live_streams = self.current_streams();
+        let (mut seen_bases, mut seen_streams) = self.seed_live_buffers(&live_streams);
+        let mut total = 0usize;
+        for snap in self.undo.iter().rev().chain(self.redo.iter().rev()) {
+            let delta = snapshot_delta(&snap.1, &snap.5, &seen_bases, &seen_streams);
+            total = total.saturating_add(delta.bytes);
+            delta.commit(&mut seen_bases, &mut seen_streams);
+        }
+        total
+    }
+
+    fn seed_live_buffers(&self, live_streams: &[(usize, usize)]) -> (HashSet<usize>, HashSet<(usize, usize)>) {
+        let mut seen_bases = HashSet::new();
+        seen_bases.insert(Arc::as_ptr(self.cos.bytes()) as usize);
+        seen_bases.insert(Arc::as_ptr(&self.saved) as usize);
+        let seen_streams: HashSet<(usize, usize)> = live_streams.iter().copied().collect();
+        (seen_bases, seen_streams)
+    }
+}
+
+/// Collect deduplicated `(ptr, len)` keys for heap-allocated streams in `cos`'s overlay that do
+/// not borrow from `cos.bytes()`.
+pub(crate) fn collect_overlay_streams(cos: &pdfcraft_cos::Document) -> OverlayStreams {
+    if !cos.is_modified() {
+        return Arc::new(Vec::new());
+    }
+    let base = cos.bytes();
+    let mut seen_objs = HashSet::new();
+    let mut seen_streams = HashSet::new();
+    let mut streams = Vec::new();
+    for num in cos.modified_objects() {
+        let obj = cos.get(pdfcraft_cos::ObjRef::new(num, cos.generation(num)));
+        if !seen_objs.insert(Arc::as_ptr(&obj) as usize) {
+            continue;
+        }
+        if let pdfcraft_cos::Object::Stream(s) = obj.as_ref()
+            && !borrows_base(s.raw.as_ptr(), s.raw.len(), base)
+        {
+            let key = (s.raw.as_ptr() as usize, s.raw.len());
+            if seen_streams.insert(key) {
+                streams.push(key);
+            }
+        }
+    }
+    Arc::new(streams)
+}
+
+struct SnapshotDelta {
+    bytes: usize,
+    new_base: Option<usize>,
+    new_streams: Vec<(usize, usize)>,
+}
+
+impl SnapshotDelta {
+    fn commit(self, seen_bases: &mut HashSet<usize>, seen_streams: &mut HashSet<(usize, usize)>) {
+        if let Some(b) = self.new_base {
+            seen_bases.insert(b);
+        }
+        seen_streams.extend(self.new_streams);
+    }
+}
+
+/// Whether `ptr..ptr+len` is a slice view into `base` (already counted via `seen_bases`).
+fn borrows_base(ptr: *const u8, len: usize, base: &[u8]) -> bool {
+    let start = base.as_ptr() as usize;
+    let end = start.saturating_add(base.len());
+    let p = ptr as usize;
+    p >= start && p.saturating_add(len) <= end
+}
+
+fn snapshot_delta(
+    cos: &pdfcraft_cos::Document,
+    streams: &[(usize, usize)],
+    seen_bases: &HashSet<usize>,
+    seen_streams: &HashSet<(usize, usize)>,
+) -> SnapshotDelta {
+    let mut bytes = 0usize;
+    let base_buf = cos.bytes();
+    let base_ptr = Arc::as_ptr(base_buf) as usize;
+    let new_base = if seen_bases.contains(&base_ptr) {
+        None
+    } else {
+        bytes = bytes.saturating_add(base_buf.len());
+        Some(base_ptr)
+    };
+    let mut new_streams = Vec::new();
+    for &(ptr, len) in streams {
+        let key = (ptr, len);
+        if !seen_streams.contains(&key) {
+            bytes = bytes.saturating_add(len);
+            new_streams.push(key);
+        }
+    }
+    SnapshotDelta { bytes, new_base, new_streams }
 }
 
 /// What an edit is called in the Edit menu and in the history ("Undo Rotate pages"), in two parts:
@@ -255,5 +420,112 @@ pub(crate) fn keys_after(edit: &Edit) -> Option<Keys> {
         Edit::RemoveProtection => Some(Keys::default()),
         Edit::Batch { edits, .. } => edits.iter().rev().find_map(keys_after),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn padded_pdf(pad_bytes: usize) -> Arc<Vec<u8>> {
+        let mut d = pdfcraft_cos::Document::new_empty();
+        let filler = d.add(pdfcraft_cos::Object::Stream(pdfcraft_cos::Stream::from_raw(pdfcraft_cos::Dict::new(), vec![b'A'; pad_bytes])));
+        let root = d.root().unwrap();
+        let pages_ref = d.get(root).as_dict().unwrap().get(b"Pages").and_then(pdfcraft_cos::Object::as_ref).unwrap();
+        let mut page = pdfcraft_cos::Dict::new();
+        page.set(b"Type".to_vec(), pdfcraft_cos::Object::Name(b"Page".to_vec()));
+        page.set(b"Parent".to_vec(), pdfcraft_cos::Object::Ref(pages_ref));
+        page.set(b"MediaBox".to_vec(), pdfcraft_cos::Object::Array(vec![0.into(), 0.into(), 200.into(), 200.into()]));
+        page.set(b"Contents".to_vec(), pdfcraft_cos::Object::Ref(filler));
+        let page_ref = d.add(pdfcraft_cos::Object::Dict(page));
+        d.update_dict(pages_ref, |pd| {
+            pd.set(b"Kids".to_vec(), pdfcraft_cos::Object::Array(vec![pdfcraft_cos::Object::Ref(page_ref)]));
+            pd.set(b"Count".to_vec(), 1i64);
+        })
+        .unwrap();
+        Arc::new(pdfcraft_cos::write_full(&d, &pdfcraft_cos::SaveOptions::default()).unwrap())
+    }
+
+    fn make_editor(bytes: Arc<Vec<u8>>) -> Editor {
+        let cos = pdfcraft_cos::Document::open(bytes.clone()).unwrap();
+        Editor {
+            cos,
+            saved: bytes,
+            saved_keys: Keys::default(),
+            unsaved_file: false,
+            no_revert_base: false,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            keys: Keys::default(),
+            appearances: AppearanceCache::default(),
+            field_appearances: pdfcraft_forms::FieldAppearanceCache::default(),
+            text_blocks: TextBlocksCache::default(),
+            live_streams: None,
+        }
+    }
+
+    fn snap(name: &'static str, cos: pdfcraft_cos::Document) -> Snapshot {
+        let streams = collect_overlay_streams(&cos);
+        (Label::of(name), cos, Keys::default(), Scope::Full, crate::page_record::PageIds::default(), streams)
+    }
+
+    #[test]
+    fn trim_history_bounds_distinct_saved_bases_and_keeps_at_least_one_undo() {
+        let base_bytes = padded_pdf(64 * 1024);
+        let one_len = base_bytes.len();
+        let mut editor = make_editor(padded_pdf(64 * 1024));
+        // Push 6 distinct saved revisions (~64 KiB each = ~384 KiB total).
+        for _ in 0..6 {
+            let b = padded_pdf(64 * 1024);
+            let cos = pdfcraft_cos::Document::open(b).unwrap();
+            editor.undo.push(snap("Save", cos));
+        }
+        // Budget fits 2 distinct bases (~128 KiB), dropping the oldest 4.
+        let budget = one_len * 2 + 1024;
+        editor.trim_history_to_budget(budget);
+        assert_eq!(editor.undo.len(), 2, "only the 2 newest saved bases fit within budget");
+        assert!(editor.extra_history_bytes() <= budget);
+
+        // Even when budget is smaller than a single revision, the newest undo step survives —
+        // and earlier zero-cost steps sharing that exact same base survive alongside it.
+        let shared_old = editor.undo[1].1.clone();
+        editor.undo.insert(1, snap("SameBase", shared_old));
+        editor.trim_history_to_budget(1024);
+        assert_eq!(editor.undo.len(), 2, "newest undo step plus zero-cost steps sharing its base survive");
+    }
+
+    #[test]
+    fn trim_history_counts_shared_base_once_and_evicts_heavy_overlay_streams() {
+        let base = padded_pdf(32 * 1024);
+        let mut editor = make_editor(base.clone());
+        // 15 light edits sharing the live base cost 0 extra bytes and all survive a tiny budget.
+        for _ in 0..15 {
+            let mut c = editor.cos.clone();
+            c.add(pdfcraft_cos::Object::Int(42));
+            editor.undo.push(snap("Light", c));
+        }
+        editor.trim_history_to_budget(4 * 1024);
+        assert_eq!(editor.undo.len(), 15, "shared-base light edits cost 0 extra bytes");
+        assert_eq!(editor.extra_history_bytes(), 0);
+
+        // Now add 5 heavy overlay streams (16 KiB each) on the same base.
+        editor.undo.clear();
+        for i in 0..5u8 {
+            let mut c = editor.cos.clone();
+            c.add(pdfcraft_cos::Object::Stream(pdfcraft_cos::Stream::from_raw(pdfcraft_cos::Dict::new(), vec![i; 16 * 1024])));
+            editor.undo.push(snap("Heavy", c));
+        }
+        // Budget of 36 KiB fits 2 heavy overlays (32 KiB) and drops the oldest 3.
+        editor.trim_history_to_budget(36 * 1024);
+        assert_eq!(editor.undo.len(), 2);
+        assert!(editor.extra_history_bytes() <= 36 * 1024);
+
+        // Redo sharing a base that was ONLY in a dropped undo snapshot is still counted properly.
+        let orphan_base = padded_pdf(20 * 1024);
+        let orphan_cos = pdfcraft_cos::Document::open(orphan_base).unwrap();
+        editor.undo.insert(0, snap("DroppedUndo", orphan_cos.clone()));
+        editor.redo.push(snap("RedoOnOrphan", orphan_cos));
+        editor.trim_history_to_budget(36 * 1024);
+        assert!(editor.extra_history_bytes() <= 36 * 1024, "redo referencing dropped undo base must not bypass budget");
     }
 }
