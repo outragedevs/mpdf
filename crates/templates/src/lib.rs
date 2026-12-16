@@ -134,4 +134,24 @@ mod tests {
             assert!(super::COVER.is_none() && super::STAMPS.is_empty());
         }
     }
+
+    /// `PDFCRAFT_TEMPLATES_REQUIRED=1` rejects a missing or blank `PDFCRAFT_TEMPLATES_DIR`.
+    #[test]
+    fn required_guard_rejects_missing_or_blank_dir() {
+        use super::embed::{is_required, resolve_build_input};
+        use std::ffi::{OsStr, OsString};
+
+        assert!(is_required(Some(OsStr::new("1"))));
+        assert!(is_required(Some(OsStr::new(" 1 "))));
+        assert!(!is_required(Some(OsStr::new("0"))));
+        assert!(!is_required(Some(OsStr::new(""))));
+        assert!(!is_required(None));
+
+        assert_eq!(resolve_build_input(None, None), Ok(None));
+        assert_eq!(resolve_build_input(Some(OsString::from("   ")), None), Ok(None));
+        assert_eq!(resolve_build_input(Some(OsString::from("templates")), Some(OsStr::new("1"))), Ok(Some(PathBuf::from("templates"))));
+        assert!(resolve_build_input(None, Some(OsStr::new("1"))).is_err());
+        assert!(resolve_build_input(Some(OsString::from("")), Some(OsStr::new("1"))).is_err());
+        assert!(resolve_build_input(Some(OsString::from("  ")), Some(OsStr::new("1"))).is_err());
+    }
 }

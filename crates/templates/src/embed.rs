@@ -14,11 +14,14 @@
 //! picture over its size limit or that does not decode whole, an unusable or repeated name, makes
 //! the build fail with a message.
 
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 /// The environment variable naming the folder.
 pub const OPTION: &str = "PDFCRAFT_TEMPLATES_DIR";
+/// When set to `1`, a missing or empty [`OPTION`] fails the build instead of embedding nothing.
+pub const REQUIRED_OPTION: &str = "PDFCRAFT_TEMPLATES_REQUIRED";
 /// What the crate holds when nothing is embedded.
 pub const EMPTY: &str = "pub static COVER: Option<Template> = None;\npub static STAMPS: &[Template] = &[];\n";
 /// The largest cover-sheet file embedded (a page-sized scan at print resolution is a few MiB).
@@ -202,4 +205,20 @@ pub fn generate(dir: &Path) -> Result<Generated, String> {
     }
     source.push_str("];\n");
     Ok(Generated { source, watch })
+}
+
+/// Whether `PDFCRAFT_TEMPLATES_REQUIRED` asks for a hard failure when [`OPTION`] is missing.
+pub fn is_required(value: Option<&OsStr>) -> bool {
+    value.and_then(OsStr::to_str).is_some_and(|v| v.trim() == "1")
+}
+
+/// Resolve the template folder from the environment, failing when `required` is set to `1` and
+/// `dir` is unset or blank.
+pub fn resolve_build_input(dir: Option<OsString>, required: Option<&OsStr>) -> Result<Option<PathBuf>, String> {
+    let dir = dir.filter(|v| !v.to_str().is_some_and(|s| s.trim().is_empty()));
+    match dir {
+        Some(path) => Ok(Some(PathBuf::from(path))),
+        None if is_required(required) => Err(format!("{REQUIRED_OPTION}=1 but {OPTION} is unset: a release build must embed the office templates")),
+        None => Ok(None),
+    }
 }

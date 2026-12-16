@@ -1,5 +1,5 @@
 //! The About window's credits: every contributor (GitHub login always; display and real names only
-//! with recorded consent) and the AI models that helped. The tables are baked into the binary by
+//! with recorded consent). The table is baked into the binary by
 //! build.rs from contributors/contributors.json; nothing is
 //! read at run time.
 
@@ -11,9 +11,6 @@ use crate::theme::Tokens;
 
 /// The About dialog is a modal that sizes to its content; the lists scroll inside this height.
 const LIST_HEIGHT: f32 = 380.0;
-
-/// English lookup keys for the model table, also checked by catalog coverage tests.
-pub const MODEL_COLUMNS: [&str; 6] = ["Company", "Model", "Version", "Commits", "% of all commits", "Lines +/−"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Contributor {
@@ -29,16 +26,6 @@ pub struct Contributor {
     /// ISO 8601 UTC; empty for someone credited only through a merged PR.
     pub first_commit: &'static str,
     pub last_commit: &'static str,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Model {
-    pub company: &'static str,
-    pub model: &'static str,
-    pub version: &'static str,
-    pub commits: u64,
-    pub lines_added: u64,
-    pub lines_deleted: u64,
 }
 
 include!(concat!(env!("OUT_DIR"), "/credits.rs"));
@@ -293,9 +280,6 @@ pub fn contributors_ui(ui: &mut egui::Ui) {
 /// How the contributor table's spare width is shared out: all of it to Name.
 const CONTRIBUTOR_GROW: [f32; 10] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
 
-/// How the model table's spare width is shared out: to Company and Model, the text columns.
-const MODEL_GROW: [f32; 6] = [1.0, 2.0, 0.0, 0.0, 0.0, 0.0];
-
 /// The narrowest a column can be dragged.
 const MIN_COLUMN: f32 = 28.0;
 
@@ -432,61 +416,6 @@ fn table(ui: &mut egui::Ui, list: &[&Contributor], v: &mut View) {
                 });
             }
         });
-}
-
-/// About ▸ Models: AI models credited in Co-Authored-By trailers.
-pub fn models_ui(ui: &mut egui::Ui) {
-    if MODELS.is_empty() {
-        ui.label(crate::i18n::t("No model credits were built into this copy."));
-        return;
-    }
-    let assisted: u64 = MODELS.iter().map(|m| m.commits).max().unwrap_or(0).max(1);
-    let h = row_height(ui);
-    let titles = MODEL_COLUMNS;
-    // Company, Model and Version read as text; the counts line up on the right.
-    let right = [false, false, false, true, true, true];
-    let rows: Vec<[String; 6]> = MODELS
-        .iter()
-        .map(|m| {
-            [
-                m.company.to_string(),
-                m.model.to_string(),
-                m.version.to_string(),
-                group(m.commits),
-                format!("{:.0}%", 100.0 * m.commits as f64 / TOTAL_COMMITS.max(assisted) as f64),
-                format!("+{} / −{}", group(m.lines_added), group(m.lines_deleted)),
-            ]
-        })
-        .collect();
-    let widths: Vec<f32> = titles
-        .iter()
-        .enumerate()
-        .map(|(i, title)| natural(ui, RichText::new(crate::i18n::t(title)).strong(), rows.iter().filter_map(|r| r.get(i).cloned())))
-        .collect();
-    ui.allocate_ui(egui::vec2(ui.available_width(), LIST_HEIGHT), |ui| {
-        ui.set_max_height(LIST_HEIGHT);
-        egui::ScrollArea::horizontal().id_salt("credits_models").auto_shrink([false, false]).show(ui, |ui| {
-            fitted_table(ui, "credits_models", &widths, &MODEL_GROW)
-                .header(h + 4.0, |mut header| {
-                    for (title, r) in titles.into_iter().zip(right) {
-                        header.col(|ui| {
-                            aligned(ui, r, |ui| ui.label(RichText::new(crate::i18n::t(title)).strong()));
-                        });
-                    }
-                })
-                .body(|mut body| {
-                    for cells in rows {
-                        body.row(h, |mut row| {
-                            for (text, r) in cells.into_iter().zip(right) {
-                                row.col(|ui| {
-                                    aligned(ui, r, |ui| ui.label(text));
-                                });
-                            }
-                        });
-                    }
-                });
-        });
-    });
 }
 
 #[cfg(test)]

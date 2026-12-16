@@ -23,7 +23,6 @@ jobs:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
       RUST_BACKTRACE: 1
-      PDFCRAFT_BUILD_LABEL: mpdf
       PDFCRAFT_BUILD_SHA: ${{ github.sha }}
       # Fail instead of shipping an exe without its icon and version resources.
       PDFCRAFT_REQUIRE_WINRES: "1"

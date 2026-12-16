@@ -35,7 +35,8 @@ fn the_interface_has_no_publisher_links() {
 #[test]
 fn about_dialog_says_what_it_is_based_on_without_the_marks() {
     let h = harness(|app| app.dialog = Some(Dialog::About));
-    h.get_by_label("Based on PdfCraft, an open-source PDF application.");
+    let expected = format!("Based on {}, an open-source PDF application.", pdfcraft_engine::build_info::upstream_name());
+    h.get_by_label(&expected);
     assert_eq!(h.query_all_by_label_contains("ArtCraft").count(), 0, "the publisher's name, a mark or wordmark (alt text) is still shown");
     assert!(h.query_by_label("Join our Discord").is_none());
 }
@@ -61,8 +62,9 @@ fn settled<'a>(h: &'a mut Harness<'static, PdfCraftApp>, label: &'a str) -> egui
 }
 
 #[test]
-fn about_dialog_has_contributors_and_models_tabs() {
+fn about_dialog_has_contributors_tab_and_no_models_tab() {
     let mut h = harness(|app| app.dialog = Some(Dialog::About));
+    assert!(h.query_by_label("Models").is_none(), "Models tab must not be shown");
     settled(&mut h, "Contributors").click();
     // The owner is always in the compiled-in credits (contributors/contributors.json), shown by username.
     settled(&mut h, "@echelon");
@@ -70,7 +72,4 @@ fn about_dialog_has_contributors_and_models_tabs() {
     settled(&mut h, "PRs");
     settled(&mut h, "Display name").click();
     settled(&mut h, "Brandon Thomas");
-    settled(&mut h, "Models").click();
-    h.run_steps(4);
-    assert!(h.query_all_by_label("Anthropic").count() >= 1);
 }

@@ -791,7 +791,6 @@ fn english_keys() -> std::collections::BTreeSet<(String, String)> {
         add(label);
         add(header);
     }
-    crate::credits::MODEL_COLUMNS.iter().for_each(|s| add(s));
     // (context, source) keys; `@id` rows only reword a command label, which is in `plain`.
     let mut keys: BTreeSet<(String, String)> = plain.into_iter().map(|s| (String::new(), s)).collect();
     for (_, _, app) in CRAFT_I18N {

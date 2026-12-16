@@ -126,7 +126,12 @@ pub fn header(version: &str, processors: usize, machine: &Machine, var: impl Fn(
         if pairs.is_empty() { "none".to_owned() } else { pairs.join(", ") }
     };
     vec![
-        format!("==== mPDF {version} started ({} {}) ====", std::env::consts::OS, std::env::consts::ARCH),
+        format!(
+            "==== mPDF {version} started ({} {}; based on {}) ====",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            pdfcraft_engine::build_info::upstream_name()
+        ),
         format!("processors: {processors} usable; machine: {}", set(&MACHINE)),
         format!("switches: {}", set(&SWITCHES)),
         format!("remote session: {}", if machine.remote { "yes" } else { "no" }),
@@ -185,8 +190,9 @@ mod tests {
             "USERNAME" | "USERPROFILE" | "HOME" => Some("someone".to_owned()),
             _ => None,
         };
-        let lines = header("0.21.1 (build-1)", 8, &Machine::default(), var);
-        assert!(lines[0].starts_with("==== mPDF 0.21.1 (build-1) started ("), "{lines:?}");
+        let lines = header("1.0.0 (build-1)", 8, &Machine::default(), var);
+        assert!(lines[0].starts_with("==== mPDF 1.0.0 (build-1) started ("), "{lines:?}");
+        assert!(lines[0].contains(&format!("based on {}", pdfcraft_engine::build_info::upstream_name())), "{lines:?}");
         assert_eq!(lines[1], "processors: 8 usable; machine: NUMBER_OF_PROCESSORS=8, SESSIONNAME=RDP-Tcp#3");
         assert_eq!(lines[2], "switches: PDFCRAFT_MAX_FPS=20");
         assert!(!lines.join("\n").contains("someone"));
