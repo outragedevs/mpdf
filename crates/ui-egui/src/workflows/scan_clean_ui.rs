@@ -271,7 +271,16 @@ impl PdfCraftApp {
                     "Enhancing the scanned pages was cancelled"
                 });
             }
-            Err(e) => self.notify(localize_scan_clean_error(&e)),
+            Err(e) => {
+                if deskew_only && matches!(e, EditError::ScanCleanMemoryLimit { .. }) {
+                    // One-click Straighten runs on the whole document; open the Enhance dialog
+                    // pre-filled for deskew-only with a page range so the user can retry cleanly.
+                    self.scan_clean_draft.settings = ScanCleanSettings::deskew_only();
+                    self.scan_clean_draft.pages = OcrPages::Range;
+                    self.dialog = Some(crate::Dialog::EnhanceScan);
+                }
+                self.notify(localize_scan_clean_error(&e));
+            }
         }
     }
 }
