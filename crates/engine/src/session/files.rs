@@ -417,15 +417,27 @@ impl Session {
     }
 
     /// Copy `pages` into a standalone PDF without pruning shared resources (so annotation
-    /// appearances referencing a page's `/Resources` stay intact). Used by the UI page clipboard
-    /// to avoid pinning a large source PDF in RAM.
-    pub fn copy_pages_subset(&self, id: DocId, pages: &[usize]) -> Result<Arc<Vec<u8>>, EditError> {
+    /// appearances referencing a page's `/Resources` stay intact), aborting before rewriting if
+    /// the copied streams or resulting PDF exceed `max_bytes`. Used by the UI page clipboard to
+    /// avoid pinning a large source PDF in RAM.
+    pub fn copy_pages_subset(&self, id: DocId, pages: &[usize], max_bytes: usize) -> Result<Arc<Vec<u8>>, EditError> {
         let src = self.cos(id)?;
         if src.permissions().is_some_and(|p| !p.extract_pages()) {
             return Err(EditError::NotPermitted("extracting pages"));
         }
-        let out = pdfcraft_organize::extract_pages_lossless(src, pages)?;
-        self.write_new(&out)
+        if max_bytes == 0 {
+            return Err(EditError::Write("copied page subset exceeds byte budget".into()));
+        }
+        // Called from UI copy actions outside the command `catch_unwind` guard (AGENTS.md §4).
+        let bytes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let out = pdfcraft_organize::extract_pages_lossless_bounded(src, pages, Some(max_bytes))?;
+            self.write_new(&out)
+        }))
+        .map_err(|_| EditError::Write("copying pages aborted unexpectedly".into()))??;
+        if bytes.len() > max_bytes {
+            return Err(EditError::Write("copied page subset exceeds byte budget".into()));
+        }
+        Ok(bytes)
     }
 
     /// Split the document into several new PDFs.

@@ -1,17 +1,24 @@
 use super::carry::{Mark, add_outline, collect_attachments, kept_bookmarks, set_attachments, source_outline, write_outline_level};
-use super::{Dict, Document, FieldConflicts, HashMap, HashSet, ObjRef, Object, OrganizeError, import_pages_mapped, rebuild};
+use super::{
+    Dict, Document, FieldConflicts, HashMap, HashSet, ObjRef, Object, OrganizeError, import_pages_mapped, import_pages_mapped_bounded, rebuild,
+};
 
 /// A new document containing copies of `pages` from `src` without pruning shared resource
 /// dictionaries, so annotation appearances that reference a page's `/Resources` keep every
 /// XObject intact (used by page-clipboard copy).
 pub fn extract_pages_lossless(src: &Document, pages: &[usize]) -> Result<Document, OrganizeError> {
+    extract_pages_lossless_bounded(src, pages, None)
+}
+
+/// [`extract_pages_lossless`] aborting early if total copied stream bytes exceed `max_stream_bytes`.
+pub fn extract_pages_lossless_bounded(src: &Document, pages: &[usize], max_stream_bytes: Option<usize>) -> Result<Document, OrganizeError> {
     let mut out = Document::new_empty();
     let mut labels = Vec::new();
     let mut has_labels = false;
     crate::labels::collect_page_labels(src, pages, 0, &mut labels, &mut has_labels)?;
     // One source: nothing to deduplicate. Its fields keep their names (a source with two
     // same-named field roots stays one field, as it was), so Extract and Split never rename.
-    let imported = import_pages_mapped(&mut out, src, pages, 0, FieldConflicts::Merge, None)?;
+    let imported = import_pages_mapped_bounded(&mut out, src, pages, 0, FieldConflicts::Merge, None, max_stream_bytes)?;
     crate::labels::finish_page_labels(&mut out, &labels, has_labels)?;
     // The bookmarks of these pages come along, mapped to the copies (#4020).
     let outline = kept_bookmarks(source_outline(src, imported.page_map));

@@ -772,16 +772,18 @@ impl PdfCraftApp {
             return;
         }
         // Extract only the copied subset so copying a few pages from a large PDF does not pin the
-        // entire source document in RAM after the tab is edited or closed. Bound the work before
-        // rewriting (at most half the document and at most 16 pages) so large selections stay
-        // instant on the UI thread, and use the lossless path so annotation appearances sharing a
-        // page's `/Resources` keep all of their XObjects.
+        // entire source document in RAM after the tab is edited or closed. Bound the work by both
+        // page count (at most half the document and at most 16 pages) and copied bytes (at most
+        // 16 MiB and strictly smaller than the source PDF) before rewriting so large selections
+        // or single huge scanned pages stay fast on the UI thread, and use the lossless path so
+        // annotation appearances sharing a page's `/Resources` keep all of their XObjects.
         const MAX_CLIPBOARD_EXTRACT_PAGES: usize = 16;
+        const MAX_CLIPBOARD_EXTRACT_BYTES: usize = 16 * 1024 * 1024;
+        let max_bytes = doc.bytes.len().saturating_sub(1).min(MAX_CLIPBOARD_EXTRACT_BYTES);
         let (clip_bytes, extracted) = if !doc.info.encrypted
             && pages.len() <= MAX_CLIPBOARD_EXTRACT_PAGES
             && pages.len().saturating_mul(2) <= n
-            && let Ok(sub) = self.session.copy_pages_subset(id, &pages)
-            && sub.len() < doc.bytes.len()
+            && let Ok(sub) = self.session.copy_pages_subset(id, &pages, max_bytes)
         {
             (sub, true)
         } else {

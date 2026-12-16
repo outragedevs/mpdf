@@ -2475,6 +2475,8 @@ mod password_draft_tests {
         let pasted_res = pasted_doc.resolve(pasted_page_obj.as_dict().unwrap().get(b"Resources").unwrap());
         let pasted_xobjs = pasted_doc.resolve(pasted_res.as_dict().unwrap().get(b"XObject").unwrap());
         assert!(pasted_xobjs.as_dict().unwrap().get(b"Seal").is_some(), "stamp appearance XObject must be preserved after clipboard copy+paste");
+        // Byte budget aborts subset extraction early before rewriting oversized pages.
+        assert!(app.session.copy_pages_subset(s_id, &[2], 64).is_err(), "page with 4 KiB stream must respect 64-byte budget");
 
         // Snapshot tied to `id` is cleared when `id`'s last tab closes.
         app.last_snapshot = Some((2, 2, pdfcraft_render::Pixels::from(vec![0u32; 4])));

@@ -38,7 +38,7 @@ mod named_tests;
 use carry::{Mark, source_outline, write_outline_level};
 pub use combine::{
     CombineOutcome, Combiner, Run, SplitBy, combine, combine_grouped, combine_grouped_with, combine_selected, combine_selected_with, combine_with,
-    extract_pages, extract_pages_lossless, split, split_ranges,
+    extract_pages, extract_pages_lossless, extract_pages_lossless_bounded, split, split_ranges,
 };
 pub(crate) use copy::{Copier, copy_object};
 use copy::{MAX_COPY_DEPTH, SKIP_ON_PAGE};
@@ -257,6 +257,19 @@ fn import_pages_mapped(
     conflicts: FieldConflicts,
     within: Option<Within<'_>>,
 ) -> Result<Imported, OrganizeError> {
+    import_pages_mapped_bounded(dst, src, src_pages, at, conflicts, within, None)
+}
+
+/// [`import_pages_mapped`] with an optional cap on copied stream bytes.
+fn import_pages_mapped_bounded(
+    dst: &mut Document,
+    src: &Document,
+    src_pages: &[usize],
+    at: usize,
+    conflicts: FieldConflicts,
+    within: Option<Within<'_>>,
+    max_stream_bytes: Option<usize>,
+) -> Result<Imported, OrganizeError> {
     let source = walk(src)?;
     if let Some(bad) = src_pages.iter().find(|i| **i >= source.len()) {
         return Err(OrganizeError::NoSuchPage(*bad));
@@ -267,6 +280,9 @@ fn import_pages_mapped(
     // The copied widgets that were their own fields, each with the field it was split into.
     let mut split: HashMap<ObjRef, ObjRef> = HashMap::new();
     let mut copier = Copier::new(src, HashMap::new(), HashMap::new());
+    if let Some(limit) = max_stream_bytes {
+        copier.stream_budget = Some((limit, Rc::new(std::cell::Cell::new(0))));
+    }
     if within.is_some() {
         copier.within = Some(Rc::new(source.iter().map(|(page, _)| *page).collect()));
     }
@@ -300,6 +316,7 @@ fn import_pages_mapped(
             c.kept = copier.kept.clone();
             c.within = copier.within.clone();
             c.named_fields = copier.named_fields.clone();
+            c.stream_budget = copier.stream_budget.clone();
             c
         });
         let src_dict = src.get(page).as_dict().cloned().unwrap_or_default();

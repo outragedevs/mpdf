@@ -1,4 +1,4 @@
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 
 use super::{Dict, Document, HashMap, HashSet, ObjRef, Object, OrganizeError, named_dest};
@@ -72,6 +72,9 @@ pub(crate) struct Copier<'a> {
     /// The source's fields by fully-qualified name, read when the first action names a field
     /// by text ([`Copier::left_behind`]). Shared, as `kept` is.
     pub(super) named_fields: Rc<OnceCell<HashMap<String, Vec<ObjRef>>>>,
+    /// Optional cap on total copied stream bytes (`(limit, used)`), shared across repeated-page
+    /// copies so bounded clipboard extraction aborts before copying large streams.
+    pub(super) stream_budget: Option<(usize, Rc<Cell<usize>>)>,
 }
 
 impl<'a> Copier<'a> {
@@ -88,6 +91,7 @@ impl<'a> Copier<'a> {
             within: None,
             names: RefCell::default(),
             named_fields: Rc::default(),
+            stream_budget: None,
         }
     }
 
@@ -186,11 +190,20 @@ impl<'a> Copier<'a> {
             Object::Stream(s) if self.src.reads_as_stored(s) => Err(OrganizeError::Invalid(
                 "an attached file is encrypted and the document was opened without its password: open it with the password to copy it".into(),
             )),
-            Object::Stream(s) => self.copy_dict(dst, &s.dict, None).map(|dict| {
-                let mut s = s.clone();
-                s.dict = dict;
-                Object::Stream(s)
-            }),
+            Object::Stream(s) => {
+                if let Some((limit, ref used)) = self.stream_budget {
+                    let next = used.get().saturating_add(s.raw.len());
+                    if next > limit {
+                        return Err(OrganizeError::Invalid("copied page subset exceeds byte budget".into()));
+                    }
+                    used.set(next);
+                }
+                self.copy_dict(dst, &s.dict, None).map(|dict| {
+                    let mut s = s.clone();
+                    s.dict = dict;
+                    Object::Stream(s)
+                })
+            }
             other => Ok(other.clone()),
         };
         self.depth = self.depth.saturating_sub(1);
