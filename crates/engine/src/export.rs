@@ -14,11 +14,14 @@ use pdfcraft_render::{PageRenderer, RenderRequest, RequestKind};
 use crate::Document;
 
 /// At most this many pages are drawn at once by [`Exporter::images`].
-const MAX_IMAGE_WORKERS: usize = 8;
-/// Bytes of rasters [`Exporter::images`] may hold at once: 1 GiB, about 16 Letter pages at 300 dpi.
-/// Each worker holds one page (the raster, its RGB copy and the encoded file), so large pages run
-/// on fewer workers; a page over the cap still exports, on one worker, as it did before.
-const IMAGE_MEMORY: f64 = 1024.0 * 1024.0 * 1024.0;
+const MAX_IMAGE_WORKERS: usize = 4;
+/// Approximate working-memory cap across parallel image export workers (384 MiB, including each
+/// worker's `PageRenderer` decoded-image cache). Keeps A4 300 DPI at 2 workers, A4 150 DPI at up
+/// to 3–4 workers, and A3 300 DPI at 1 worker so multi-user RDS hosts stay bounded.
+const IMAGE_MEMORY: f64 = 384.0 * 1024.0 * 1024.0;
+/// Each worker constructs its own `PageRenderer`, whose `hayro` `DecodedImageCache` can hold up
+/// to 64 MiB of decoded source images. Account for it explicitly in worker sizing.
+const WORKER_RENDERER_CACHE_BYTES: f64 = 64.0 * 1024.0 * 1024.0;
 
 /// Page `page` drawn at `dpi` and encoded as `format`, saying it was drawn at `used` dpi.
 fn draw_image(renderer: &mut PageRenderer, page: usize, dpi: f64, format: ImageFormat, used: f64) -> Result<Vec<u8>, String> {
@@ -26,7 +29,9 @@ fn draw_image(renderer: &mut PageRenderer, page: usize, dpi: f64, format: ImageF
     if let Some(e) = r.error {
         return Err(format!("page {}: {e}", page + 1));
     }
-    encode_image(r.width, r.height, &r.rgba, format, used)
+    let mut encoded = encode_image_owned(r.width, r.height, r.rgba, format, used)?;
+    encoded.shrink_to_fit();
+    Ok(encoded)
 }
 
 /// Tells the workers of [`Exporter::images`] to stop when dropped.
@@ -136,7 +141,7 @@ impl Exporter {
         if let Some(e) = r.error {
             return Err(format!("page {}: {e}", page + 1));
         }
-        encode_png(r.width, r.height, &r.rgba)
+        encode_png_owned(r.width, r.height, r.rgba)
     }
 
     /// Page `page` as an image file of `format`, which says the resolution it was drawn at.
@@ -261,27 +266,12 @@ impl Exporter {
         })
     }
 
-    /// How many pages [`Exporter::images`] draws at once: one per core but one, up to
-    /// [`MAX_IMAGE_WORKERS`], as many as [`IMAGE_MEMORY`] holds of the largest page, and one
-    /// when there is nothing to share.
+    /// How many pages [`Exporter::images`] draws at once: bounded by the engine's global
+    /// render-thread cap, [`MAX_IMAGE_WORKERS`], and [`IMAGE_MEMORY`] (including each worker's
+    /// 64 MiB `PageRenderer` decoded-image cache).
     fn image_workers(&self, pages: &[usize], dpi: f64) -> usize {
-        if pages.len() < 2 {
-            return 1;
-        }
-        // One core is left for the interface, which keeps drawing while an export runs.
-        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get).saturating_sub(1).min(MAX_IMAGE_WORKERS);
-        // The raster (RGBA), the RGB copy the encoders take, and room for the encoded file.
-        let largest = pages
-            .iter()
-            .filter_map(|p| {
-                let (w, h) = *self.sizes.get(*p)?;
-                let k = self.dpi_used(*p, dpi) / 72.0;
-                Some((f64::from(w) * k).ceil() * (f64::from(h) * k).ceil() * 8.0)
-            })
-            .fold(0.0, f64::max);
-        // A float-to-integer cast saturates (and NaN is 0).
-        let by_memory = if largest > 0.0 { (IMAGE_MEMORY / largest) as usize } else { cores };
-        cores.min(by_memory).min(pages.len()).max(1)
+        let cores = crate::render_thread_count().clamp(1, MAX_IMAGE_WORKERS);
+        image_workers_for_cores(pages, &self.sizes, dpi, cores)
     }
 
     /// The reading-order text of a page.
@@ -312,10 +302,20 @@ impl Exporter {
 /// so other programs show and print it at the page's size. A PNG says nothing: its `pHYs` counts
 /// pixels per metre, so 72 dpi would read back as 72.009 and a page made from it would shrink.
 pub fn encode_image(width: u32, height: u32, premultiplied: &[u8], format: ImageFormat, dpi: f64) -> Result<Vec<u8>, String> {
+    encode_image_owned(width, height, premultiplied, format, dpi)
+}
+
+fn encode_image_owned(
+    width: u32,
+    height: u32,
+    premultiplied: impl std::ops::Deref<Target = [u8]>,
+    format: ImageFormat,
+    dpi: f64,
+) -> Result<Vec<u8>, String> {
     match format {
-        ImageFormat::Png => encode_png(width, height, premultiplied),
-        ImageFormat::Jpeg { quality } => encode_jpeg(width, height, premultiplied, quality, dpi),
-        ImageFormat::Tiff => encode_tiff(width, height, premultiplied, dpi),
+        ImageFormat::Png => encode_png_owned(width, height, premultiplied),
+        ImageFormat::Jpeg { quality } => encode_jpeg_owned(width, height, premultiplied, quality, dpi),
+        ImageFormat::Tiff => encode_tiff_owned(width, height, premultiplied, dpi),
     }
 }
 
@@ -328,13 +328,25 @@ pub fn encode_image(width: u32, height: u32, premultiplied: &[u8], format: Image
 /// (4.46 → 4.47 MB), a text page at 220 dpi 70 → 40 ms (0.85 → 0.89 MB), and an annual
 /// report page at 150 dpi 179 → 64 ms (1.41 → 1.38 MB).
 pub fn encode_png(width: u32, height: u32, premultiplied: &[u8]) -> Result<Vec<u8>, String> {
-    check_raster(width, height, premultiplied)?;
+    encode_png_owned(width, height, premultiplied)
+}
+
+fn encode_png_owned(width: u32, height: u32, premultiplied: impl std::ops::Deref<Target = [u8]>) -> Result<Vec<u8>, String> {
+    check_raster(width, height, &premultiplied)?;
     let pixels = premultiplied.as_chunks::<4>().0;
     let opaque = pixels.iter().all(|px| px[3] == 255);
     let (layout, data) = if opaque {
-        (craft_image_codecs::ChannelLayout::Rgb, pixels.iter().flat_map(|px| [px[0], px[1], px[2]]).collect::<Vec<u8>>())
+        let rgb_len = pixels.len().checked_mul(3).ok_or_else(|| "image size overflow".to_string())?;
+        let mut rgb = Vec::new();
+        rgb.try_reserve_exact(rgb_len).map_err(|_| "out of memory encoding PNG".to_string())?;
+        for px in pixels {
+            rgb.extend_from_slice(&[px[0], px[1], px[2]]);
+        }
+        (craft_image_codecs::ChannelLayout::Rgb, rgb)
     } else {
-        let mut rgba = premultiplied.to_vec();
+        let mut rgba = Vec::new();
+        rgba.try_reserve_exact(premultiplied.len()).map_err(|_| "out of memory encoding PNG".to_string())?;
+        rgba.extend_from_slice(&premultiplied);
         for px in rgba.as_chunks_mut::<4>().0 {
             let a = u32::from(px[3]);
             if a != 0 && a != 255 {
@@ -345,6 +357,8 @@ pub fn encode_png(width: u32, height: u32, premultiplied: &[u8]) -> Result<Vec<u
         }
         (craft_image_codecs::ChannelLayout::Rgba, rgba)
     };
+    // Release the 4 B/px RGBA raster before allocating PNG encoder buffers.
+    drop(premultiplied);
     let img = craft_image_codecs::Image::from_u8(width, height, layout, data).map_err(|e| e.to_string())?;
     let opts = craft_image_codecs::EncodeOptions { png_compression: craft_image_codecs::PngCompression::Fast, ..Default::default() };
     craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &opts).map_err(|e| e.to_string())
@@ -395,23 +409,51 @@ fn check_raster(width: u32, height: u32, premultiplied: &[u8]) -> Result<(), Str
     }
 }
 
-/// Premultiplied RGBA composited over white → RGB.
-fn over_white(premultiplied: &[u8]) -> Vec<u8> {
-    premultiplied
-        .as_chunks::<4>()
-        .0
+/// Pure worker-count helper for [`Exporter::image_workers`] so tests can verify memory budgeting
+/// and global render-thread capping deterministically.
+fn image_workers_for_cores(pages: &[usize], sizes: &[(f32, f32)], dpi: f64, cores: usize) -> usize {
+    if pages.len() < 2 {
+        return 1;
+    }
+    let cores = cores.clamp(1, MAX_IMAGE_WORKERS);
+    let clamped_dpi = dpi.clamp(18.0, 1200.0);
+    // The raster (RGBA) is dropped before compression, leaving RGB (3 B/px) + encoder scratch and
+    // output (~5 B/px) plus each worker's 64 MiB `PageRenderer` decoded-image cache.
+    let largest = pages
         .iter()
-        .flat_map(|p| {
-            let k = 255 - p[3];
-            [p[0].saturating_add(k), p[1].saturating_add(k), p[2].saturating_add(k)]
+        .filter_map(|p| {
+            let (w, h) = *sizes.get(*p)?;
+            let k = f64::from(pdfcraft_render::effective_scale(w, h, (clamped_dpi / 72.0) as f32));
+            Some((f64::from(w) * k).ceil() * (f64::from(h) * k).ceil() * 8.0)
         })
-        .collect()
+        .fold(0.0, f64::max);
+    let per_worker = largest + WORKER_RENDERER_CACHE_BYTES;
+    let by_memory = if per_worker.is_finite() && per_worker > 0.0 { (IMAGE_MEMORY / per_worker) as usize } else { cores };
+    cores.min(by_memory).min(pages.len()).max(1)
+}
+
+/// Premultiplied RGBA composited over white → RGB with exact capacity.
+fn over_white(premultiplied: &[u8]) -> Result<Vec<u8>, String> {
+    let pixels = premultiplied.as_chunks::<4>().0;
+    let rgb_len = pixels.len().checked_mul(3).ok_or_else(|| "image size overflow".to_string())?;
+    let mut rgb = Vec::new();
+    rgb.try_reserve_exact(rgb_len).map_err(|_| "out of memory encoding image".to_string())?;
+    for p in pixels {
+        let k = 255 - p[3];
+        rgb.extend_from_slice(&[p[0].saturating_add(k), p[1].saturating_add(k), p[2].saturating_add(k)]);
+    }
+    Ok(rgb)
 }
 
 /// Premultiplied RGBA → baseline JPEG at `dpi` (pages are opaque: transparency becomes white paper).
 pub fn encode_jpeg(width: u32, height: u32, premultiplied: &[u8], quality: u8, dpi: f64) -> Result<Vec<u8>, String> {
-    check_raster(width, height, premultiplied)?;
-    let rgb = over_white(premultiplied);
+    encode_jpeg_owned(width, height, premultiplied, quality, dpi)
+}
+
+fn encode_jpeg_owned(width: u32, height: u32, premultiplied: impl std::ops::Deref<Target = [u8]>, quality: u8, dpi: f64) -> Result<Vec<u8>, String> {
+    check_raster(width, height, &premultiplied)?;
+    let rgb = over_white(&premultiplied)?;
+    drop(premultiplied);
     let mut img = craft_image_codecs::Image::from_u8(width, height, craft_image_codecs::ChannelLayout::Rgb, rgb).map_err(|e| e.to_string())?;
     let d = dpi.round() as f32;
     img.meta.dpi = Some((d, d));
@@ -421,8 +463,13 @@ pub fn encode_jpeg(width: u32, height: u32, premultiplied: &[u8], quality: u8, d
 
 /// Premultiplied RGBA → TIFF (RGB, LZW-compressed) at `dpi`.
 pub fn encode_tiff(width: u32, height: u32, premultiplied: &[u8], dpi: f64) -> Result<Vec<u8>, String> {
-    check_raster(width, height, premultiplied)?;
-    let rgb = over_white(premultiplied);
+    encode_tiff_owned(width, height, premultiplied, dpi)
+}
+
+fn encode_tiff_owned(width: u32, height: u32, premultiplied: impl std::ops::Deref<Target = [u8]>, dpi: f64) -> Result<Vec<u8>, String> {
+    check_raster(width, height, &premultiplied)?;
+    let rgb = over_white(&premultiplied)?;
+    drop(premultiplied);
     let mut img = craft_image_codecs::Image::from_u8(width, height, craft_image_codecs::ChannelLayout::Rgb, rgb).map_err(|e| e.to_string())?;
     let d = dpi as f32;
     img.meta.dpi = Some((d, d));
@@ -519,5 +566,21 @@ mod raster_tests {
                 assert_eq!(refused, Some(format!("a {width}×{height} raster has no pixels")), "{}", format.label());
             }
         }
+    }
+
+    #[test]
+    fn image_workers_accounts_for_renderer_cache_and_thread_cap() {
+        let pages: Vec<usize> = (0..10).collect();
+        let a4 = vec![(595.0, 842.0); 10];
+        let a3 = vec![(842.0, 1191.0); 10];
+        // A4 at 300 DPI: ~66 MiB scratch + 64 MiB PageRenderer cache ≈ 130 MiB/worker -> 2 workers in 384 MiB.
+        assert_eq!(super::image_workers_for_cores(&pages, &a4, 300.0, 4), 2);
+        // A4 at 150 DPI: ~17 MiB scratch + 64 MiB cache ≈ 81 MiB/worker -> up to 4, capped by global threads.
+        assert_eq!(super::image_workers_for_cores(&pages, &a4, 150.0, 4), 4);
+        assert_eq!(super::image_workers_for_cores(&pages, &a4, 150.0, 3), 3);
+        // A3 at 300 DPI: ~133 MiB scratch + 64 MiB cache ≈ 197 MiB/worker -> 1 worker in 384 MiB.
+        assert_eq!(super::image_workers_for_cores(&pages, &a3, 300.0, 4), 1);
+        // Single page never spawns a worker pool.
+        assert_eq!(super::image_workers_for_cores(&[0], &a4, 150.0, 4), 1);
     }
 }

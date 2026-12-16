@@ -5,20 +5,66 @@
 //! into an image-only document, and that document is imposed on the paper like any other. The
 //! print is no longer searchable text.
 
-use pdfcraft_cos::{SaveOptions, write_incremental};
-use pdfcraft_create::ImageResolution;
+use pdfcraft_cos::{Dict, Document as CosDocument, Object, SaveOptions, Stream, write_full, write_incremental};
 use pdfcraft_print::{Content, Raster};
 use pdfcraft_render::{PRINT_TAG, PageRenderer, RenderRequest};
 
-use crate::export::encode_png;
 use crate::{Document, guard, print_layer_states};
+
+/// ISO 32000-2 Annex C largest default user-space page side (14,400 pt = 200 in).
+const MAX_PAGE_SIDE: f64 = 14_400.0;
+/// Cap accumulated compressed page image streams in Print as Image (256 MiB) so an enormous
+/// multi-hundred-page job at high DPI fails cleanly instead of exhausting RAM on a shared RDS host.
+const MAX_PRINT_RASTER_BYTES: usize = 256 << 20;
 
 /// `doc`'s pages `pages` (0-based, each once, in the order given) as an image-only PDF, one
 /// page per entry, the size of the source page as displayed, drawing what `content` prints.
 /// Pages too large for the renderer at `raster.dpi` render at the largest resolution it allows.
 pub fn rasterize(doc: &Document, pages: &[usize], raster: &Raster, content: Content) -> Result<Vec<u8>, String> {
+    let out_doc = rasterize_doc(doc, pages, raster, content)?;
+    let bytes = write_full(&out_doc, &SaveOptions::default()).map_err(|e| e.to_string())?;
+    drop(out_doc);
+    Ok(bytes)
+}
+
+/// Like [`rasterize`], returning the in-memory COS document directly so `Session::print_bytes`
+/// can impose it without serializing and re-parsing an intermediate multi-megabyte PDF.
+pub(crate) fn rasterize_doc(doc: &Document, pages: &[usize], raster: &Raster, content: Content) -> Result<CosDocument, String> {
+    rasterize_doc_with_limit(doc, pages, raster, content, MAX_PRINT_RASTER_BYTES)
+}
+
+fn rasterize_doc_with_limit(
+    doc: &Document,
+    pages: &[usize],
+    raster: &Raster,
+    content: Content,
+    max_stream_bytes: usize,
+) -> Result<CosDocument, String> {
+    if pages.is_empty() {
+        return Err("no images".into());
+    }
     let dpi = raster.dpi.clamp(72.0, 600.0);
     let src = doc.export_source();
+
+    // Validate all requested pages and determine each page's render scale and the shared output
+    // DPI up front, so pages stream directly into the output COS document without holding all
+    // intermediate PNGs in RAM.
+    let mut scales = Vec::with_capacity(pages.len());
+    let mut used: Option<f64> = None;
+    for &page in pages {
+        let (w, h) = src.sizes.get(page).copied().ok_or_else(|| format!("page {} does not exist", page + 1))?;
+        let scale = pdfcraft_render::effective_scale(w, h, (dpi / 72.0) as f32);
+        let page_dpi = f64::from(scale) * 72.0;
+        // Every page of the image document shares one resolution, so its pages keep the
+        // source's sizes; the lowest a page needed is used for all.
+        used = Some(used.map_or(page_dpi, |u: f64| u.min(page_dpi)));
+        scales.push(scale);
+    }
+    let final_dpi = used.unwrap_or(dpi);
+    if !final_dpi.is_finite() || final_dpi <= 0.0 {
+        return Err("invalid rasterization resolution".into());
+    }
+
     let mut config = src.config.clone();
     // The copy below holds only what prints, so the viewer's own comment hiding plays no part.
     config.hide_comments = false;
@@ -32,33 +78,172 @@ pub fn rasterize(doc: &Document, pages: &[usize], raster: &Raster, content: Cont
         let layers = print_layer_states(&cos, &doc.info.layers);
         Ok((write_incremental(&cos, &SaveOptions::default()).map_err(|e| e.to_string())?, layers))
     })??;
+    drop(src);
     if let Some(layers) = layers {
         config.layers = std::sync::Arc::new(layers.iter().map(|l| (l.id.0 as i32, l.id.1 as i32, l.visible)).collect());
     }
+
+    let mut out_doc = CosDocument::new_empty();
+    let tree = out_doc
+        .trailer()
+        .reference(b"Root")
+        .and_then(|r| out_doc.get(r).as_dict().and_then(|d| d.reference(b"Pages")))
+        .ok_or_else(|| "could not create print document page tree".to_string())?;
+    let mut kids = Vec::with_capacity(pages.len());
+    let mut accumulated_bytes: usize = 0;
+
     let mut renderer = PageRenderer::new(std::sync::Arc::new(printed), config);
-    let mut images: Vec<(String, Vec<u8>)> = Vec::with_capacity(pages.len());
-    let mut used: Option<f64> = None;
     renderer.with_cache(|renderer| -> Result<(), String> {
-        for &page in pages {
-            let (w, h) = src.sizes.get(page).copied().ok_or_else(|| format!("page {} does not exist", page + 1))?;
-            let scale = pdfcraft_render::effective_scale(w, h, (dpi / 72.0) as f32);
-            let page_dpi = f64::from(scale) * 72.0;
-            // Every page of the image document shares one resolution, so its pages keep the
-            // source's sizes; the lowest a page needed is used for all.
-            used = Some(used.map_or(page_dpi, |u: f64| u.min(page_dpi)));
+        for (&page, &scale) in pages.iter().zip(&scales) {
             let r = renderer.render(RenderRequest { page, scale, tag: PRINT_TAG, ..Default::default() });
             if let Some(e) = r.error {
                 return Err(format!("page {}: {e}", page + 1));
             }
-            let mut rgba = r.rgba.to_vec();
-            over_white(&mut rgba, raster.grayscale);
-            images.push((format!("page-{}.png", page + 1), encode_png(r.width, r.height, &rgba)?));
+            let width = r.width;
+            let height = r.height;
+            if width == 0 || height == 0 {
+                return Err(format!("page {}: rendered image has no pixels", page + 1));
+            }
+            let (raw_stream, colors) = encode_print_page_flate(width, height, r.rgba, raster.grayscale)?;
+            accumulated_bytes = accumulated_bytes.saturating_add(raw_stream.len());
+            if accumulated_bytes > max_stream_bytes {
+                return Err(format!(
+                    "print as image exceeded the {} MiB memory limit on page {} (try a lower DPI or smaller page range)",
+                    max_stream_bytes >> 20,
+                    page + 1
+                ));
+            }
+            append_raster_page(&mut out_doc, tree, &mut kids, EncodedPrintPage { width, height, dpi: final_dpi, colors, raw_stream });
         }
         Ok(())
     })?;
-    let dpi = used.unwrap_or(dpi);
-    let doc = pdfcraft_create::from_images_with_resolution(&images, ImageResolution::Dpi(dpi)).map_err(|e| e.to_string())?;
-    pdfcraft_cos::write_full(&doc, &pdfcraft_cos::SaveOptions::default()).map_err(|e| e.to_string())
+    drop(renderer);
+
+    let count = i64::try_from(kids.len()).map_err(|_| "too many pages".to_string())?;
+    out_doc
+        .update_dict(tree, |d| {
+            d.set(b"Count".to_vec(), Object::Int(count));
+            d.set(b"Kids".to_vec(), Object::Array(kids));
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(out_doc)
+}
+
+/// Compose premultiplied RGBA over white paper directly into 1-channel Gray or 3-channel RGB,
+/// release the RGBA buffer, and Flate-compress with PNG Up prediction (`/Predictor 12`).
+fn encode_print_page_flate(
+    width: u32,
+    height: u32,
+    premultiplied: impl std::ops::Deref<Target = [u8]>,
+    grayscale: bool,
+) -> Result<(Vec<u8>, u8), String> {
+    let w = usize::try_from(width).map_err(|_| "page raster too wide".to_string())?;
+    let h = usize::try_from(height).map_err(|_| "page raster too tall".to_string())?;
+    let expected = w.checked_mul(h).and_then(|n| n.checked_mul(4)).ok_or_else(|| "page raster size overflow".to_string())?;
+    if premultiplied.len() != expected {
+        return Err(format!("a {width}×{height} raster is {expected} bytes of RGBA, got {}", premultiplied.len()));
+    }
+    let colors: usize = if grayscale { 1 } else { 3 };
+    let row_bytes = w.checked_mul(colors).ok_or_else(|| "page raster row overflow".to_string())?;
+    let stride = row_bytes.checked_add(1).ok_or_else(|| "page raster stride overflow".to_string())?;
+    let pred_len = stride.checked_mul(h).ok_or_else(|| "page raster buffer overflow".to_string())?;
+
+    // Build PNG-Up predicted rows directly in two 1-row scratch buffers so we never hold a full
+    // uncompressed RGB/Gray copy alongside the predicted buffer.
+    let mut predicted = Vec::new();
+    predicted.try_reserve_exact(pred_len).map_err(|_| "out of memory encoding print page".to_string())?;
+    let mut prev_row = vec![0u8; row_bytes];
+    let mut cur_row = vec![0u8; row_bytes];
+    let pixels = premultiplied.as_chunks::<4>().0;
+    for y in 0..h {
+        let Some(row_px) = pixels.get(y * w..(y + 1) * w) else {
+            return Err("truncated print raster row".into());
+        };
+        if grayscale {
+            for (dst, px) in cur_row.iter_mut().zip(row_px) {
+                let gap = 255 - u32::from(px[3]);
+                let r = (u32::from(px[0]) + gap).min(255);
+                let g = (u32::from(px[1]) + gap).min(255);
+                let b = (u32::from(px[2]) + gap).min(255);
+                *dst = ((299 * r + 587 * g + 114 * b) / 1000).min(255) as u8;
+            }
+        } else {
+            for (dst, px) in cur_row.as_chunks_mut::<3>().0.iter_mut().zip(row_px) {
+                let gap = 255 - u32::from(px[3]);
+                dst[0] = (u32::from(px[0]) + gap).min(255) as u8;
+                dst[1] = (u32::from(px[1]) + gap).min(255) as u8;
+                dst[2] = (u32::from(px[2]) + gap).min(255) as u8;
+            }
+        }
+        predicted.push(2); // PNG Up filter (ISO 32000-2 §7.4.4.4 /Predictor 12)
+        if y == 0 {
+            predicted.extend_from_slice(&cur_row);
+        } else {
+            for (&c, &u) in cur_row.iter().zip(prev_row.iter()) {
+                predicted.push(c.wrapping_sub(u));
+            }
+        }
+        std::mem::swap(&mut prev_row, &mut cur_row);
+    }
+    // Release the 4 B/px RGBA raster and row scratch before running Flate compression.
+    drop(premultiplied);
+    drop(prev_row);
+    drop(cur_row);
+
+    let stream = Stream::flate(Dict::new(), &predicted);
+    drop(predicted);
+    // Copy into an exact-sized `Vec` so `Stream::flate`'s ~50% pre-allocated capacity is freed now.
+    Ok((stream.raw.to_vec(), colors as u8))
+}
+
+struct EncodedPrintPage {
+    width: u32,
+    height: u32,
+    dpi: f64,
+    colors: u8,
+    raw_stream: Vec<u8>,
+}
+
+fn append_raster_page(doc: &mut CosDocument, tree: pdfcraft_cos::ObjRef, kids: &mut Vec<Object>, p: EncodedPrintPage) {
+    let mut w = f64::from(p.width) * 72.0 / p.dpi;
+    let mut h = f64::from(p.height) * 72.0 / p.dpi;
+    let k = (MAX_PAGE_SIDE / w.max(h)).min(1.0);
+    w *= k;
+    h *= k;
+
+    let mut parms = Dict::new();
+    parms.set(b"Predictor".to_vec(), Object::Int(12));
+    parms.set(b"Colors".to_vec(), Object::Int(i64::from(p.colors)));
+    parms.set(b"BitsPerComponent".to_vec(), Object::Int(8));
+    parms.set(b"Columns".to_vec(), Object::Int(i64::from(p.width)));
+
+    let mut img_dict = Dict::new();
+    img_dict.set(b"Type".to_vec(), Object::name("XObject"));
+    img_dict.set(b"Subtype".to_vec(), Object::name("Image"));
+    img_dict.set(b"Width".to_vec(), Object::Int(i64::from(p.width)));
+    img_dict.set(b"Height".to_vec(), Object::Int(i64::from(p.height)));
+    img_dict.set(b"ColorSpace".to_vec(), Object::name(if p.colors == 1 { "DeviceGray" } else { "DeviceRGB" }));
+    img_dict.set(b"BitsPerComponent".to_vec(), Object::Int(8));
+    img_dict.set(b"Filter".to_vec(), Object::name("FlateDecode"));
+    img_dict.set(b"DecodeParms".to_vec(), Object::Dict(parms));
+    let img_ref = doc.add(Object::Stream(Stream::from_raw(img_dict, p.raw_stream)));
+
+    let mut xobj = Dict::new();
+    xobj.set(b"Im0".to_vec(), Object::Ref(img_ref));
+    let mut res = Dict::new();
+    res.set(b"XObject".to_vec(), Object::Dict(xobj));
+
+    let content = format!("q {w:.3} 0 0 {h:.3} 0 0 cm /Im0 Do Q\n").into_bytes();
+    let content_ref = doc.add(Object::Stream(Stream::flate(Dict::new(), &content)));
+
+    let mut page = Dict::new();
+    page.set(b"Type".to_vec(), Object::name("Page"));
+    page.set(b"Parent".to_vec(), Object::Ref(tree));
+    page.set(b"MediaBox".to_vec(), Object::Array(vec![Object::Real(0.0), Object::Real(0.0), Object::Real(w), Object::Real(h)]));
+    page.set(b"Resources".to_vec(), Object::Dict(res));
+    page.set(b"Contents".to_vec(), Object::Ref(content_ref));
+    let page_ref = doc.add(Object::Dict(page));
+    kids.push(Object::Ref(page_ref));
 }
 
 /// Premultiplied RGBA composed over white paper (opaque), in grey when asked (Rec. 601 luma).
@@ -76,5 +261,37 @@ pub(crate) fn over_white(rgba: &mut [u8], grayscale: bool) {
         px[1] = g as u8;
         px[2] = b as u8;
         px[3] = 255;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::Session;
+
+    #[test]
+    fn rasterize_streams_grayscale_and_rgb_and_enforces_memory_limit() {
+        let mut s = Session::new();
+        let bytes = s.create_from_text("t", "Print raster streaming test").unwrap();
+        let id = s.open("t.pdf", None, bytes, None).unwrap();
+        let doc = s.get(id).unwrap();
+
+        let color_pdf = rasterize(doc, &[0], &Raster { dpi: 150.0, grayscale: false }, Content::Document).unwrap();
+        let color_cos = CosDocument::open(Arc::new(color_pdf)).unwrap();
+        assert_eq!(pdfcraft_model::pages(&color_cos).len(), 1);
+
+        let gray_pdf = rasterize(doc, &[0], &Raster { dpi: 150.0, grayscale: true }, Content::Document).unwrap();
+        let gray_cos = CosDocument::open(Arc::new(gray_pdf)).unwrap();
+        assert_eq!(pdfcraft_model::pages(&gray_cos).len(), 1);
+        // Grayscale uses 1-channel DeviceGray instead of 3-channel DeviceRGB.
+        let mut r = PageRenderer::new(Arc::new(write_full(&gray_cos, &SaveOptions::default()).unwrap()), Default::default());
+        let rendered = r.render(RenderRequest { page: 0, scale: 1.0, ..Default::default() });
+        assert!(rendered.rgba.as_chunks::<4>().0.iter().all(|px| px[0] == px[1] && px[1] == px[2]));
+
+        // Tiny memory cap fails cleanly instead of accumulating unbounded streams.
+        let err = rasterize_doc_with_limit(doc, &[0], &Raster { dpi: 150.0, grayscale: false }, Content::Document, 16).unwrap_err();
+        assert!(err.contains("memory limit"), "{err}");
     }
 }
