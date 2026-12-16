@@ -771,13 +771,16 @@ impl PdfCraftApp {
             self.notify_tr("A document needs at least one page: copy instead");
             return;
         }
-        // Extract only the copied subset so copying 1–2 pages from a large PDF does not pin the
-        // entire source document in RAM after the tab is edited or closed. Fall back to the full
-        // bytes when copying all pages, when the document is encrypted, or if extraction fails or
-        // does not shrink the buffer.
+        // Extract only the copied subset so copying a few pages from a large PDF does not pin the
+        // entire source document in RAM after the tab is edited or closed. Bound the work before
+        // rewriting (at most half the document and at most 16 pages) so large selections stay
+        // instant on the UI thread, and use the lossless path so annotation appearances sharing a
+        // page's `/Resources` keep all of their XObjects.
+        const MAX_CLIPBOARD_EXTRACT_PAGES: usize = 16;
         let (clip_bytes, extracted) = if !doc.info.encrypted
-            && pages.len() < n
-            && let Ok(sub) = self.session.extract(id, &pages)
+            && pages.len() <= MAX_CLIPBOARD_EXTRACT_PAGES
+            && pages.len().saturating_mul(2) <= n
+            && let Ok(sub) = self.session.copy_pages_subset(id, &pages)
             && sub.len() < doc.bytes.len()
         {
             (sub, true)

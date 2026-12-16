@@ -416,6 +416,18 @@ impl Session {
         self.write_new(&out)
     }
 
+    /// Copy `pages` into a standalone PDF without pruning shared resources (so annotation
+    /// appearances referencing a page's `/Resources` stay intact). Used by the UI page clipboard
+    /// to avoid pinning a large source PDF in RAM.
+    pub fn copy_pages_subset(&self, id: DocId, pages: &[usize]) -> Result<Arc<Vec<u8>>, EditError> {
+        let src = self.cos(id)?;
+        if src.permissions().is_some_and(|p| !p.extract_pages()) {
+            return Err(EditError::NotPermitted("extracting pages"));
+        }
+        let out = pdfcraft_organize::extract_pages_lossless(src, pages)?;
+        self.write_new(&out)
+    }
+
     /// Split the document into several new PDFs.
     pub fn split(&self, id: DocId, by: &pdfcraft_organize::SplitBy) -> Result<Vec<SplitPart>, EditError> {
         let src = self.cos(id)?;

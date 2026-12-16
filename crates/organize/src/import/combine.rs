@@ -1,11 +1,10 @@
 use super::carry::{Mark, add_outline, collect_attachments, kept_bookmarks, set_attachments, source_outline, write_outline_level};
 use super::{Dict, Document, FieldConflicts, HashMap, HashSet, ObjRef, Object, OrganizeError, import_pages_mapped, rebuild};
 
-/// A new document containing copies of `pages` from `src` (Extract Pages / Split).
-/// Document information (title, author…) is carried over, and so is the print standard the
-/// source declares (PDF/X: its output intents and identification, #263), and the bookmarks that
-/// go to the copied pages.
-pub fn extract_pages(src: &Document, pages: &[usize]) -> Result<Document, OrganizeError> {
+/// A new document containing copies of `pages` from `src` without pruning shared resource
+/// dictionaries, so annotation appearances that reference a page's `/Resources` keep every
+/// XObject intact (used by page-clipboard copy).
+pub fn extract_pages_lossless(src: &Document, pages: &[usize]) -> Result<Document, OrganizeError> {
     let mut out = Document::new_empty();
     let mut labels = Vec::new();
     let mut has_labels = false;
@@ -34,6 +33,15 @@ pub fn extract_pages(src: &Document, pages: &[usize]) -> Result<Document, Organi
     }
     // After the title: the XMP packet repeats it.
     crate::pdfx::carry(&mut out, Some(src), &crate::pdfx::PrintStandard::of(src), imported.objects)?;
+    Ok(out)
+}
+
+/// A new document containing copies of `pages` from `src` (Extract Pages / Split).
+/// Document information (title, author…) is carried over, and so is the print standard the
+/// source declares (PDF/X: its output intents and identification, #263), and the bookmarks that
+/// go to the copied pages.
+pub fn extract_pages(src: &Document, pages: &[usize]) -> Result<Document, OrganizeError> {
+    let mut out = extract_pages_lossless(src, pages)?;
     // The pages share their source's resource dictionary, so the part would otherwise carry every
     // XObject the source lists — images and all (#204). Keep only what these pages draw.
     crate::prune::prune_unused_xobjects(&mut out)?;
