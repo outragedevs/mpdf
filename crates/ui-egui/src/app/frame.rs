@@ -206,23 +206,39 @@ impl PdfCraftApp {
         next_park
     }
 
-    /// Release regenerable raster textures across every open view and park every document's render
-    /// pool while the window is minimized or occluded. Returns `Some(delay)` if any pool was busy
-    /// mid-render and should be retried after `delay`, or `None` once all pools are idle (or
-    /// waiting on a watchdog-retired thread, which registers its own wakeup).
+    /// Release regenerable idle resources and park every document's render pool while the window
+    /// is minimized or occluded.
+    ///
+    /// On the CPU painter (`Renderer::Software`, plus headless tests where `renderer` is `None`),
+    /// active-view `TextureHandle`s are dropped as well because the software runner drains
+    /// `TextureManager`'s pending frees directly into `Composer` while hidden. On GPU backends
+    /// (`Wgpu` / `OpenGl`), `eframe`'s `run_logic` does not flush `textures_delta` while hidden,
+    /// so active views keep their already-uploaded GPU textures while their `RenderPool`s still
+    /// clear pending work and park to free CPU worker memory.
+    ///
+    /// Returns `Some(delay)` if any pool was busy mid-render and should be retried after `delay`,
+    /// or `None` once all pools are idle (or waiting on a watchdog-retired thread).
     pub fn release_idle_resources(&mut self, ctx: &egui::Context) -> Option<std::time::Duration> {
         self.window_idle_released = true;
+        // Stop Combine preview worker threads and drop their regenerable thumbnails (the file list
+        // itself lives in `combine_draft` and stays untouched).
+        self.combine_thumbs.clear();
+        let release_textures = !matches!(self.effects.renderer, Some(crate::effects::Renderer::Wgpu | crate::effects::Renderer::OpenGl));
         let mut next_park: Option<std::time::Duration> = None;
         let mut parked_docs = std::collections::HashSet::new();
         for view in &mut self.views {
             if let Some(doc) = self.session.get(view.id) {
-                view.suspend_rendering(&doc.renderer);
+                if release_textures {
+                    view.suspend_rendering(&doc.renderer);
+                } else {
+                    view.clear_pending_renders(&doc.renderer);
+                }
                 if parked_docs.insert(view.id)
                     && let Some(retry) = Self::try_park_renderer(&doc.renderer, ctx)
                 {
                     next_park = Some(next_park.map_or(retry, |cur| cur.min(retry)));
                 }
-            } else {
+            } else if release_textures {
                 view.release_rasters();
             }
         }
@@ -233,8 +249,17 @@ impl PdfCraftApp {
     /// active-view rasters and render pools after [`crate::canvas::PARK_POOL_AFTER`].
     pub(crate) fn maintain_hidden_window(&mut self, ctx: &egui::Context) {
         if crate::effects::take_idle_release_request(ctx) {
-            let retry = self.release_idle_resources(ctx);
-            crate::effects::set_idle_release_retry(ctx, retry);
+            if !in_ui_pass(ctx) {
+                let retry = self.release_idle_resources(ctx);
+                crate::effects::set_idle_release_retry(ctx, retry);
+            }
+            return;
+        }
+        // Forced UI passes on a hidden window (such as `RequestPaintWhileHidden` / `ui screenshot`)
+        // are actively rendering the document and must not clear rasters beforehand.
+        if in_ui_pass(ctx) {
+            self.window_hidden_since = None;
+            self.window_idle_released = false;
             return;
         }
         let window_hidden = ctx.input(|i| i.viewport().visible() == Some(false) || i.viewport().minimized == Some(true));
@@ -450,6 +475,17 @@ mod panel_migration_tests {
         visible_input.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(false);
         let _ = ctx.run_logic(&visible_input, |c| app.maintain_hidden_window(c));
         assert!(app.window_hidden_since.is_none());
+        assert!(!app.window_idle_released);
+
+        // Forced UI pass while hidden (`RequestPaintWhileHidden` / hidden screenshot): rasters
+        // must NOT be cleared before drawing.
+        register_ui_pass_tracker(&ctx);
+        let tex2 = ctx.load_texture("page-0-shot", egui::ColorImage::filled([64, 64], egui::Color32::WHITE), egui::TextureOptions::LINEAR);
+        app.views[0].seed_page_texture_for_test(0, tex2);
+        app.window_hidden_since = Some(std::time::Instant::now() - crate::canvas::PARK_POOL_AFTER);
+        let out = ctx.run_ui(hidden_input, |ui| app.maintain_hidden_window(ui.ctx()));
+        out.drop_without_applying_deltas();
+        assert_eq!(app.views[0].raster_memory().page_count, 1, "forced hidden UI pass keeps active rasters");
         assert!(!app.window_idle_released);
     }
 }

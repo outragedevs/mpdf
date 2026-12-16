@@ -365,6 +365,7 @@ impl DocView {
         self.thumb_demand.clear();
         self.frame_queue.clear();
         self.frame_visible.clear();
+        self.frame_visible_tiles.clear();
     }
 
     pub(crate) fn need_thumbnail(&mut self, page: usize, visible: bool) {
@@ -396,6 +397,20 @@ impl DocView {
         }
     }
 
+    /// Cancel pending render work on `pool` without dropping already-uploaded GPU textures
+    /// (used when parking pools on GPU backends while the window is hidden).
+    pub(crate) fn clear_pending_renders(&mut self, pool: &RenderPool) {
+        let queued = !self.last_queue.is_empty();
+        self.last_queue.clear();
+        self.pane.shared = false;
+        if queued {
+            pool.set_queue(Vec::new());
+        }
+        if !pool.is_inline() {
+            while pool.try_recv().is_some() {}
+        }
+    }
+
     /// The view's half of [`DocView::suspend_rendering`]: its rasters and its demand go, and its
     /// document's pool is left alone. On its own for a view whose document another view on screen
     /// renders through the same pool (split view).
@@ -409,6 +424,7 @@ impl DocView {
         self.stale_thumbs.clear();
         self.stale_tiles.clear();
         self.frame_demanded.clear();
+        self.frame_visible_tiles.clear();
         self.frame_demanded_tiles.clear();
         self.frame_tile_tags.clear();
         self.waiting_since.clear();
@@ -533,10 +549,16 @@ impl DocView {
         // stay while the tile budget has room (#2196), so small pans or zoom-backs hit warm cache.
         // Once total cached tiles exceed `tile_budget`, evict non-demanded tiles (off-screen pages,
         // then earlier zooms, then farthest panned-away tiles of visible pages) so panning across a
-        // deeply zoomed page never grows tile RAM without bound.
+        // deeply zoomed page never grows tile RAM without bound. Visible tiles recorded before
+        // pan/zoom-hold filtering stay protected even when `frame_queue` is held.
+        for &(_, visible_tag, _, _) in &self.frame_visible_tiles {
+            tile_tags.insert(visible_tag);
+        }
         self.frame_demanded_tiles = tiles.clone();
         self.frame_tile_tags = tile_tags.clone();
-        self.tiles.retain(|key, _| tiles.contains(key) || !tile_tags.contains(&key.1) || self.frame_visible.contains(&key.0));
+        self.tiles.retain(|key, _| {
+            tiles.contains(key) || self.frame_visible_tiles.contains(key) || !tile_tags.contains(&key.1) || self.frame_visible.contains(&key.0)
+        });
         self.evict_tiles_to_budget(0);
         self.stale_tiles.retain(|key| self.tiles.contains_key(key));
         queue.extend(grid);
@@ -832,10 +854,10 @@ impl DocView {
             self.tiles.remove(&key);
             let limit = tile_budget(self.renderer);
             let retained = self.evict_tiles_to_budget(bytes);
-            // A tile demanded by the current viewport is always admitted (after evicting any
-            // off-viewport tiles above budget); a late or off-viewport tile is taken only if it
-            // still fits within the tile allowance.
-            self.frame_demanded_tiles.contains(&key) || bytes <= limit.saturating_sub(retained)
+            // A tile demanded or visible in the current viewport is always admitted (after
+            // evicting any off-viewport tiles above budget); a late or off-viewport tile is taken
+            // only if it still fits within the tile allowance.
+            self.frame_demanded_tiles.contains(&key) || self.frame_visible_tiles.contains(&key) || bytes <= limit.saturating_sub(retained)
         } else {
             let thumb = req.tag & THUMB_TAG != 0;
             let page_limit = self.on_screen_page_budget(if visible { bytes } else { 0 }, Some(req.page));
@@ -862,8 +884,9 @@ impl DocView {
     }
 
     /// Evict non-demanded cached tiles until `retained + incoming_bytes <= tile_budget`, keeping
-    /// every tile demanded by the current viewport (`frame_demanded_tiles`). Evicts off-screen
-    /// pages first, then earlier zoom scales, then the farthest panned-away tiles of visible pages.
+    /// every tile visible or demanded by the current viewport (`frame_visible_tiles` and
+    /// `frame_demanded_tiles`). Evicts off-screen pages first, then earlier zoom scales, then the
+    /// farthest panned-away tiles of visible pages.
     fn evict_tiles_to_budget(&mut self, incoming_bytes: usize) -> usize {
         let limit = tile_budget(self.renderer);
         let mut retained = self.tiles.values().fold(0usize, |n, tex| n.saturating_add(texture_bytes(tex)));
@@ -871,7 +894,7 @@ impl DocView {
             return retained;
         }
         let mut sums: HashMap<usize, (u128, u128, u128)> = HashMap::new();
-        for &(page, _, tx, ty) in &self.frame_demanded_tiles {
+        for &(page, _, tx, ty) in self.frame_visible_tiles.iter().chain(self.frame_demanded_tiles.iter()) {
             let entry = sums.entry(page).or_insert((0, 0, 0));
             entry.0 = entry.0.saturating_add(u128::from(tx));
             entry.1 = entry.1.saturating_add(u128::from(ty));
@@ -880,10 +903,14 @@ impl DocView {
         let centroids: HashMap<usize, (u64, u64)> =
             sums.into_iter().filter(|(_, (_, _, n))| *n > 0).map(|(p, (sx, sy, n))| (p, ((sx / n) as u64, (sy / n) as u64))).collect();
         while retained.saturating_add(incoming_bytes) > limit {
-            let victim = self.tiles.keys().copied().filter(|k| !self.frame_demanded_tiles.contains(k)).max_by_key(|k| {
-                let dist = centroids.get(&k.0).map_or(u64::MAX, |&(cx, cy)| u64::from(k.2).abs_diff(cx).saturating_add(u64::from(k.3).abs_diff(cy)));
-                (!self.frame_visible.contains(&k.0), !self.frame_tile_tags.contains(&k.1), k.0.abs_diff(self.current), dist, *k)
-            });
+            let victim =
+                self.tiles.keys().copied().filter(|k| !self.frame_demanded_tiles.contains(k) && !self.frame_visible_tiles.contains(k)).max_by_key(
+                    |k| {
+                        let dist =
+                            centroids.get(&k.0).map_or(u64::MAX, |&(cx, cy)| u64::from(k.2).abs_diff(cx).saturating_add(u64::from(k.3).abs_diff(cy)));
+                        (!self.frame_visible.contains(&k.0), !self.frame_tile_tags.contains(&k.1), k.0.abs_diff(self.current), dist, *k)
+                    },
+                );
             let Some(key) = victim else { break };
             if let Some(old) = self.tiles.remove(&key) {
                 self.stale_tiles.remove(&key);
