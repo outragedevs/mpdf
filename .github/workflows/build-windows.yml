@@ -65,7 +65,7 @@ jobs:
         run: |
           $short = $env:PDFCRAFT_BUILD_SHA.Substring(0, [Math]::Min(8, $env:PDFCRAFT_BUILD_SHA.Length))
           $env:PDFCRAFT_BUILD_LABEL = "test.$short"
-          ./packaging/windows/package.ps1 -Arch x64
+          ./packaging/windows/package.ps1 -Arch x64 -WithoutTemplates
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mpdf-windows-x64
