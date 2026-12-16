@@ -165,7 +165,7 @@ impl Exporter {
         format: ImageFormat,
         sink: impl FnMut(usize, Vec<u8>) -> Result<(), String>,
     ) -> Result<(), String> {
-        let workers = self.image_workers(pages, dpi);
+        let workers = self.image_workers(pages, dpi, format);
         self.images_on(workers, pages, dpi, format, sink)
     }
 
@@ -268,10 +268,10 @@ impl Exporter {
 
     /// How many pages [`Exporter::images`] draws at once: bounded by the engine's global
     /// render-thread cap, [`MAX_IMAGE_WORKERS`], and [`IMAGE_MEMORY`] (including each worker's
-    /// 64 MiB `PageRenderer` decoded-image cache).
-    fn image_workers(&self, pages: &[usize], dpi: f64) -> usize {
+    /// 64 MiB `PageRenderer` decoded-image cache and format-specific encoder peak buffers).
+    fn image_workers(&self, pages: &[usize], dpi: f64, format: ImageFormat) -> usize {
         let cores = crate::render_thread_count().clamp(1, MAX_IMAGE_WORKERS);
-        image_workers_for_cores(pages, &self.sizes, dpi, cores)
+        image_workers_for_cores(pages, &self.sizes, dpi, format, cores)
     }
 
     /// The reading-order text of a page.
@@ -411,20 +411,26 @@ fn check_raster(width: u32, height: u32, premultiplied: &[u8]) -> Result<(), Str
 
 /// Pure worker-count helper for [`Exporter::image_workers`] so tests can verify memory budgeting
 /// and global render-thread capping deterministically.
-fn image_workers_for_cores(pages: &[usize], sizes: &[(f32, f32)], dpi: f64, cores: usize) -> usize {
+fn image_workers_for_cores(pages: &[usize], sizes: &[(f32, f32)], dpi: f64, format: ImageFormat, cores: usize) -> usize {
     if pages.len() < 2 {
         return 1;
     }
     let cores = cores.clamp(1, MAX_IMAGE_WORKERS);
     let clamped_dpi = dpi.clamp(18.0, 1200.0);
-    // The raster (RGBA) is dropped before compression, leaving RGB (3 B/px) + encoder scratch and
-    // output (~5 B/px) plus each worker's 64 MiB `PageRenderer` decoded-image cache.
+    // The RGBA raster is dropped before compression. PNG keeps RGB (3 B/px), compressed bands,
+    // and the assembled output buffer simultaneously (~10 B/px worst-case on poorly compressible
+    // pages), while JPEG and TIFF need less (~8 B/px). Each worker also owns a 64 MiB
+    // `PageRenderer` decoded-image cache.
+    let bytes_per_px = match format {
+        ImageFormat::Png => 10.0,
+        ImageFormat::Jpeg { .. } | ImageFormat::Tiff => 8.0,
+    };
     let largest = pages
         .iter()
         .filter_map(|p| {
             let (w, h) = *sizes.get(*p)?;
             let k = f64::from(pdfcraft_render::effective_scale(w, h, (clamped_dpi / 72.0) as f32));
-            Some((f64::from(w) * k).ceil() * (f64::from(h) * k).ceil() * 8.0)
+            Some((f64::from(w) * k).ceil() * (f64::from(h) * k).ceil() * bytes_per_px)
         })
         .fold(0.0, f64::max);
     let per_worker = largest + WORKER_RENDERER_CACHE_BYTES;
@@ -573,14 +579,21 @@ mod raster_tests {
         let pages: Vec<usize> = (0..10).collect();
         let a4 = vec![(595.0, 842.0); 10];
         let a3 = vec![(842.0, 1191.0); 10];
-        // A4 at 300 DPI: ~66 MiB scratch + 64 MiB PageRenderer cache ≈ 130 MiB/worker -> 2 workers in 384 MiB.
-        assert_eq!(super::image_workers_for_cores(&pages, &a4, 300.0, 4), 2);
-        // A4 at 150 DPI: ~17 MiB scratch + 64 MiB cache ≈ 81 MiB/worker -> up to 4, capped by global threads.
-        assert_eq!(super::image_workers_for_cores(&pages, &a4, 150.0, 4), 4);
-        assert_eq!(super::image_workers_for_cores(&pages, &a4, 150.0, 3), 3);
-        // A3 at 300 DPI: ~133 MiB scratch + 64 MiB cache ≈ 197 MiB/worker -> 1 worker in 384 MiB.
-        assert_eq!(super::image_workers_for_cores(&pages, &a3, 300.0, 4), 1);
+        let large = vec![(800.0, 1100.0); 10]; // ~15.3 MP at 300 DPI
+        // A4 at 300 DPI: ~83 MiB PNG / ~66 MiB JPEG + 64 MiB PageRenderer cache -> 2 workers in 384 MiB.
+        assert_eq!(super::image_workers_for_cores(&pages, &a4, 300.0, ImageFormat::Png, 4), 2);
+        assert_eq!(super::image_workers_for_cores(&pages, &a4, 300.0, ImageFormat::Jpeg { quality: 85 }, 4), 2);
+        // Large ~15.3 MP page at 300 DPI: PNG needs ~146 MiB + 64 MiB = 210 MiB (> half of 384 MiB) -> 1 worker,
+        // whereas JPEG needs ~117 MiB + 64 MiB = 181 MiB -> 2 workers.
+        assert_eq!(super::image_workers_for_cores(&pages, &large, 300.0, ImageFormat::Png, 4), 1);
+        assert_eq!(super::image_workers_for_cores(&pages, &large, 300.0, ImageFormat::Jpeg { quality: 85 }, 4), 2);
+        // A4 at 150 DPI: capped by global render threads.
+        assert_eq!(super::image_workers_for_cores(&pages, &a4, 150.0, ImageFormat::Png, 4), 4);
+        assert_eq!(super::image_workers_for_cores(&pages, &a4, 150.0, ImageFormat::Png, 3), 3);
+        // A3 at 300 DPI: 1 worker for both PNG and JPEG.
+        assert_eq!(super::image_workers_for_cores(&pages, &a3, 300.0, ImageFormat::Png, 4), 1);
+        assert_eq!(super::image_workers_for_cores(&pages, &a3, 300.0, ImageFormat::Jpeg { quality: 85 }, 4), 1);
         // Single page never spawns a worker pool.
-        assert_eq!(super::image_workers_for_cores(&[0], &a4, 150.0, 4), 1);
+        assert_eq!(super::image_workers_for_cores(&[0], &a4, 150.0, ImageFormat::Png, 4), 1);
     }
 }

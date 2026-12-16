@@ -1304,6 +1304,10 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("couldn't prepare document handoff: {e}", "Dokumentübergabe konnte nicht vorbereitet werden: {e}"),
     ("couldn't start document handoff worker: {e}", "Hintergrundprozess für die Dokumentübergabe konnte nicht gestartet werden: {e}"),
     ("couldn't find the application executable: {e}", "Programmdatei konnte nicht gefunden werden: {e}"),
+    (
+        "Print as image exceeded the {limit} MiB memory limit on page {page}. Choose a lower DPI or a smaller page range.",
+        "Als Bild drucken hat das Speicherlimit von {limit} MiB auf Seite {page} überschritten. Wähle eine niedrigere Auflösung (DPI) oder einen kleineren Seitenbereich.",
+    ),
 ];
 
 /// This fork's German for plural wordings ([`trn`]) no catalog has as a plural: the English

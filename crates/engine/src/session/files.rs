@@ -189,7 +189,7 @@ impl Session {
                     distinct.push(p);
                 }
             }
-            let pictures = print_raster::rasterize_doc(doc, &distinct, raster, settings.content).map_err(EditError::Print)?;
+            let pictures = print_raster::rasterize_doc(doc, &distinct, raster, settings.content)?;
             let remapped = print::Settings {
                 pages: settings.pages.iter().map(|p| distinct.iter().position(|d| d == p).unwrap_or(0)).collect(),
                 content: print::Content::Document,
