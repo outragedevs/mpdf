@@ -274,7 +274,7 @@ impl PdfCraftApp {
             Err(e) => {
                 if deskew_only
                     && matches!(e, EditError::ScanCleanMemoryLimit { .. })
-                    && self.dialog.is_none()
+                    && !self.modal_open()
                     && self.active_ids().is_some_and(|(_, active)| active == doc)
                 {
                     // One-click Straighten runs on the whole document; open the Enhance dialog
