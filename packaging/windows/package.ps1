@@ -25,7 +25,12 @@ param(
   # -SkipBuild only: the existing binaries were built without CRAFT_FONTS_DIR, so they embed no
   # craft-fonts faces. Without CRAFT_FONTS_DIR this assertion is required: package.ps1 cannot
   # otherwise know whether the binaries need the fonts' OFL notices.
-  [switch] $BuiltWithoutCraftFonts
+  [switch] $BuiltWithoutCraftFonts,
+  # Build-only (cannot be combined with -SkipBuild): explicitly build a test/CI package without
+  # private office templates (PDFCRAFT_TEMPLATES_DIR). Without this switch, package.ps1 requires
+  # PDFCRAFT_TEMPLATES_DIR during cargo build so a production build cannot accidentally ship
+  # without the office cover sheet and stamp buttons.
+  [switch] $WithoutTemplates
 )
 $ErrorActionPreference = 'Stop'
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
@@ -38,6 +43,18 @@ if ($BuiltWithoutCraftFonts -and $env:CRAFT_FONTS_DIR) {
 }
 if ($SkipBuild -and -not $env:CRAFT_FONTS_DIR -and -not $BuiltWithoutCraftFonts) {
   throw 'package.ps1 -SkipBuild needs CRAFT_FONTS_DIR to stage the OFL notices of embedded craft-fonts, or -BuiltWithoutCraftFonts when the binaries were built without it.'
+}
+if ($WithoutTemplates -and $SkipBuild) {
+  throw '-WithoutTemplates controls cargo build and cannot be combined with -SkipBuild.'
+}
+if (-not $SkipBuild) {
+  $TemplatesDir = if ($env:PDFCRAFT_TEMPLATES_DIR) { $env:PDFCRAFT_TEMPLATES_DIR.Trim() } else { '' }
+  if ($WithoutTemplates -and $TemplatesDir) {
+    throw '-WithoutTemplates cannot be combined with PDFCRAFT_TEMPLATES_DIR.'
+  }
+  if (-not $WithoutTemplates -and -not $TemplatesDir) {
+    throw 'package.ps1 requires PDFCRAFT_TEMPLATES_DIR so release packages embed the office templates, or pass -WithoutTemplates for a test/CI build without them.'
+  }
 }
 
 function Invoke-Native([string] $What, [scriptblock] $Block) {
@@ -56,6 +73,16 @@ if (-not $Version) {
   }
 }
 if (-not $Version) { throw 'could not read [workspace.package] version from Cargo.toml' }
+$safeLabel = if ($env:PDFCRAFT_BUILD_LABEL) { ($env:PDFCRAFT_BUILD_LABEL.Trim() -replace '[^A-Za-z0-9._-]', '-') } else { '' }
+if (-not $env:PDFCRAFT_VERSION) {
+  if ($safeLabel) {
+    $Version = "$Version-$safeLabel"
+  } elseif ($WithoutTemplates) {
+    $Version = "$Version-notemplates"
+  }
+} elseif ($WithoutTemplates -and $Version -notmatch '-') {
+  $Version = "$Version-notemplates"
+}
 # MSI ProductVersion is numeric (major.minor.build); pre-release tags are dropped there.
 $MsiVersion = ($Version -split '-')[0]
 
@@ -67,16 +94,28 @@ New-Item -ItemType Directory -Force -Path $Dist | Out-Null
 if (-not $env:PDFCRAFT_BUILD_SHA) { $env:PDFCRAFT_BUILD_SHA = (git -C $Root rev-parse HEAD 2>$null) }
 if (-not $env:PDFCRAFT_BUILD_DATE) { $env:PDFCRAFT_BUILD_DATE = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd') }
 
-Write-Output "PdfCraft $Version for Windows $Arch ($Target)"
+Write-Output "mPDF $Version for Windows $Arch ($Target)"
 
 if (-not $SkipBuild) {
   # Static CRT: no VC++ redistributable needed. Scoped to the target so host build scripts and
   # proc-macros are unaffected.
   $flagVar = 'CARGO_TARGET_' + ($Target.ToUpper() -replace '-', '_') + '_RUSTFLAGS'
-  [Environment]::SetEnvironmentVariable($flagVar, '-C target-feature=+crt-static')
-  # Fail the build (rather than warn) if the icon/VERSIONINFO can't be embedded.
-  $env:PDFCRAFT_REQUIRE_WINRES = '1'
-  Invoke-Native "cargo build ($Target)" { cargo build --release --locked -p pdfcraft -p pdfcraft-cli --target $Target }
+  $prevFlag = [Environment]::GetEnvironmentVariable($flagVar)
+  $prevWinres = $env:PDFCRAFT_REQUIRE_WINRES
+  $prevTemplatesReq = $env:PDFCRAFT_TEMPLATES_REQUIRED
+  try {
+    [Environment]::SetEnvironmentVariable($flagVar, '-C target-feature=+crt-static')
+    # Fail the build (rather than warn) if the icon/VERSIONINFO can't be embedded.
+    $env:PDFCRAFT_REQUIRE_WINRES = '1'
+    $env:PDFCRAFT_TEMPLATES_REQUIRED = if ($WithoutTemplates) { '0' } else { '1' }
+    Invoke-Native "cargo build ($Target)" { cargo build --release --locked -p pdfcraft -p pdfcraft-cli --target $Target }
+  } finally {
+    [Environment]::SetEnvironmentVariable($flagVar, $prevFlag)
+    [Environment]::SetEnvironmentVariable('PDFCRAFT_REQUIRE_WINRES', $prevWinres)
+    [Environment]::SetEnvironmentVariable('PDFCRAFT_TEMPLATES_REQUIRED', $prevTemplatesReq)
+  }
+} else {
+  Write-Output 'Skipping cargo build: packaging pre-built binaries as-is (verify PDFCRAFT_TEMPLATES_DIR was set as intended at build time).'
 }
 
 $Bin = Join-Path $TargetDir "$Target\release"
@@ -169,7 +208,7 @@ foreach ($f in 'NOTICE', 'LICENSE-document.txt') {
   Copy-Item (Join-Path $Stage $f) $Portable
 }
 Copy-Item -Recurse $Models (Join-Path $Portable 'models')
-foreach ($f in 'README.md', 'LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE') {
+foreach ($f in 'LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE') {
   $p = Join-Path $Root $f
   if (Test-Path $p) { Copy-Item $p $Portable }
 }

@@ -1646,11 +1646,11 @@ fn dialog_shortcuts(ui: &mut egui::Ui) -> bool {
 /// `Dialog::About` content. Returns `false` when it has its own buttons and no footer is wanted.
 fn dialog_about(ui: &mut egui::Ui) -> bool {
     let t = Tokens::get(ui.ctx());
-    // Tabs About · Contributors · Models.
+    // Tabs About · Contributors.
     let tab_id = egui::Id::unique("about_tab");
     let mut tab = ui.data_mut(|d| d.get_temp::<u8>(tab_id)).unwrap_or(0);
     ui.horizontal_wrapped(|ui| {
-        for (i, label) in ["About", "Contributors", "Models"].into_iter().enumerate() {
+        for (i, label) in ["About", "Contributors"].into_iter().enumerate() {
             let i = i as u8;
             if widgets::mode_tab(ui, tl!(label), tab == i).clicked() {
                 tab = i;
@@ -1661,7 +1661,6 @@ fn dialog_about(ui: &mut egui::Ui) -> bool {
     ui.separator();
     match tab {
         1 => crate::credits::contributors_ui(ui),
-        2 => crate::credits::models_ui(ui),
         _ => {
             ui.label(egui::RichText::new(crate::i18n::product_name()).font(theme::semibold(20.0)));
             ui.label(crate::i18n::fmt(tl!("Version {v}"), &[("v", &pdfcraft_engine::build_info::version())]));
@@ -1675,9 +1674,11 @@ fn dialog_about(ui: &mut egui::Ui) -> bool {
                 .small(),
             );
             ui.add_space(12.0);
-            // Plain text naming the original (its licence and NOTICE ship too). The name goes in
-            // after translation, so the interface's own renaming doesn't turn it into this app's.
-            let based_on = crate::i18n::fmt(tl!("Based on {name}, an open-source PDF application."), &[("name", "PdfCraft")]);
+            // Plain text naming the original and its base release (its licence and NOTICE ship
+            // too). The name goes in after translation, so the interface's own renaming doesn't
+            // turn it into this app's.
+            let upstream = pdfcraft_engine::build_info::upstream_name();
+            let based_on = crate::i18n::fmt(tl!("Based on {name}, an open-source PDF application."), &[("name", upstream.as_str())]);
             ui.label(egui::RichText::new(based_on).color(t.text_muted).small());
         }
     }

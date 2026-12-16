@@ -11,11 +11,15 @@ disagree, this section wins.
 - **Upstream is read-only.** `upstream` is fetched and never pushed to. Changes are carried over
   from it by hand, release by release, after review and tests. Nothing here is proposed back
   from this repository.
-- **Names.** The interface says mPDF (`i18n::set_brand` in `apps/pdfcraft/src/main.rs`); the
+- **Names and version.** The interface says mPDF (`i18n::set_brand` in `apps/pdfcraft/src/main.rs`); the
   executables are `mpdf` and `mpdf-cli` (`[[bin]]` in the two app manifests), the data folders
   are `mPDF` (`mPDFData` in a portable copy) and the log is `mpdf.log`. Crate and package names
   stay `pdfcraft`, as do the `PDFCRAFT_*` environment variables, so changes from upstream apply
   with few conflicts. mPDF does not read or move a PdfCraft installation's settings.
+  mPDF uses its own SemVer release sequence starting at `1.0.0` (`[workspace.package] version` in
+  `Cargo.toml`), independent of PdfCraft's version; the upstream PdfCraft release it is based on
+  stays recorded in `upstream-release.rev` and is shown in About and diagnostics via
+  `pdfcraft_engine::build_info::upstream_name()`.
   Strings this fork adds get their German in `LOCAL_DE` (`crates/ui-egui/src/i18n.rs`).
 - **CI.** The only workflow is `.github/workflows/build-windows.yml`. The rules below about
   shared `craft-common-actions` workflows, upstream issues and pull-request etiquette describe
