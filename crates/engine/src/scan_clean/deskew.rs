@@ -68,6 +68,8 @@ pub(crate) enum DeskewOutcome {
     TooSkewed(f64),
     /// Rotating by the detected angle would push foreground content outside the image bounds.
     WouldClipEdges,
+    /// Not enough memory to allocate the rotated output buffer.
+    OutOfMemory,
 }
 
 /// Internal result of skew angle estimation, carrying the Otsu ink threshold used for edge-clip
@@ -107,10 +109,11 @@ pub(crate) fn deskew_samples(data: &[u8], components: usize, width: u32, height:
     let Some((shift_x, shift_y)) = fit_rotated_ink(data, components, w, h, angle, content_thresh) else {
         return DeskewOutcome::WouldClipEdges;
     };
-    let Some(rotated) = rotate_samples(data, components, w, h, angle, (shift_x, shift_y), bilevel, fill) else {
-        return DeskewOutcome::TooSmall;
-    };
-    DeskewOutcome::Straightened { data: rotated, angle_deg: angle }
+    match rotate_samples(data, components, w, h, angle, (shift_x, shift_y), bilevel, fill) {
+        Ok(rotated) => DeskewOutcome::Straightened { data: rotated, angle_deg: angle },
+        Err(RotateError::OutOfMemory) => DeskewOutcome::OutOfMemory,
+        Err(RotateError::Invalid) => DeskewOutcome::TooSmall,
+    }
 }
 
 /// Estimate the skew angle of `data` in degrees.
@@ -480,6 +483,11 @@ struct RotateGrid {
     fill: [u8; 3],
 }
 
+enum RotateError {
+    Invalid,
+    OutOfMemory,
+}
+
 /// Rotate `data` by `−angle_deg` around its centre and translate by `shift` so all ink stays
 /// within bounds (inverse map subtracts `shift` and rotates clockwise by `+angle_deg`).
 #[allow(clippy::too_many_arguments)]
@@ -492,10 +500,10 @@ fn rotate_samples(
     shift: (f64, f64),
     bilevel: bool,
     fill: [u8; 3],
-) -> Option<Vec<u8>> {
-    let total = w.checked_mul(h)?.checked_mul(components)?;
+) -> Result<Vec<u8>, RotateError> {
+    let total = w.checked_mul(h).and_then(|n| n.checked_mul(components)).ok_or(RotateError::Invalid)?;
     if data.len() != total || w == 0 || h == 0 {
-        return None;
+        return Err(RotateError::Invalid);
     }
     let phi = angle_deg.to_radians();
     let grid = RotateGrid {
@@ -511,14 +519,16 @@ fn rotate_samples(
         sin: phi.sin(),
         fill,
     };
-    let mut out = vec![255u8; total];
+    let mut out = Vec::new();
+    out.try_reserve_exact(total).map_err(|_| RotateError::OutOfMemory)?;
+    out.resize(total, 255u8);
 
     if bilevel {
         rotate_nearest(data, &mut out, &grid);
     } else {
         rotate_bilinear(data, &mut out, &grid);
     }
-    Some(out)
+    Ok(out)
 }
 
 fn rotate_nearest(data: &[u8], out: &mut [u8], g: &RotateGrid) {

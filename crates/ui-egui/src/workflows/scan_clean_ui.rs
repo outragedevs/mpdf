@@ -140,6 +140,9 @@ fn summary(r: &ScanCleanReport, deskew_only: bool) -> String {
 /// Translate known scan-clean engine error wordings into the active UI language, falling back
 /// to the engine text for anything else.
 fn localize_scan_clean_error(err: &EditError) -> String {
+    if matches!(err, EditError::ScanCleanMemoryLimit { .. }) {
+        return crate::app::edit_error_text(err);
+    }
     let raw = err.to_string();
     if let Some(rest) = raw.strip_prefix("cleaning up the scans failed unexpectedly (").and_then(|s| s.strip_suffix(')')) {
         return crate::i18n::fmt(tl!("cleaning up the scans failed unexpectedly ({m})"), &[("m", rest)]);

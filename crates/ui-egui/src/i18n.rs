@@ -1308,6 +1308,11 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Print as image exceeded the {limit} MiB memory limit on page {page}. Choose a lower DPI or a smaller page range.",
         "Als Bild drucken hat das Speicherlimit von {limit} MiB auf Seite {page} überschritten. Wähle eine niedrigere Auflösung (DPI) oder einen kleineren Seitenbereich.",
     ),
+    (
+        "Enhancing scans exceeded the {limit} MiB memory limit on page {page}. Choose a smaller page range.",
+        "Die Scan-Bereinigung hat das Speicherlimit von {limit} MiB auf Seite {page} überschritten. Wähle einen kleineren Seitenbereich.",
+    ),
+    ("not enough memory to straighten this image", "nicht genug Speicher, um dieses Bild zu begradigen"),
 ];
 
 /// This fork's German for plural wordings ([`trn`]) no catalog has as a plural: the English

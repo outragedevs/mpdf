@@ -39,6 +39,8 @@ pub enum EditError {
     Print(String),
     #[error("print as image exceeded the {limit_mib} MiB memory limit on page {page} (try a lower DPI or smaller page range)")]
     PrintMemoryLimit { limit_mib: usize, page: usize },
+    #[error("enhancing scans exceeded the {limit_mib} MiB memory limit on page {page} (try a smaller page range)")]
+    ScanCleanMemoryLimit { limit_mib: usize, page: usize },
     #[error("{0}")]
     Accessibility(String),
     #[error(transparent)]

@@ -167,15 +167,22 @@ pub fn encode_samples(old: &Stream, samples: &Samples, quality: u8) -> Option<St
             return None;
         }
         d.set(b"BitsPerComponent".to_vec(), Object::Int(1));
-        return Some(Stream::flate(d, &pack_bits(data, w, h, *inverted)?));
+        let packed = pack_bits(data, w, h, *inverted)?;
+        let stream = Stream::flate(d, &packed);
+        drop(packed);
+        // `Stream::flate` reserves ~50% of input capacity inside `Bytes`; copy into an exact-sized
+        // `Vec` so multi-page jobs do not retain megabytes of unused encoder capacity per image.
+        return Some(Stream::from_raw(stream.dict, stream.raw.to_vec()));
     }
     d.set(b"BitsPerComponent".to_vec(), Object::Int(8));
     if *as_jpeg {
-        let bytes = jpeg(data, n, w, h, quality)?;
+        let mut bytes = jpeg(data, n, w, h, quality)?;
+        bytes.shrink_to_fit();
         d.set(b"Filter".to_vec(), Object::name("DCTDecode"));
         Some(Stream::from_raw(d, bytes))
     } else {
-        Some(Stream::flate(d, data))
+        let stream = Stream::flate(d, data);
+        Some(Stream::from_raw(stream.dict, stream.raw.to_vec()))
     }
 }
 
