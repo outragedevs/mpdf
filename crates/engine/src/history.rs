@@ -232,7 +232,9 @@ impl Editor {
             let delta = snapshot_delta(&self.undo[i].1, &self.undo[i].5, &seen_bases, &seen_streams);
             let next = used.saturating_add(delta.bytes);
             let is_newest = i + 1 == self.undo.len();
-            if !is_newest && next > max_extra_bytes {
+            // Never drop a zero-cost step (e.g. light edits sharing the mandatory newest step's
+            // base): dropping it would free 0 bytes.
+            if !is_newest && delta.bytes > 0 && next > max_extra_bytes {
                 self.undo.drain(..=i);
                 break;
             }
@@ -242,7 +244,7 @@ impl Editor {
         for i in (0..self.redo.len()).rev() {
             let delta = snapshot_delta(&self.redo[i].1, &self.redo[i].5, &seen_bases, &seen_streams);
             let next = used.saturating_add(delta.bytes);
-            if next > max_extra_bytes {
+            if delta.bytes > 0 && next > max_extra_bytes {
                 self.redo.drain(..=i);
                 break;
             }
@@ -484,9 +486,12 @@ mod tests {
         assert_eq!(editor.undo.len(), 2, "only the 2 newest saved bases fit within budget");
         assert!(editor.extra_history_bytes() <= budget);
 
-        // Even when budget is smaller than a single revision, the newest undo step survives.
+        // Even when budget is smaller than a single revision, the newest undo step survives —
+        // and earlier zero-cost steps sharing that exact same base survive alongside it.
+        let shared_old = editor.undo[1].1.clone();
+        editor.undo.insert(1, snap("SameBase", shared_old));
         editor.trim_history_to_budget(1024);
-        assert_eq!(editor.undo.len(), 1, "at least one undo step is always preserved");
+        assert_eq!(editor.undo.len(), 2, "newest undo step plus zero-cost steps sharing its base survive");
     }
 
     #[test]

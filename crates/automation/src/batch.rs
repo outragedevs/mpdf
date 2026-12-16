@@ -73,8 +73,9 @@ impl<'a> Recipe<'a> {
     }
 
     /// Run the recipe's steps on the file at `path` in a fresh session; returns the output bytes
-    /// and a report entry per step.
-    fn process(&self, path: &Path) -> Result<(Arc<Vec<u8>>, Vec<Value>)> {
+    /// and a report entry per step. `cached_recognizers` keeps one OCR model instance alive across
+    /// all files of the batch so models are loaded at most once and dropped when `doc_batch` ends.
+    fn process(&self, path: &Path, cached_recognizers: &mut Option<ocr::Recognizers>) -> Result<(Arc<Vec<u8>>, Vec<Value>)> {
         // A fresh session per file bounds retained document state and never touches caller tabs.
         // It keeps the caller's JavaScript preference, set before any open runs open-time scripts.
         let mut session = Session::new();
@@ -92,9 +93,12 @@ impl<'a> Recipe<'a> {
             match *step {
                 "convert" => bytes = session.convert_to_pdf(name, &bytes)?.1,
                 "ocr" => {
-                    let recognizers = ocr::recognizers().map_err(failed)?;
+                    let recognizers = match cached_recognizers {
+                        Some(r) => r,
+                        None => cached_recognizers.insert(ocr::recognizers().map_err(failed)?),
+                    };
                     let result =
-                        ocr::recognize_file(name, bytes, None, self.ocr.clone(), &recognizers, self.javascript, |_, _| true).map_err(failed)?;
+                        ocr::recognize_file(name, bytes, None, self.ocr.clone(), recognizers, self.javascript, |_, _| true).map_err(failed)?;
                     log.push(
                         json!({"step":"ocr","words":result.words(),"skipped_pages":result.pages.iter().filter(|p| p.skipped.is_some()).count()}),
                     );
@@ -222,6 +226,7 @@ impl Automation {
         let (mut completed, mut failed_count) = (0, 0);
         let mut stopped = false;
         let mut planned_outputs: HashSet<PathBuf> = HashSet::new();
+        let mut batch_recognizers: Option<ocr::Recognizers> = None;
         for (path, relative) in discovery.files {
             if stopped || !recipe.accepts(&path) {
                 files.push(json!({"path":path.to_string_lossy(),"status":"skipped","reason":if stopped {"stopped after error"} else {"unsupported input extension"}}));
@@ -262,7 +267,7 @@ impl Automation {
                 if linked(&path.symlink_metadata().map_err(failed)?) || absolute(&current)? != path {
                     return Err(failed("input path changed after discovery"));
                 }
-                let (bytes, log) = recipe.process(&current)?;
+                let (bytes, log) = recipe.process(&current, &mut batch_recognizers)?;
                 let target = out.join(relative).with_extension("pdf");
                 let target = self.resolve(target.to_str().ok_or_else(|| failed("output path is not UTF-8"))?, true)?;
                 if !target.starts_with(&out) {
