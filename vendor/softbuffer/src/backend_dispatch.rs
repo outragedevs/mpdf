@@ -135,6 +135,16 @@ macro_rules! make_dispatch {
                     )*
                 }
             }
+
+            // PdfCraft patch: dispatch `release_buffer` (`Surface::release_buffer`).
+            fn release_buffer(&mut self) {
+                match self {
+                    $(
+                        $(#[$attr])*
+                        Self::$name(inner) => inner.release_buffer(),
+                    )*
+                }
+            }
         }
 
         impl<D: fmt::Debug, W: fmt::Debug> fmt::Debug for SurfaceDispatch<D, W> {

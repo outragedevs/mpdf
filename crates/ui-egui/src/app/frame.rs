@@ -135,21 +135,40 @@ impl PdfCraftApp {
 }
 
 impl PdfCraftApp {
-    pub(crate) fn finish_render_frame(&mut self, ctx: &egui::Context) {
-        self.leave_full_screen_on_unanswered_escape(ctx);
-        self.finish_document_copy(ctx);
-        // The Combine grid's thumbnails, whichever tab shows (renders under way still finish).
-        self.combine_thumbs_frame(ctx);
-        // Retire hidden documents before admitting the visible documents' textures, so the
-        // three cache limits apply to the application, regardless of how many tabs are open.
-        // On screen: the active tab, the comparison's old file side by side with it, and what
-        // split view's other pane shows.
-        let shown = self.views_on_screen();
-        // The raster allowances follow the painter (the CPU painter keeps a copy of each texture).
-        for view in &mut self.views {
-            view.renderer = self.effects.renderer;
+    /// Try to park `renderer` if it is parkable; returns `Some(delay)` if a retry is needed
+    /// while a worker finishes its current render, or registers a one-shot wakeup when a
+    /// watchdog-retired thread blocks parking.
+    fn try_park_renderer(renderer: &pdfcraft_render::RenderPool, ctx: &egui::Context) -> Option<std::time::Duration> {
+        match renderer.park_status() {
+            pdfcraft_render::ParkStatus::Idle => None,
+            pdfcraft_render::ParkStatus::Parkable => {
+                if renderer.park() {
+                    None
+                } else {
+                    match renderer.park_status() {
+                        pdfcraft_render::ParkStatus::Parkable => Some(std::time::Duration::from_secs(1)),
+                        pdfcraft_render::ParkStatus::BlockedByRetired => {
+                            let wake = ctx.clone();
+                            renderer.notify_when_retired_exit(move || wake.request_repaint());
+                            None
+                        }
+                        pdfcraft_render::ParkStatus::Idle => None,
+                    }
+                }
+            }
+            pdfcraft_render::ParkStatus::BlockedByRetired => {
+                // A watchdog-retired thread is preventing parking: request one wakeup when
+                // it finishes instead of polling at 1 Hz while the window is otherwise idle.
+                let wake = ctx.clone();
+                renderer.notify_when_retired_exit(move || wake.request_repaint());
+                None
+            }
         }
-        let now = std::time::Instant::now();
+    }
+
+    /// Suspend rasters on views not currently shown and park their render pools once they have
+    /// been hidden for [`crate::canvas::PARK_POOL_AFTER`]. Returns the soonest wakeup needed.
+    fn park_hidden_tabs(&mut self, ctx: &egui::Context, shown: &[usize], now: std::time::Instant) -> Option<std::time::Duration> {
         let shown_docs: std::collections::HashSet<DocId> = shown.iter().filter_map(|&i| self.views.get(i)).map(|v| v.id).collect();
         let mut next_park: Option<std::time::Duration> = None;
         for (i, view) in self.views.iter_mut().enumerate() {
@@ -169,18 +188,8 @@ impl PdfCraftApp {
                     pdfcraft_render::ParkStatus::Parkable => {
                         let elapsed = now.saturating_duration_since(since);
                         if elapsed >= crate::canvas::PARK_POOL_AFTER {
-                            if !doc.renderer.park() {
-                                match doc.renderer.park_status() {
-                                    pdfcraft_render::ParkStatus::Parkable => {
-                                        let retry = std::time::Duration::from_secs(1);
-                                        next_park = Some(next_park.map_or(retry, |cur| cur.min(retry)));
-                                    }
-                                    pdfcraft_render::ParkStatus::BlockedByRetired => {
-                                        let wake = ctx.clone();
-                                        doc.renderer.notify_when_retired_exit(move || wake.request_repaint());
-                                    }
-                                    pdfcraft_render::ParkStatus::Idle => {}
-                                }
+                            if let Some(retry) = Self::try_park_renderer(&doc.renderer, ctx) {
+                                next_park = Some(next_park.map_or(retry, |cur| cur.min(retry)));
                             }
                         } else {
                             let remaining = crate::canvas::PARK_POOL_AFTER.saturating_sub(elapsed);
@@ -188,15 +197,86 @@ impl PdfCraftApp {
                         }
                     }
                     pdfcraft_render::ParkStatus::BlockedByRetired => {
-                        // A watchdog-retired thread is preventing parking: request one wakeup when
-                        // it finishes instead of polling at 1 Hz while the window is otherwise idle.
                         let wake = ctx.clone();
                         doc.renderer.notify_when_retired_exit(move || wake.request_repaint());
                     }
                 }
             }
         }
-        if let Some(delay) = next_park {
+        next_park
+    }
+
+    /// Release regenerable raster textures across every open view and park every document's render
+    /// pool while the window is minimized or occluded. Returns `Some(delay)` if any pool was busy
+    /// mid-render and should be retried after `delay`, or `None` once all pools are idle (or
+    /// waiting on a watchdog-retired thread, which registers its own wakeup).
+    pub fn release_idle_resources(&mut self, ctx: &egui::Context) -> Option<std::time::Duration> {
+        self.window_idle_released = true;
+        let mut next_park: Option<std::time::Duration> = None;
+        let mut parked_docs = std::collections::HashSet::new();
+        for view in &mut self.views {
+            if let Some(doc) = self.session.get(view.id) {
+                view.suspend_rendering(&doc.renderer);
+                if parked_docs.insert(view.id)
+                    && let Some(retry) = Self::try_park_renderer(&doc.renderer, ctx)
+                {
+                    next_park = Some(next_park.map_or(retry, |cur| cur.min(retry)));
+                }
+            } else {
+                view.release_rasters();
+            }
+        }
+        next_park
+    }
+
+    /// Keep hidden-tab parking running while the window is minimized or occluded, and release
+    /// active-view rasters and render pools after [`crate::canvas::PARK_POOL_AFTER`].
+    pub(crate) fn maintain_hidden_window(&mut self, ctx: &egui::Context) {
+        if crate::effects::take_idle_release_request(ctx) {
+            let retry = self.release_idle_resources(ctx);
+            crate::effects::set_idle_release_retry(ctx, retry);
+            return;
+        }
+        let window_hidden = ctx.input(|i| i.viewport().visible() == Some(false) || i.viewport().minimized == Some(true));
+        if !window_hidden {
+            self.window_hidden_since = None;
+            self.window_idle_released = false;
+            return;
+        }
+        let now = std::time::Instant::now();
+        let since = *self.window_hidden_since.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(since);
+        if self.window_idle_released || elapsed >= crate::canvas::PARK_POOL_AFTER {
+            if let Some(delay) = self.release_idle_resources(ctx) {
+                ctx.request_repaint_after(delay);
+            }
+        } else {
+            let shown = self.views_on_screen();
+            let mut next = self.park_hidden_tabs(ctx, &shown, now);
+            let remaining = crate::canvas::PARK_POOL_AFTER.saturating_sub(elapsed);
+            next = Some(next.map_or(remaining, |cur| cur.min(remaining)));
+            if let Some(delay) = next {
+                ctx.request_repaint_after(delay);
+            }
+        }
+    }
+
+    pub(crate) fn finish_render_frame(&mut self, ctx: &egui::Context) {
+        self.leave_full_screen_on_unanswered_escape(ctx);
+        self.finish_document_copy(ctx);
+        // The Combine grid's thumbnails, whichever tab shows (renders under way still finish).
+        self.combine_thumbs_frame(ctx);
+        // Retire hidden documents before admitting the visible documents' textures, so the
+        // three cache limits apply to the application, regardless of how many tabs are open.
+        // On screen: the active tab, the comparison's old file side by side with it, and what
+        // split view's other pane shows.
+        let shown = self.views_on_screen();
+        // The raster allowances follow the painter (the CPU painter keeps a copy of each texture).
+        for view in &mut self.views {
+            view.renderer = self.effects.renderer;
+        }
+        let now = std::time::Instant::now();
+        if let Some(delay) = self.park_hidden_tabs(ctx, &shown, now) {
             ctx.request_repaint_after(delay);
         }
         // Each document on screen once: two views of it (split view) share its render pool.
@@ -330,5 +410,46 @@ mod panel_migration_tests {
         let first_pool = &app.session.get(first_id).unwrap().renderer;
         assert!(!first_pool.is_parked(), "returning to the tab must wake its RenderPool");
         assert!(first_pool.threads() > 0);
+    }
+
+    #[test]
+    fn hidden_window_releases_active_rasters_and_parks_all_pools() {
+        let mut app = PdfCraftApp::new();
+        app.create_blank();
+        let id = app.views[0].id;
+        let ctx = egui::Context::default();
+
+        // Populate a cached raster on the active view so dropping it emits a TextureManager free.
+        let tex = ctx.load_texture("page-0", egui::ColorImage::filled([64, 64], egui::Color32::WHITE), egui::TextureOptions::LINEAR);
+        let tex_id = tex.id();
+        ctx.tex_manager().write().take_delta().clear();
+        app.views[0].seed_page_texture_for_test(0, tex);
+        assert_eq!(app.views[0].raster_memory().page_count, 1);
+
+        // Minimize viewport: first pass only starts the grace-period timer.
+        let mut hidden_input = egui::RawInput::default();
+        hidden_input.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(true);
+        let _ = ctx.run_logic(&hidden_input, |c| app.maintain_hidden_window(c));
+        assert!(app.window_hidden_since.is_some());
+        assert!(!app.window_idle_released);
+        assert_eq!(app.views[0].raster_memory().page_count, 1, "grace period keeps active rasters");
+
+        // Advance past PARK_POOL_AFTER: active rasters drop, TextureManager records the free, and
+        // the active document's RenderPool parks.
+        app.window_hidden_since = Some(std::time::Instant::now() - crate::canvas::PARK_POOL_AFTER);
+        let _ = ctx.run_logic(&hidden_input, |c| app.maintain_hidden_window(c));
+        assert!(app.window_idle_released);
+        assert_eq!(app.views[0].raster_memory().page_count, 0, "active rasters must be released");
+        let mut delta = ctx.tex_manager().write().take_delta();
+        assert!(delta.free.contains(&tex_id), "dropped raster texture must be queued for backend free");
+        delta.clear();
+        assert!(app.session.get(id).unwrap().renderer.is_parked(), "active RenderPool must park");
+
+        // Restoring the window clears hidden state so the next visible frame renders normally.
+        let mut visible_input = egui::RawInput::default();
+        visible_input.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(false);
+        let _ = ctx.run_logic(&visible_input, |c| app.maintain_hidden_window(c));
+        assert!(app.window_hidden_since.is_none());
+        assert!(!app.window_idle_released);
     }
 }

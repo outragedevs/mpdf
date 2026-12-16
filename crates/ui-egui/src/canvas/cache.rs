@@ -1,7 +1,7 @@
 use super::find::Follow;
 use super::{
-    Arc, Color32, DocInfo, DocView, HashSet, PRINT_TAG, PT, PageText, Range, RenderPool, RenderRequest, RequestKind, TextLink, TextureHandle,
-    TextureOptions, device_pixels,
+    Arc, Color32, DocInfo, DocView, HashMap, HashSet, PRINT_TAG, PT, PageText, Range, RenderPool, RenderRequest, RequestKind, TextLink,
+    TextureHandle, TextureOptions, device_pixels,
 };
 use crate::effects::Renderer;
 
@@ -408,6 +408,9 @@ impl DocView {
         self.print_pages.clear();
         self.stale_thumbs.clear();
         self.stale_tiles.clear();
+        self.frame_demanded.clear();
+        self.frame_demanded_tiles.clear();
+        self.frame_tile_tags.clear();
         self.waiting_since.clear();
         // Signature previews own a separate renderer and image/background textures.
         self.signature_drag = Default::default();
@@ -415,6 +418,11 @@ impl DocView {
         self.move_background = Default::default();
         self.last_queue.clear();
         self.pane.shared = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_page_texture_for_test(&mut self, page: usize, tex: TextureHandle) {
+        self.pages.insert(page, PageTex { tag: 1000, tex });
     }
 
     pub(super) fn thumbnail_requests(&self, info: &DocInfo, ppp: f32) -> Vec<RenderRequest> {
@@ -521,14 +529,15 @@ impl DocView {
             }
         }
         self.pages.retain(|p, _| pages.contains(p));
-        // Tiles of an earlier zoom (not a demanded scale) stay while the canvas keeps them, a
-        // bounded few under a page whose current tiles are still missing (OLD_TILES). Tiles of a
-        // page on screen stay too even when this frame does not demand them (#2196): the viewport
-        // moves while zooming, so a tile that was sharp a moment ago falls outside the demanded
-        // rectangle, and dropping it made every pan or zoom back a cold miss that re-blurred the
-        // page and re-interpreted it once per tile. The per-frame cap below (OLD_TILES,
-        // nearest scale first) is what bounds how much of that stays.
+        // Tiles of an earlier zoom (not a demanded scale) and panned-away tiles of a visible page
+        // stay while the tile budget has room (#2196), so small pans or zoom-backs hit warm cache.
+        // Once total cached tiles exceed `tile_budget`, evict non-demanded tiles (off-screen pages,
+        // then earlier zooms, then farthest panned-away tiles of visible pages) so panning across a
+        // deeply zoomed page never grows tile RAM without bound.
+        self.frame_demanded_tiles = tiles.clone();
+        self.frame_tile_tags = tile_tags.clone();
         self.tiles.retain(|key, _| tiles.contains(key) || !tile_tags.contains(&key.1) || self.frame_visible.contains(&key.0));
+        self.evict_tiles_to_budget(0);
         self.stale_tiles.retain(|key| self.tiles.contains_key(key));
         queue.extend(grid);
         // Opening (or turning to) a page queues its pixels alongside thumbnails and
@@ -821,8 +830,12 @@ impl DocView {
         if let Some(t) = req.tile {
             let key = (req.page, req.tag, t.x, t.y);
             self.tiles.remove(&key);
-            let retained = self.tiles.values().fold(0usize, |n, tex| n.saturating_add(texture_bytes(tex)));
-            visible || bytes <= tile_budget(self.renderer).saturating_sub(retained)
+            let limit = tile_budget(self.renderer);
+            let retained = self.evict_tiles_to_budget(bytes);
+            // A tile demanded by the current viewport is always admitted (after evicting any
+            // off-viewport tiles above budget); a late or off-viewport tile is taken only if it
+            // still fits within the tile allowance.
+            self.frame_demanded_tiles.contains(&key) || bytes <= limit.saturating_sub(retained)
         } else {
             let thumb = req.tag & THUMB_TAG != 0;
             let page_limit = self.on_screen_page_budget(if visible { bytes } else { 0 }, Some(req.page));
@@ -846,6 +859,38 @@ impl DocView {
             }
             visible || bytes <= limit.saturating_sub(retained)
         }
+    }
+
+    /// Evict non-demanded cached tiles until `retained + incoming_bytes <= tile_budget`, keeping
+    /// every tile demanded by the current viewport (`frame_demanded_tiles`). Evicts off-screen
+    /// pages first, then earlier zoom scales, then the farthest panned-away tiles of visible pages.
+    fn evict_tiles_to_budget(&mut self, incoming_bytes: usize) -> usize {
+        let limit = tile_budget(self.renderer);
+        let mut retained = self.tiles.values().fold(0usize, |n, tex| n.saturating_add(texture_bytes(tex)));
+        if retained.saturating_add(incoming_bytes) <= limit {
+            return retained;
+        }
+        let mut sums: HashMap<usize, (u128, u128, u128)> = HashMap::new();
+        for &(page, _, tx, ty) in &self.frame_demanded_tiles {
+            let entry = sums.entry(page).or_insert((0, 0, 0));
+            entry.0 = entry.0.saturating_add(u128::from(tx));
+            entry.1 = entry.1.saturating_add(u128::from(ty));
+            entry.2 = entry.2.saturating_add(1);
+        }
+        let centroids: HashMap<usize, (u64, u64)> =
+            sums.into_iter().filter(|(_, (_, _, n))| *n > 0).map(|(p, (sx, sy, n))| (p, ((sx / n) as u64, (sy / n) as u64))).collect();
+        while retained.saturating_add(incoming_bytes) > limit {
+            let victim = self.tiles.keys().copied().filter(|k| !self.frame_demanded_tiles.contains(k)).max_by_key(|k| {
+                let dist = centroids.get(&k.0).map_or(u64::MAX, |&(cx, cy)| u64::from(k.2).abs_diff(cx).saturating_add(u64::from(k.3).abs_diff(cy)));
+                (!self.frame_visible.contains(&k.0), !self.frame_tile_tags.contains(&k.1), k.0.abs_diff(self.current), dist, *k)
+            });
+            let Some(key) = victim else { break };
+            if let Some(old) = self.tiles.remove(&key) {
+                self.stale_tiles.remove(&key);
+                retained = retained.saturating_sub(texture_bytes(&old));
+            }
+        }
+        retained
     }
 
     pub(super) fn render_scale(&self, ppp: f32) -> f32 {

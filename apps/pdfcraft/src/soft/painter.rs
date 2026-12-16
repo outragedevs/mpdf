@@ -89,6 +89,16 @@ impl Painter {
         self.composer.invalidate();
     }
 
+    /// Release the surface's kept pixel bitmap and invalidate composer state while the window is
+    /// minimized or occluded. The next visible paint recreates the bitmap at the window's size and
+    /// draws the whole frame.
+    pub(crate) fn release_buffer(&mut self) {
+        self.surface.release_buffer();
+        self.size = (0, 0);
+        self.kept = false;
+        self.composer.invalidate();
+    }
+
     /// Windows asked for `rect` of the window again. See [`Composer::expose`].
     pub(crate) fn expose(&mut self, rect: PixelRect) {
         self.composer.expose(rect);

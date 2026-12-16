@@ -348,6 +348,58 @@ impl SessionWatch {
     }
 }
 
+/// How long a window must stay minimized or occluded before its framebuffer, page rasters and
+/// render worker pools are released. Matches `PARK_POOL_AFTER` so quick Alt-Tab switches stay
+/// instant without re-rendering.
+pub(crate) const IDLE_RELEASE_AFTER: Duration = Duration::from_secs(25);
+
+/// Tracks how long the window has been hidden (minimized or occluded) and when to release its
+/// framebuffer, cached rasters and worker pools with a single one-shot wake-up (no polling).
+#[derive(Debug, Default)]
+pub(crate) struct IdleReleaseWatch {
+    hidden_since: Option<Instant>,
+    retry_at: Option<Instant>,
+    released: bool,
+}
+
+impl IdleReleaseWatch {
+    /// Update visibility at `now`. Leaving hidden clears every timer and marks the window active.
+    pub(crate) fn update(&mut self, hidden: bool, now: Instant) {
+        if hidden {
+            self.hidden_since.get_or_insert(now);
+        } else {
+            self.hidden_since = None;
+            self.retry_at = None;
+            self.released = false;
+        }
+    }
+
+    /// When the loop should wake to release idle resources, or `None` when visible or already done.
+    pub(crate) fn wake_at(&self) -> Option<Instant> {
+        if self.released {
+            return None;
+        }
+        self.retry_at.or_else(|| self.hidden_since.map(|since| since + IDLE_RELEASE_AFTER))
+    }
+
+    /// Whether idle resource release is due at `now`.
+    pub(crate) fn due(&self, now: Instant) -> bool {
+        self.wake_at().is_some_and(|at| at <= now)
+    }
+
+    /// Record the outcome of a release attempt: `Some(delay)` schedules one retry (e.g. a render
+    /// worker was mid-page), `None` marks the window fully released until it becomes visible again.
+    pub(crate) fn note_release(&mut self, retry_after: Option<Duration>, now: Instant) {
+        if let Some(delay) = retry_after {
+            self.retry_at = Some(now + delay);
+            self.released = false;
+        } else {
+            self.retry_at = None;
+            self.released = true;
+        }
+    }
+}
+
 /// When the loop wakes next: the earlier of the frame or redraw it waits for (`frame`, from
 /// [`super::pacing::wake_at`]) and the later read of the session (`recheck`). `None` when neither is
 /// pending: the loop then waits for an event, so an idle window wakes nothing.
@@ -683,5 +735,44 @@ mod tests {
         let explicit = super::super::pacing::frame_interval(true, Some(20));
         assert_eq!(paced_interval(explicit, Some(false), Some(20)), explicit, "explicit PDFCRAFT_MAX_FPS stays across session changes");
         assert_eq!(paced_interval(Duration::ZERO, Some(true), Some(0)), Duration::ZERO, "PDFCRAFT_MAX_FPS=0 stays uncapped");
+    }
+
+    #[test]
+    fn idle_release_watch_fires_once_after_grace_period_and_resets_when_shown() {
+        let t0 = Instant::now();
+        let mut watch = IdleReleaseWatch::default();
+        assert_eq!(watch.wake_at(), None);
+        assert!(!watch.due(t0));
+
+        // Hidden starts the grace-period timer.
+        watch.update(true, t0);
+        assert_eq!(watch.wake_at(), Some(t0 + IDLE_RELEASE_AFTER));
+        assert!(!watch.due(t0 + IDLE_RELEASE_AFTER - Duration::from_secs(1)));
+
+        // Repeated hidden updates keep the original timestamp.
+        watch.update(true, t0 + Duration::from_secs(10));
+        assert_eq!(watch.wake_at(), Some(t0 + IDLE_RELEASE_AFTER));
+
+        // Quick Alt-Tab back before grace period cancels release completely.
+        watch.update(false, t0 + Duration::from_secs(15));
+        assert_eq!(watch.wake_at(), None);
+        assert!(!watch.due(t0 + IDLE_RELEASE_AFTER));
+
+        // Hidden again and stays hidden past grace period: fires once, retries if busy, then stops.
+        let t1 = t0 + Duration::from_secs(20);
+        watch.update(true, t1);
+        assert!(watch.due(t1 + IDLE_RELEASE_AFTER));
+        watch.note_release(Some(Duration::from_secs(1)), t1 + IDLE_RELEASE_AFTER);
+        assert!(!watch.due(t1 + IDLE_RELEASE_AFTER + Duration::from_millis(500)));
+        assert!(watch.due(t1 + IDLE_RELEASE_AFTER + Duration::from_secs(1)));
+        watch.note_release(None, t1 + IDLE_RELEASE_AFTER + Duration::from_secs(1));
+        assert_eq!(watch.wake_at(), None, "once released, zero wakeups while idle");
+        assert!(!watch.due(t1 + IDLE_RELEASE_AFTER + Duration::from_secs(60)));
+
+        // Restoring the window resets the watch so the next minimize triggers again.
+        let t2 = t1 + IDLE_RELEASE_AFTER + Duration::from_secs(60);
+        watch.update(false, t2);
+        watch.update(true, t2 + Duration::from_secs(5));
+        assert_eq!(watch.wake_at(), Some(t2 + Duration::from_secs(5) + IDLE_RELEASE_AFTER));
     }
 }

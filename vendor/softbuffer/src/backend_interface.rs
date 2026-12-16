@@ -37,6 +37,9 @@ pub(crate) trait SurfaceInterface<D: HasDisplayHandle + ?Sized, W: HasWindowHand
     fn present_kept(&mut self, _rects: &[Rect]) -> Result<(), SoftBufferError> {
         Err(SoftBufferError::Unimplemented)
     }
+    /// PdfCraft patch: drop the kept offscreen pixel buffer (if any) so idle minimized/occluded
+    /// windows release their framebuffer RAM until the next [`Self::resize`].
+    fn release_buffer(&mut self) {}
 }
 
 pub(crate) trait BufferInterface {

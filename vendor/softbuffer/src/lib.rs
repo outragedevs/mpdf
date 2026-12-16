@@ -182,6 +182,12 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> Surface<D, W> {
         self.surface_impl.present_kept(rects)
     }
 
+    /// PdfCraft patch: drop any kept offscreen pixel buffer so an idle minimized or occluded
+    /// window releases its framebuffer memory until the next [`Surface::resize`].
+    pub fn release_buffer(&mut self) {
+        self.surface_impl.release_buffer();
+    }
+
     /// Return a [`Buffer`] that the next frame should be rendered into. The size must
     /// be set with [`Surface::resize`] first. The initial contents of the buffer may be zeroed, or
     /// may contain a previous frame. Call [`Buffer::age`] to determine this.
