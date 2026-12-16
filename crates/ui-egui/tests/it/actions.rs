@@ -410,3 +410,33 @@ fn the_wizard_says_when_a_flatten_left_the_form() {
     h.get_by_label(note);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Path-backed Action Wizard runs stream each file lazily on the worker thread: valid files
+/// complete and write their outputs while a missing/unreadable file is reported in `; failed:`.
+#[test]
+fn action_wizard_streams_paths_and_reports_missing_file() {
+    let dir = std::env::temp_dir().join(format!("pdfcraft-actions-stream-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("out")).unwrap();
+    let src = Session::new().create_from_text("t", "Draft report").unwrap();
+    std::fs::write(dir.join("good.pdf"), &*src).unwrap();
+    let d = dir.clone();
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.run_inline = true;
+        app.export_dir_override = Some(d.join("out").to_string_lossy().into_owned());
+        app.action_files_override =
+            Some(vec![d.join("good.pdf").to_string_lossy().into_owned(), d.join("missing.pdf").to_string_lossy().into_owned()]);
+        app
+    });
+    h.run_steps(2);
+    assert!(h.state_mut().execute("actions.distribution"));
+    h.run_steps(2);
+    h.get_by_label("Start").click();
+    h.run_steps(3);
+    let toast = h.state().toast.clone().unwrap().0;
+    assert!(toast.starts_with("Prepare for Distribution: 1 file done; failed: missing.pdf:"), "{toast}");
+    assert!(std::fs::read(dir.join("out/good.pdf")).unwrap().starts_with(b"%PDF"));
+    let _ = std::fs::remove_dir_all(dir);
+}

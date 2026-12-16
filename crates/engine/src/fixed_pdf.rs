@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
-use pdfcraft_cos::{Algorithm, Dict, Document, NewEncryption, Object, SaveOptions, Stream, write_full};
+use pdfcraft_cos::{Algorithm, Bytes, Dict, Document, NewEncryption, Object, SaveOptions, Stream, write_full};
 use pdfcraft_render::{PageRenderer, RenderRequest, RenderWarning};
 
 use crate::export::ExportSource;
@@ -53,8 +53,13 @@ const MIN_QUALITY: u8 = 50;
 const MAX_QUALITY: u8 = 100;
 /// Cap concurrent workers so multi-user RDS hosts stay within modest CPU and RAM budgets.
 const MAX_WORKERS: usize = 4;
-/// Approximate working-memory cap across parallel page workers (256 MiB).
-const WORKER_MEMORY_BUDGET: f64 = 256.0 * 1024.0 * 1024.0;
+/// Approximate working-memory cap across parallel page workers (320 MiB, including each worker's
+/// `PageRenderer` decoded-image cache). Keeps A4 300 DPI at 2 workers (instead of 4 × ~160 MiB),
+/// A4 200/150 DPI at up to 3 workers, and A3 300 DPI at 1 worker.
+const WORKER_MEMORY_BUDGET: f64 = 320.0 * 1024.0 * 1024.0;
+/// Each worker constructs its own `PageRenderer`, whose `hayro` `DecodedImageCache` can hold up
+/// to 64 MiB of decoded source images. Account for it explicitly in worker sizing.
+const WORKER_RENDERER_CACHE_BYTES: f64 = 64.0 * 1024.0 * 1024.0;
 /// Largest uncompressed 8-bit grayscale or RGB buffer (48 MiB) on which we attempt a lossless
 /// Flate + PNG-Up trial alongside JPEG. Covers A4 300 DPI RGB (~26 MiB) and A3 300 DPI gray
 /// (~17 MiB) while preventing giant 20–64 MP colour rasters from allocating hundreds of MiB of
@@ -220,13 +225,13 @@ pub fn same_destination(a: &Path, b: &Path) -> bool {
 /// Encoded image payload for one page.
 enum PageImage {
     /// Lossless 1-bit `DeviceGray` stream encoded with `FlateDecode`.
-    BilevelFlate(Vec<u8>),
+    BilevelFlate(Bytes),
     /// Lossless 8-bit `DeviceGray` stream encoded with `FlateDecode` + PNG Up predictor (`/Predictor 12`).
-    GrayFlateUp(Vec<u8>),
+    GrayFlateUp(Bytes),
     /// Lossy 8-bit `DeviceGray` stream encoded with `DCTDecode`.
     GrayJpeg(Vec<u8>),
     /// Lossless 8-bit `DeviceRGB` stream encoded with `FlateDecode` + PNG Up predictor (`/Predictor 12`).
-    RgbFlateUp(Vec<u8>),
+    RgbFlateUp(Bytes),
     /// Lossy 8-bit `DeviceRGB` stream encoded with 4:4:4 `DCTDecode` (no chroma subsampling).
     RgbJpeg(Vec<u8>),
 }
@@ -234,7 +239,8 @@ enum PageImage {
 impl PageImage {
     fn encoded_len(&self) -> usize {
         match self {
-            Self::BilevelFlate(b) | Self::GrayFlateUp(b) | Self::GrayJpeg(b) | Self::RgbFlateUp(b) | Self::RgbJpeg(b) => b.len(),
+            Self::BilevelFlate(b) | Self::GrayFlateUp(b) | Self::RgbFlateUp(b) => b.len(),
+            Self::GrayJpeg(b) | Self::RgbJpeg(b) => b.len(),
         }
     }
 }
@@ -334,7 +340,7 @@ fn page_geometry(page: usize, size: Option<&(f32, f32)>, px_w: u32, px_h: u32, u
 
 /// Apply PNG Up row prediction (filter byte `2`, ISO 32000-2 §7.4.4.4 `/Predictor 12`) and
 /// Flate-compress `raw` (`height` rows of `row_bytes` each).
-fn encode_flate_png_up(raw: &[u8], row_bytes: usize, height: usize) -> Result<Vec<u8>, FixedPdfError> {
+fn encode_flate_png_up(raw: &[u8], row_bytes: usize, height: usize) -> Result<Bytes, FixedPdfError> {
     let stride = row_bytes.checked_add(1).ok_or(FixedPdfError::OutOfMemory)?;
     let pred_len = stride.checked_mul(height).ok_or(FixedPdfError::OutOfMemory)?;
     let mut predicted = Vec::new();
@@ -357,11 +363,11 @@ fn encode_flate_png_up(raw: &[u8], row_bytes: usize, height: usize) -> Result<Ve
     }
     let stream = Stream::flate(Dict::new(), &predicted);
     drop(predicted);
-    Ok(stream.raw.to_vec())
+    Ok(stream.raw)
 }
 
 /// Pack a pure binary (0 or 255) grayscale buffer into 1-bit MSB-first rows and Flate-compress.
-fn encode_bilevel_flate(gray: &[u8], width: usize, height: usize) -> Result<Vec<u8>, FixedPdfError> {
+fn encode_bilevel_flate(gray: &[u8], width: usize, height: usize) -> Result<Bytes, FixedPdfError> {
     let row_bytes = width.div_ceil(8);
     let total = row_bytes.checked_mul(height).ok_or(FixedPdfError::OutOfMemory)?;
     let mut packed = Vec::new();
@@ -383,7 +389,7 @@ fn encode_bilevel_flate(gray: &[u8], width: usize, height: usize) -> Result<Vec<
     }
     let stream = Stream::flate(Dict::new(), &packed);
     drop(packed);
-    Ok(stream.raw.to_vec())
+    Ok(stream.raw)
 }
 
 /// Fast compressibility pre-check before allocating full-page PNG-Up / Flate buffers.
@@ -560,21 +566,28 @@ fn render_and_encode(
 }
 
 fn choose_workers(src: &ExportSource, dpi: f64) -> usize {
-    if src.pages <= 1 {
+    // Honour the engine's global render-thread limit (e.g. reduced-effects RDS cap) as well as
+    // `MAX_WORKERS`, and include each worker's 64 MiB `PageRenderer` decoded-image cache in the
+    // memory budget so multi-user RDS hosts stay bounded.
+    let cores = crate::render_thread_count().clamp(1, MAX_WORKERS);
+    choose_workers_with_cores(src.pages, &src.sizes, dpi, cores)
+}
+
+fn choose_workers_with_cores(pages: usize, sizes: &[(f32, f32)], dpi: f64, cores: usize) -> usize {
+    if pages <= 1 {
         return 1;
     }
-    let cores = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get).min(MAX_WORKERS);
-    // Estimate per-worker peak memory including RGB, PNG-Up scratch and Flate output buffers.
-    let largest = src
-        .sizes
+    let cores = cores.clamp(1, MAX_WORKERS);
+    let largest_scratch = sizes
         .iter()
         .map(|&(w, h)| {
             let s = f64::from(pdfcraft_render::effective_scale(w, h, (dpi / 72.0) as f32));
             (f64::from(w) * s).ceil() * (f64::from(h) * s).ceil() * WORKER_BYTES_PER_PIXEL
         })
         .fold(0.0, f64::max);
-    let by_memory = if largest > 0.0 { (WORKER_MEMORY_BUDGET / largest) as usize } else { cores };
-    cores.min(by_memory).min(src.pages).max(1)
+    let per_worker = largest_scratch + WORKER_RENDERER_CACHE_BYTES;
+    let by_memory = if per_worker.is_finite() && per_worker > 0.0 { (WORKER_MEMORY_BUDGET / per_worker) as usize } else { cores };
+    cores.min(by_memory).min(pages).max(1)
 }
 
 fn png_up_decode_parms(colors: i64, width_px: u32) -> Object {
@@ -592,7 +605,7 @@ fn append_page(doc: &mut Document, tree: pdfcraft_cos::ObjRef, kids: &mut Vec<Ob
     img_dict.set(b"Subtype".to_vec(), Object::name("Image"));
     img_dict.set(b"Width".to_vec(), Object::Int(i64::from(p.width_px)));
     img_dict.set(b"Height".to_vec(), Object::Int(i64::from(p.height_px)));
-    let raw_stream = match p.image {
+    let raw_stream: Bytes = match p.image {
         PageImage::BilevelFlate(data) => {
             img_dict.set(b"ColorSpace".to_vec(), Object::name("DeviceGray"));
             img_dict.set(b"BitsPerComponent".to_vec(), Object::Int(1));
@@ -606,11 +619,12 @@ fn append_page(doc: &mut Document, tree: pdfcraft_cos::ObjRef, kids: &mut Vec<Ob
             img_dict.set(b"DecodeParms".to_vec(), png_up_decode_parms(1, p.width_px));
             data
         }
-        PageImage::GrayJpeg(data) => {
+        PageImage::GrayJpeg(mut data) => {
+            data.shrink_to_fit();
             img_dict.set(b"ColorSpace".to_vec(), Object::name("DeviceGray"));
             img_dict.set(b"BitsPerComponent".to_vec(), Object::Int(8));
             img_dict.set(b"Filter".to_vec(), Object::name("DCTDecode"));
-            data
+            Bytes::from(data)
         }
         PageImage::RgbFlateUp(data) => {
             img_dict.set(b"ColorSpace".to_vec(), Object::name("DeviceRGB"));
@@ -619,14 +633,15 @@ fn append_page(doc: &mut Document, tree: pdfcraft_cos::ObjRef, kids: &mut Vec<Ob
             img_dict.set(b"DecodeParms".to_vec(), png_up_decode_parms(3, p.width_px));
             data
         }
-        PageImage::RgbJpeg(data) => {
+        PageImage::RgbJpeg(mut data) => {
+            data.shrink_to_fit();
             img_dict.set(b"ColorSpace".to_vec(), Object::name("DeviceRGB"));
             img_dict.set(b"BitsPerComponent".to_vec(), Object::Int(8));
             img_dict.set(b"Filter".to_vec(), Object::name("DCTDecode"));
-            data
+            Bytes::from(data)
         }
     };
-    let img_ref = doc.add(Object::Stream(Stream::from_raw(img_dict, raw_stream)));
+    let img_ref = doc.add(Object::Stream(Stream { dict: img_dict, raw: raw_stream }));
 
     let mut xobj = Dict::new();
     xobj.set(b"Im0".to_vec(), Object::Ref(img_ref));
@@ -831,6 +846,11 @@ fn build_fixed_pdf_with_limit(
             on_page(page + 1, total);
         }
     }
+
+    // Release source PDF bytes and page list before encryption and full serialization so peak RAM
+    // does not hold both the input PDF and the serialized output concurrently.
+    drop(src);
+    drop(used_dpis);
 
     let count = i64::try_from(kids.len()).map_err(|_| FixedPdfError::Pdf("too many pages".into()))?;
     doc.update_dict(tree, |d| {
@@ -1311,5 +1331,20 @@ mod tests {
         let img = renderer.render(RenderRequest { page: 0, scale: 1.0, ..Default::default() });
         let has_red = img.rgba.as_chunks::<4>().0.iter().any(|px| px[0] > 180 && px[1] < 80 && px[2] < 80);
         assert!(!has_red, "hidden OCG layer must stay omitted in the fixed PDF");
+    }
+
+    #[test]
+    fn choose_workers_accounts_for_renderer_cache_and_thread_cap() {
+        let a4 = vec![(595.0, 842.0); 10];
+        let a3 = vec![(842.0, 1191.0); 10];
+        // A4 at 300 DPI needs ~91 MiB scratch + 64 MiB PageRenderer cache ≈ 155 MiB per worker -> 2 workers in 320 MiB.
+        assert_eq!(choose_workers_with_cores(10, &a4, 300.0, 4), 2);
+        // A4 at 200 DPI needs ~41 MiB scratch + 64 MiB cache ≈ 105 MiB -> up to 3 workers, capped by global threads.
+        assert_eq!(choose_workers_with_cores(10, &a4, 200.0, 4), 3);
+        assert_eq!(choose_workers_with_cores(10, &a4, 200.0, 2), 2);
+        // A3 at 300 DPI needs ~183 MiB scratch + 64 MiB cache ≈ 247 MiB -> 1 worker.
+        assert_eq!(choose_workers_with_cores(10, &a3, 300.0, 4), 1);
+        // Single page never spawns a worker pool.
+        assert_eq!(choose_workers_with_cores(1, &a4[..1], 150.0, 4), 1);
     }
 }
