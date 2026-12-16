@@ -474,6 +474,10 @@ pub struct PdfCraftApp {
     /// Single bounded background worker and monotonic token for click-to-snap box detection.
     pub(crate) comb_snap_worker: Option<fill_sign::CombSnapWorker>,
     pub(crate) comb_snap_seq: u64,
+    /// When the window became minimized or occluded, for releasing idle rasters and parking pools.
+    pub(crate) window_hidden_since: Option<std::time::Instant>,
+    /// Whether idle raster/pool release has already run while the window stays hidden.
+    pub(crate) window_idle_released: bool,
     pub fill_tool: fill_sign::FillTool,
     /// Colour for new Fill & Sign text and dates, kept across launches.
     pub fill_text_color: [f64; 3],

@@ -73,8 +73,9 @@ use super::compose::FrameInput;
 use super::damage::ScrollRegion;
 use super::fault::Fault;
 use super::loop_rules::{
-    FAILING_FOR, FailureRun, OwedFrame, PaintAnswer, RESTART_POLL, RESTART_WAIT, Recovery, RestartWait, SessionWatch, answer_paint, drawn_frame,
-    next_wake, paced_interval, pass_input, resize_repaints_now, restart_retry_after, restart_wait, retry_after, saves_geometry, waits_for_retry,
+    FAILING_FOR, FailureRun, IdleReleaseWatch, OwedFrame, PaintAnswer, RESTART_POLL, RESTART_WAIT, Recovery, RestartWait, SessionWatch, answer_paint,
+    drawn_frame, next_wake, paced_interval, pass_input, resize_repaints_now, restart_retry_after, restart_wait, retry_after, saves_geometry,
+    waits_for_retry,
 };
 use super::pacing::{HIDDEN_INTERVAL, earliest_frame, interval_fps, needs_paint, wake_at};
 use super::painter::Painter;
@@ -388,10 +389,30 @@ impl Handler<'_> {
                 self.schedule(when);
             }
         }
-        if let Some(running) = self.running.as_mut()
-            && running.session.due(now)
-        {
-            running.read_session();
+        let idle_due = if let Some(running) = self.running.as_mut() {
+            if running.session.due(now) {
+                running.read_session();
+            }
+            running.idle_release.update(running.window_hidden(), now);
+            running.idle_release.due(now)
+        } else {
+            false
+        };
+        if idle_due {
+            if let Some(running) = self.running.as_ref() {
+                pdfcraft_ui_egui::effects::request_idle_release(&running.ctx);
+            }
+            self.frame(event_loop, true);
+            if let Some(running) = self.running.as_mut() {
+                let retry = pdfcraft_ui_egui::effects::take_idle_release_retry(&running.ctx);
+                if running.window_hidden() {
+                    running.flush_hidden_textures();
+                    running.painter.release_buffer();
+                    running.idle_release.note_release(retry, now);
+                } else {
+                    running.idle_release.update(false, now);
+                }
+            }
         }
         self.follow_session();
         let window = self.running.as_ref().map(|running| Arc::clone(&running.window));
@@ -412,9 +433,11 @@ impl Handler<'_> {
             }
         }
         let wake = wake_at(self.next_repaint.map(|when| when.max(self.earliest(is_hidden))), self.owed.deadline());
-        // The later read of the session, the only wake-up while nothing else is due.
+        // The later read of the session and idle resource release, the only wake-ups while nothing
+        // else is due.
         let recheck = self.running.as_ref().and_then(|running| running.session.recheck_at());
-        let wake = next_wake(wake, recheck);
+        let idle = self.running.as_ref().and_then(|running| running.idle_release.wake_at());
+        let wake = next_wake(next_wake(wake, recheck), idle);
         event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
@@ -693,6 +716,9 @@ struct Running<'a> {
     stats: Option<PaintStats>,
     /// Whether the session is shown remotely, read again after events that may change it.
     session: SessionWatch,
+    /// Releases the framebuffer, swizzled rasters and render pools after the window stays
+    /// minimized or occluded for `IDLE_RELEASE_AFTER`.
+    idle_release: IdleReleaseWatch,
     /// The session turned remote or local since the loop last looked: the new value, for the
     /// frame pacing.
     session_changed: Option<bool>,
@@ -897,11 +923,38 @@ impl<'a> Running<'a> {
             normal_geometry,
             stats,
             session: SessionWatch::new(Some(remote)),
+            idle_release: IdleReleaseWatch::default(),
             session_changed: None,
             uncovered: false,
             shown: false,
             close: false,
         })
+    }
+
+    /// Whether the shown window is currently minimized, hidden, or reported occluded, and no
+    /// screenshot/paint is pending on it. Reads live window state rather than cached
+    /// `ViewportInfo::minimized` so a restore right at the idle deadline is noticed immediately.
+    fn window_hidden(&self) -> bool {
+        if !self.shown || self.actions.iter().any(ActionRequested::wants_paint) {
+            return false;
+        }
+        let size = self.window.inner_size();
+        hidden(&self.window) || self.info.occluded == Some(true) || size.width == 0 || size.height == 0
+    }
+
+    /// Apply any pending egui texture changes (in particular texture frees from suspended views)
+    /// into `Composer` so swizzled copies drop immediately while the window stays hidden.
+    fn flush_hidden_textures(&mut self) {
+        let delta = self.ctx.tex_manager().write().take_delta();
+        self.textures.append(delta);
+        if self.textures.is_empty() {
+            return;
+        }
+        let (painter, textures) = (&mut self.painter, &mut self.textures);
+        if let Err(e) = guarded(|| painter.skip(textures)) {
+            self.painter.invalidate();
+            log::warn!("idle texture cleanup failed: {e}");
+        }
     }
 
     /// The window's pixels, from its top left corner; empty while it has none (minimized).
@@ -998,6 +1051,7 @@ impl<'a> Running<'a> {
             _ => {}
         }
         let response = self.state.on_window_event(&self.window, event);
+        self.idle_release.update(self.window_hidden(), Instant::now());
         if self.close {
             Reaction::Close
         } else if response.repaint {
@@ -1039,6 +1093,9 @@ impl<'a> Running<'a> {
             self.info.events.clear();
             self.state.handle_platform_output_with_event_loop(&self.window, event_loop, output.platform_output);
             self.run_commands(commands);
+            if !visible {
+                self.flush_hidden_textures();
+            }
             self.rest_if_hidden();
             return Ok(Pass { close: self.close, presented: false, drawn: false });
         }

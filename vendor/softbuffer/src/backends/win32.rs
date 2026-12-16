@@ -468,6 +468,11 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> SurfaceInterface<D, W> for Win32Im
         copy_to_window(self.window.0, self.dc.0, buffer, rects)
     }
 
+    /// PdfCraft patch: release the kept DIBSection bitmap until the next `resize`.
+    fn release_buffer(&mut self) {
+        self.buffer = None;
+    }
+
     /// Fetch the buffer from the window.
     fn fetch(&mut self) -> Result<Vec<u32>, SoftBufferError> {
         Err(SoftBufferError::Unimplemented)

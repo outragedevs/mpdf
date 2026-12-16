@@ -3932,3 +3932,60 @@ fn rendering_placeholder_waits_past_short_tab_wake_delay() {
     h.step();
     assert!(has_text(&h.output().shapes, "Rendering…"), "placeholder must appear once waiting exceeds RENDER_LABEL_DELAY");
 }
+
+#[test]
+fn panning_zoomed_visible_page_evicts_farthest_tiles_within_budget() {
+    let ctx = egui::Context::default();
+    let (info, mut v) = budget_view(1, 2000.0, 2000.0, Some(crate::effects::Renderer::Software));
+    let cur_tag = 4000u64;
+    let old_tag = 2000u64;
+    let make_req = |tag, tx| RenderRequest { page: 0, scale: 4.0, tag, tile: Some(Tile { x: tx, y: 0, w: 1024, h: 1024 }), ..Default::default() };
+
+    // Seed an earlier-zoom tile on the visible page so we verify it is evicted before current-zoom tiles.
+    let old_tex = ctx.load_texture("old-zoom", egui::ColorImage::filled([1024, 1024], Color32::WHITE), TextureOptions::LINEAR);
+    v.tiles.insert((0, old_tag, 0, 0), old_tex);
+
+    // Pan across 16 tiles (64 MiB total, 2× SOFTWARE_TILE_BYTES = 32 MiB) on the same visible page.
+    for step in 0..15u32 {
+        v.begin_render_frame();
+        v.frame_visible = [0].into();
+        let r0 = make_req(cur_tag, step * 1024);
+        let r1 = make_req(cur_tag, (step + 1) * 1024);
+        v.frame_queue = vec![r0, r1];
+        v.last_queue = v.prepare_render_queue(&info, 1.0);
+        for req in [r0, r1] {
+            if v.last_queue.contains(&req) {
+                assert!(v.receive_result(&ctx, solid_result(req, 1024, 1024)) > 0);
+            }
+        }
+        assert!(
+            v.raster_memory().tile_bytes <= cache::SOFTWARE_TILE_BYTES,
+            "step {step}: tile bytes {} exceeded SOFTWARE_TILE_BYTES {}",
+            v.raster_memory().tile_bytes,
+            cache::SOFTWARE_TILE_BYTES
+        );
+        // Demanded viewport tiles stay cached.
+        assert!(v.tiles.contains_key(&(0, cur_tag, step * 1024, 0)));
+        assert!(v.tiles.contains_key(&(0, cur_tag, (step + 1) * 1024, 0)));
+    }
+    assert!(!v.tiles.contains_key(&(0, old_tag, 0, 0)), "earlier-zoom tile must be evicted once over budget");
+    assert!(!v.tiles.contains_key(&(0, cur_tag, 0, 0)), "farthest panned-away tile must be evicted");
+    assert!(v.tiles.contains_key(&(0, cur_tag, 13 * 1024, 0)), "nearby tile just behind viewport stays cached");
+
+    // During a pan/zoom hold, `frame_queue` can drop new tile requests while `frame_visible_tiles`
+    // still marks the currently visible tiles (even if they exceed SOFTWARE_TILE_BYTES on 4K).
+    // Those visible tiles must stay cached while non-visible tiles are evicted.
+    v.begin_render_frame();
+    v.frame_visible = [0].into();
+    v.tiles.clear();
+    for i in 0..10u32 {
+        let key = (0, cur_tag, i * 1024, 0);
+        v.tiles.insert(key, ctx.load_texture(format!("vis-{i}"), egui::ColorImage::filled([1024, 1024], Color32::WHITE), TextureOptions::LINEAR));
+        if i < 9 {
+            v.frame_visible_tiles.insert(key); // 9 × 4 MiB = 36 MiB > 32 MiB SOFTWARE_TILE_BYTES
+        }
+    }
+    let _ = v.prepare_render_queue(&info, 1.0);
+    assert_eq!(v.tiles.len(), 9, "all 9 visible tiles survive pan hold while the 1 off-viewport tile is evicted");
+    assert!(!v.tiles.contains_key(&(0, cur_tag, 9 * 1024, 0)));
+}

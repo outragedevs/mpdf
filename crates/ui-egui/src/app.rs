@@ -134,6 +134,8 @@ impl PdfCraftApp {
             fill_comb_pitch: pdfcraft_engine::DEFAULT_COMB_PITCH,
             comb_snap_worker: None,
             comb_snap_seq: 0,
+            window_hidden_since: None,
+            window_idle_released: false,
             fill_tool: fill_sign::FillTool::Signature,
             fill_text_color: [0.0; 3],
             fill_text_border: 0.0,
@@ -1077,6 +1079,7 @@ impl PdfCraftApp {
         self.attend_save_prompt(ctx);
         self.sync_native_menu(ctx);
         self.sync_titles(ctx);
+        self.maintain_hidden_window(ctx);
     }
 
     fn poll_comb_snap(&mut self, ctx: &egui::Context) {

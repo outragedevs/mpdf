@@ -609,6 +609,16 @@ pub struct DocView {
     /// Pages whose whole-page raster this frame asks for, on screen or prefetched. An arriving
     /// raster over the allowance evicts the other cached pages first.
     frame_demanded: HashSet<usize>,
+    /// Tiles `(page, scale tag, x, y)` intersecting the viewport this frame, recorded before
+    /// pan/zoom-hold filtering so visible cached tiles are never evicted during a hold.
+    frame_visible_tiles: HashSet<(usize, u64, u32, u32)>,
+    /// Tiles `(page, scale tag, x, y)` demanded by this frame's render queue. Kept intact while
+    /// off-viewport tiles (including panned-away tiles of visible pages) are evicted to enforce
+    /// `tile_budget`.
+    frame_demanded_tiles: HashSet<(usize, u64, u32, u32)>,
+    /// Scale tags of tiles demanded this frame, so earlier-zoom tiles are evicted before
+    /// current-zoom tiles when enforcing `tile_budget`.
+    frame_tile_tags: HashSet<u64>,
     /// Thumbnails that are out of date (still shown until their replacement arrives).
     stale_thumbs: HashSet<usize>,
     /// Tiles that are out of date (still shown until their replacement arrives).
@@ -1134,6 +1144,9 @@ impl DocView {
             frame_geometry_changed: false,
             frame_visible: HashSet::new(),
             frame_demanded: HashSet::new(),
+            frame_visible_tiles: HashSet::new(),
+            frame_demanded_tiles: HashSet::new(),
+            frame_tile_tags: HashSet::new(),
             stale_thumbs: HashSet::new(),
             stale_tiles: HashSet::new(),
             current_scale_tag: 0,
@@ -2748,6 +2761,15 @@ fn plan_renders(ui: &egui::Ui, view: &mut DocView, info: &DocInfo, renders: Page
         }
     }
     view.stale_tiles.retain(|key| view.tiles.contains_key(key));
+    // Record tiles intersecting the viewport before pan/zoom-hold filtering so `evict_tiles_to_budget`
+    // keeps already-rendered visible tiles even while new tile requests are temporarily held.
+    for &(page, _, wanted_tag, tile) in &wanted {
+        if let Some(t) = tile
+            && visible_now.contains(&page)
+        {
+            view.frame_visible_tiles.insert((page, wanted_tag, t.x, t.y));
+        }
+    }
     let mut queue: Vec<RenderRequest> = wanted
         .iter()
         .map(|&(page, wanted_scale, wanted_tag, tile)| RenderRequest {

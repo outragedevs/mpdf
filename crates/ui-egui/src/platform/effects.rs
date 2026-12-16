@@ -317,6 +317,42 @@ pub fn set_frame_cap(ctx: &egui::Context, fps: u32) {
     ctx.data_mut(|d| d.insert_temp(frame_cap_key(), fps));
 }
 
+fn idle_release_request_key() -> egui::Id {
+    egui::Id::unique("pdfcraft-idle-release-request")
+}
+
+fn idle_release_retry_key() -> egui::Id {
+    egui::Id::unique("pdfcraft-idle-release-retry")
+}
+
+/// Ask the app to release idle raster caches and park render pools on its next logic pass.
+pub fn request_idle_release(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(idle_release_request_key(), true));
+}
+
+/// Take any pending idle-release request published by the software runner.
+pub(crate) fn take_idle_release_request(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|d| d.remove_temp::<bool>(idle_release_request_key())).unwrap_or(false)
+}
+
+/// Record whether the app needs a retry delay after an idle-release pass (a render worker was
+/// still mid-page).
+pub(crate) fn set_idle_release_retry(ctx: &egui::Context, retry: Option<Duration>) {
+    ctx.data_mut(|d| match retry {
+        Some(delay) => {
+            d.insert_temp(idle_release_retry_key(), delay);
+        }
+        None => {
+            d.remove_temp::<Duration>(idle_release_retry_key());
+        }
+    });
+}
+
+/// Read and clear the retry delay reported by the app's idle-release pass.
+pub fn take_idle_release_retry(ctx: &egui::Context) -> Option<Duration> {
+    ctx.data_mut(|d| d.remove_temp::<Duration>(idle_release_retry_key()))
+}
+
 /// Whether effects are reduced, as last published ([`Effects::publish`]); false before that.
 pub(crate) fn reduced(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<bool>(key())).unwrap_or(false)
