@@ -33,40 +33,33 @@ pub struct RunProgress {
     pub notes: Vec<String>,
 }
 
-/// Normalize a path for collision checks even when the file itself does not currently exist
-/// (by canonicalizing its existing parent directory when possible).
-fn normalize_path(path: &std::path::Path) -> std::path::PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return canon;
-    }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-        let parent_dir = if parent.as_os_str().is_empty() { std::path::Path::new(".") } else { parent };
-        if let Ok(canon_parent) = std::fs::canonicalize(parent_dir) {
-            return canon_parent.join(name);
-        }
-    }
-    path.to_path_buf()
+/// Normalized `(parent, lowercase_filename)` key for O(1) reserved-path checks.
+fn reserved_key(path: &std::path::Path) -> Option<(String, String)> {
+    let parent = path.parent()?;
+    let name = path.file_name()?.to_string_lossy().to_lowercase();
+    let parent_key = if cfg!(any(target_os = "windows", target_os = "macos")) {
+        parent.to_string_lossy().to_lowercase()
+    } else {
+        parent.to_string_lossy().into_owned()
+    };
+    Some((parent_key, name))
 }
 
-/// Whether `candidate` refers to the same destination as a reserved input path. Compares parent
-/// directories and treats file names case-insensitively so Windows/macOS runs never write a
-/// result onto a missing later input path.
-fn same_reserved_path(candidate: &std::path::Path, reserved: &std::path::Path) -> bool {
-    if candidate == reserved {
-        return true;
+/// Record both the selected path (in its canonical parent, preserving symlink names even if the
+/// link disappears later) and its canonical target when it resolves elsewhere.
+fn reserve_input_path(set: &mut std::collections::HashSet<(String, String)>, path: &std::path::Path) {
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let parent_dir = if parent.as_os_str().is_empty() { std::path::Path::new(".") } else { parent };
+        let logical = std::fs::canonicalize(parent_dir).unwrap_or_else(|_| parent_dir.to_path_buf()).join(name);
+        if let Some(key) = reserved_key(&logical) {
+            set.insert(key);
+        }
     }
-    let (Some(cp), Some(rp)) = (candidate.parent(), reserved.parent()) else {
-        return false;
-    };
-    let (Some(cn), Some(rn)) = (candidate.file_name(), reserved.file_name()) else {
-        return false;
-    };
-    let same_parent = if cfg!(any(target_os = "windows", target_os = "macos")) {
-        cp.to_string_lossy().eq_ignore_ascii_case(&rp.to_string_lossy())
-    } else {
-        cp == rp
-    };
-    same_parent && cn.to_string_lossy().to_lowercase() == rn.to_string_lossy().to_lowercase()
+    if let Ok(canon) = std::fs::canonicalize(path)
+        && let Some(key) = reserved_key(&canon)
+    {
+        set.insert(key);
+    }
 }
 
 /// Keep each desktop result, including when input basenames repeat or an earlier run already
@@ -74,12 +67,22 @@ fn same_reserved_path(candidate: &std::path::Path, reserved: &std::path::Path) -
 /// file disappeared after selection, so an earlier result can never be written onto a later
 /// input path and re-processed. The search is bounded and never falls back to an occupied
 /// destination.
-fn write_result(dir: &std::path::Path, name: &str, bytes: &[u8], reserved: &[std::path::PathBuf]) -> std::io::Result<std::path::PathBuf> {
+fn write_result(
+    dir: &std::path::Path,
+    name: &str,
+    bytes: &[u8],
+    reserved: &std::collections::HashSet<(String, String)>,
+) -> std::io::Result<std::path::PathBuf> {
     use std::io::{Error, ErrorKind};
     let source = std::path::Path::new(name);
     let filename = source.file_name().ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;
     let stem = source.file_stem().unwrap_or(filename).to_string_lossy();
     let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let dir_key = if cfg!(any(target_os = "windows", target_os = "macos")) {
+        canon_dir.to_string_lossy().to_lowercase()
+    } else {
+        canon_dir.to_string_lossy().into_owned()
+    };
     for number in 1..=10_000 {
         let path = if number == 1 {
             dir.join(filename)
@@ -90,8 +93,8 @@ fn write_result(dir: &std::path::Path, name: &str, bytes: &[u8], reserved: &[std
             };
             dir.join(suffix)
         };
-        let candidate = canon_dir.join(path.file_name().unwrap_or(filename));
-        if reserved.iter().any(|r| same_reserved_path(&candidate, r)) {
+        let file_key = path.file_name().unwrap_or(filename).to_string_lossy().to_lowercase();
+        if reserved.contains(&(dir_key.clone(), file_key)) {
             continue;
         }
         match std::fs::symlink_metadata(&path) {
@@ -186,13 +189,12 @@ impl PdfCraftApp {
         let javascript = self.session.javascript();
         let work = move || {
             crate::i18n::set_current(lang);
-            let reserved: Vec<std::path::PathBuf> = inputs
-                .iter()
-                .filter_map(|input| match input {
-                    ActionInput::Path(_, path) => Some(normalize_path(path)),
-                    ActionInput::Bytes(_, _) => None,
-                })
-                .collect();
+            let mut reserved = std::collections::HashSet::new();
+            for input in &inputs {
+                if let ActionInput::Path(_, path) = input {
+                    reserve_input_path(&mut reserved, path);
+                }
+            }
             let (mut ok, mut failed, mut notes, mut warned) = (0, Vec::new(), Vec::new(), 0usize);
             for (i, input) in inputs.into_iter().enumerate() {
                 if let Ok(mut s) = p.lock() {
