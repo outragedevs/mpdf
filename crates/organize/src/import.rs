@@ -270,7 +270,7 @@ fn import_pages_mapped_bounded(
     within: Option<Within<'_>>,
     max_stream_bytes: Option<usize>,
 ) -> Result<Imported, OrganizeError> {
-    let source = walk(src)?;
+    let source: Vec<(ObjRef, crate::Owners)> = crate::PageWalk::new(src, pages_root(src)?).collect();
     if let Some(bad) = src_pages.iter().find(|i| **i >= source.len()) {
         return Err(OrganizeError::NoSuchPage(*bad));
     }
@@ -287,16 +287,17 @@ fn import_pages_mapped_bounded(
         copier.within = Some(Rc::new(source.iter().map(|(page, _)| *page).collect()));
     }
     // Allocate every destination page first, so destinations between copied pages resolve.
+    // Inherited attributes are cloned only for the pages actually copied, not the entire tree.
     let targets: Vec<(ObjRef, ObjRef, Dict)> = src_pages
         .iter()
         .map(|&i| {
-            let (page, inherited) = &source[i];
+            let (page, owners) = &source[i];
             let new = match copier.pages.get(page) {
                 Some(n) => *n, // the same page requested twice gets a second copy below
                 None => dst.add(Object::Null),
             };
             copier.pages.insert(*page, new);
-            (*page, new, inherited.clone())
+            (*page, new, crate::inherited_attrs(owners))
         })
         .collect();
     if src_pages.iter().collect::<HashSet<_>>().len() < source.len() {

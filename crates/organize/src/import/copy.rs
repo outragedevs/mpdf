@@ -173,9 +173,33 @@ impl<'a> Copier<'a> {
         Ok(())
     }
 
+    /// Charge `bytes` against `stream_budget` (if set), aborting early before large copies.
+    fn charge_budget(&self, bytes: usize) -> Result<(), OrganizeError> {
+        if let Some((limit, ref used)) = self.stream_budget {
+            let next = used.get().saturating_add(bytes);
+            if next > limit {
+                return Err(OrganizeError::Invalid("copied page subset exceeds byte budget".into()));
+            }
+            used.set(next);
+        }
+        Ok(())
+    }
+
     pub(crate) fn copy_value(&mut self, dst: &mut Document, o: &Object, this: Option<ObjRef>) -> Result<Object, OrganizeError> {
-        if !matches!(o, Object::Ref(_) | Object::Array(_) | Object::Dict(_) | Object::Stream(_)) {
-            return Ok(o.clone());
+        match o {
+            Object::String(s) => {
+                self.charge_budget(s.bytes.len().saturating_add(2))?;
+                return Ok(o.clone());
+            }
+            Object::Name(n) => {
+                self.charge_budget(n.len().saturating_add(1))?;
+                return Ok(o.clone());
+            }
+            Object::Ref(_) | Object::Array(_) | Object::Dict(_) | Object::Stream(_) => {}
+            _ => {
+                self.charge_budget(8)?;
+                return Ok(o.clone());
+            }
         }
         if self.acts_on_none(o) {
             return Ok(Object::Null);
@@ -183,21 +207,21 @@ impl<'a> Copier<'a> {
         self.descend()?;
         let copied = match o {
             Object::Ref(r) => self.copy_ref(dst, *r).map(Object::Ref),
-            Object::Array(a) => a.iter().map(|x| self.copy_value(dst, x, None)).collect::<Result<Vec<_>, _>>().map(Object::Array),
-            Object::Dict(d) => self.copy_dict(dst, d, this).map(Object::Dict),
+            Object::Array(a) => {
+                self.charge_budget(a.len().saturating_mul(2))?;
+                a.iter().map(|x| self.copy_value(dst, x, None)).collect::<Result<Vec<_>, _>>().map(Object::Array)
+            }
+            Object::Dict(d) => {
+                self.charge_budget(d.len().saturating_mul(4))?;
+                self.copy_dict(dst, d, this).map(Object::Dict)
+            }
             // Opened without the password its embedded files need, the source holds their data
             // encrypted: copied into another document, it would read as the file.
             Object::Stream(s) if self.src.reads_as_stored(s) => Err(OrganizeError::Invalid(
                 "an attached file is encrypted and the document was opened without its password: open it with the password to copy it".into(),
             )),
             Object::Stream(s) => {
-                if let Some((limit, ref used)) = self.stream_budget {
-                    let next = used.get().saturating_add(s.raw.len());
-                    if next > limit {
-                        return Err(OrganizeError::Invalid("copied page subset exceeds byte budget".into()));
-                    }
-                    used.set(next);
-                }
+                self.charge_budget(s.raw.len().saturating_add(32))?;
                 self.copy_dict(dst, &s.dict, None).map(|dict| {
                     let mut s = s.clone();
                     s.dict = dict;
@@ -441,6 +465,7 @@ impl<'a> Copier<'a> {
                         let mut c = Copier {
                             kept: self.kept.clone(),
                             named_fields: self.named_fields.clone(),
+                            stream_budget: self.stream_budget.clone(),
                             ..Copier::new(self.src, std::mem::take(&mut self.map), HashMap::new())
                         };
                         let copied = c.copy_value(dst, &Object::Dict(ad.clone()), None);
