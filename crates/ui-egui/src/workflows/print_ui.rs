@@ -593,7 +593,7 @@ impl PdfCraftApp {
         let bytes = match self.session.print_pdf(id, &settings) {
             Ok(b) => b,
             Err(e) => {
-                self.notify_error(e);
+                self.notify_edit_error(&e);
                 return false;
             }
         };
