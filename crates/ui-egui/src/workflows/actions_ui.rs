@@ -33,13 +33,56 @@ pub struct RunProgress {
     pub notes: Vec<String>,
 }
 
+/// Normalized `(parent, lowercase_filename)` key for O(1) reserved-path checks.
+fn reserved_key(path: &std::path::Path) -> Option<(String, String)> {
+    let parent = path.parent()?;
+    let name = path.file_name()?.to_string_lossy().to_lowercase();
+    let parent_key = if cfg!(any(target_os = "windows", target_os = "macos")) {
+        parent.to_string_lossy().to_lowercase()
+    } else {
+        parent.to_string_lossy().into_owned()
+    };
+    Some((parent_key, name))
+}
+
+/// Record both the selected path (in its canonical parent, preserving symlink names even if the
+/// link disappears later) and its canonical target when it resolves elsewhere.
+fn reserve_input_path(set: &mut std::collections::HashSet<(String, String)>, path: &std::path::Path) {
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let parent_dir = if parent.as_os_str().is_empty() { std::path::Path::new(".") } else { parent };
+        let logical = std::fs::canonicalize(parent_dir).unwrap_or_else(|_| parent_dir.to_path_buf()).join(name);
+        if let Some(key) = reserved_key(&logical) {
+            set.insert(key);
+        }
+    }
+    if let Ok(canon) = std::fs::canonicalize(path)
+        && let Some(key) = reserved_key(&canon)
+    {
+        set.insert(key);
+    }
+}
+
 /// Keep each desktop result, including when input basenames repeat or an earlier run already
-/// used the name. The search is bounded and never falls back to an occupied destination.
-fn write_result(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::io::Result<std::path::PathBuf> {
+/// used the name. Paths in `reserved` (the batch's input files) are always skipped even if a
+/// file disappeared after selection, so an earlier result can never be written onto a later
+/// input path and re-processed. The search is bounded and never falls back to an occupied
+/// destination.
+fn write_result(
+    dir: &std::path::Path,
+    name: &str,
+    bytes: &[u8],
+    reserved: &std::collections::HashSet<(String, String)>,
+) -> std::io::Result<std::path::PathBuf> {
     use std::io::{Error, ErrorKind};
     let source = std::path::Path::new(name);
     let filename = source.file_name().ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;
     let stem = source.file_stem().unwrap_or(filename).to_string_lossy();
+    let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let dir_key = if cfg!(any(target_os = "windows", target_os = "macos")) {
+        canon_dir.to_string_lossy().to_lowercase()
+    } else {
+        canon_dir.to_string_lossy().into_owned()
+    };
     for number in 1..=10_000 {
         let path = if number == 1 {
             dir.join(filename)
@@ -50,6 +93,10 @@ fn write_result(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::io::Res
             };
             dir.join(suffix)
         };
+        let file_key = path.file_name().unwrap_or(filename).to_string_lossy().to_lowercase();
+        if reserved.contains(&(dir_key.clone(), file_key)) {
+            continue;
+        }
         match std::fs::symlink_metadata(&path) {
             Ok(_) => continue,
             Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -62,6 +109,25 @@ fn write_result(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::io::Res
     Err(Error::from(ErrorKind::AlreadyExists))
 }
 
+/// One input to the Action Wizard: in-memory bytes or a file path read lazily one file at a time
+/// on the worker thread so large multi-file runs do not load every PDF into RAM up front.
+enum ActionInput {
+    Bytes(String, Vec<u8>),
+    Path(String, std::path::PathBuf),
+}
+
+impl ActionInput {
+    fn read(self) -> Result<(String, Vec<u8>), (String, String)> {
+        match self {
+            Self::Bytes(name, bytes) => Ok((name, bytes)),
+            Self::Path(name, path) => match std::fs::read(&path) {
+                Ok(bytes) => Ok((name, bytes)),
+                Err(e) => Err((name, e.to_string())),
+            },
+        }
+    }
+}
+
 impl PdfCraftApp {
     /// Built-in actions, then the user's.
     pub fn all_actions(&self) -> Vec<Action> {
@@ -70,31 +136,52 @@ impl PdfCraftApp {
         v
     }
 
+    /// Run `action` on files on disk, reading one file at a time on the worker thread and writing
+    /// the results into the chosen folder.
+    pub fn run_action_on_paths(&mut self, action: Action, paths: Vec<std::path::PathBuf>) {
+        let inputs: Vec<ActionInput> = paths
+            .into_iter()
+            .map(|p| {
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                ActionInput::Path(name, p)
+            })
+            .collect();
+        self.run_action_inputs(action, inputs);
+    }
+
     /// Run `action` on files, writing the results into a folder the user picks (the export
     /// folder override in tests), in the background.
     pub fn run_action_on(&mut self, action: Action, files: Vec<(String, Vec<u8>)>) {
+        let inputs = files.into_iter().map(|(name, bytes)| ActionInput::Bytes(name, bytes)).collect();
+        self.run_action_inputs(action, inputs);
+    }
+
+    fn run_action_inputs(&mut self, action: Action, inputs: Vec<ActionInput>) {
+        if inputs.is_empty() {
+            return;
+        }
         if self.action_run.is_some() {
             self.notify_tr("An action is already running");
             return;
         }
         match self.export_dir_override.clone() {
-            Some(d) => self.run_action_into(action, files, d.into()),
+            Some(d) => self.run_action_into(action, inputs, d.into()),
             None => {
                 let dialog = rfd::AsyncFileDialog::new().set_title(tl!("Choose a folder for the results").to_string());
-                self.ask_one(crate::pickers::Ask::Folder(dialog), None, move |app, dir| app.run_action_into(action, files, dir));
+                self.ask_one(crate::pickers::Ask::Folder(dialog), None, move |app, dir| app.run_action_into(action, inputs, dir));
             }
         }
     }
 
-    /// [`Self::run_action_on`] once the folder for the results is known.
-    fn run_action_into(&mut self, action: Action, files: Vec<(String, Vec<u8>)>, dir: std::path::PathBuf) {
+    /// [`Self::run_action_inputs`] once the folder for the results is known.
+    fn run_action_into(&mut self, action: Action, inputs: Vec<ActionInput>, dir: std::path::PathBuf) {
         // Another run may have started while the folder picker was open.
         if self.action_run.is_some() {
             self.notify_tr("An action is already running");
             return;
         }
         self.wizard.notes.clear();
-        let progress = Arc::new(Mutex::new(RunProgress { total: files.len(), ..Default::default() }));
+        let progress = Arc::new(Mutex::new(RunProgress { total: inputs.len(), ..Default::default() }));
         let p = progress.clone();
         // The summary is written on the worker thread: draw it in the UI's language.
         let lang = crate::i18n::current();
@@ -102,14 +189,27 @@ impl PdfCraftApp {
         let javascript = self.session.javascript();
         let work = move || {
             crate::i18n::set_current(lang);
+            let mut reserved = std::collections::HashSet::new();
+            for input in &inputs {
+                if let ActionInput::Path(_, path) = input {
+                    reserve_input_path(&mut reserved, path);
+                }
+            }
             let (mut ok, mut failed, mut notes, mut warned) = (0, Vec::new(), Vec::new(), 0usize);
-            for (i, (name, bytes)) in files.into_iter().enumerate() {
+            for (i, input) in inputs.into_iter().enumerate() {
                 if let Ok(mut s) = p.lock() {
                     s.done = i;
                 }
+                let (name, bytes) = match input.read() {
+                    Ok(pair) => pair,
+                    Err((name, e)) => {
+                        failed.push(format!("{name}: {e}"));
+                        continue;
+                    }
+                };
                 let r = pdfcraft_engine::actions::run_on(&action, &name, Arc::new(bytes), javascript, |_, _| {}).and_then(|r| {
                     // The notes name the file written (numbered when the name was taken).
-                    let written = write_result(&dir, &name, &r.bytes)
+                    let written = write_result(&dir, &name, &r.bytes, &reserved)
                         .map_err(|e| e.to_string())?
                         .file_name()
                         .map_or_else(|| name.clone(), |n| n.to_string_lossy().into_owned());
@@ -194,17 +294,11 @@ impl PdfCraftApp {
         }
         let title = crate::i18n::fmt(tl!("Files for {name}"), &[("name", &action.name)]);
         let run = move |app: &mut Self, paths: Vec<std::path::PathBuf>| {
-            let mut files = Vec::new();
-            for p in paths {
-                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                match std::fs::read(&p) {
-                    Ok(b) => files.push((name, b)),
-                    Err(e) => return app.notify_fmt("Couldn't read {name}: {e}", &[("name", &name), ("e", &e.to_string())]),
-                }
-            }
-            if !files.is_empty() {
+            if !paths.is_empty() {
                 // Asks for the results folder: a second picker, now that this one has closed.
-                app.run_action_on(action, files);
+                // Each file is read lazily inside the worker thread so large selections do not
+                // hold every source PDF in memory at once.
+                app.run_action_on_paths(action, paths);
             }
         };
         match self.action_files_override.clone() {

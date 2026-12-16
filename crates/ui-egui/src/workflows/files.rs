@@ -382,6 +382,14 @@ impl PdfCraftApp {
             }
             return;
         }
+        if purpose == FilePurpose::Ocr {
+            // Stream each picked file on the OCR worker thread instead of loading the entire
+            // batch into UI memory up front.
+            if !paths.is_empty() {
+                self.ocr_file_paths(paths.to_vec());
+            }
+            return;
+        }
         let mut files = Vec::new();
         let mut modified = Vec::new();
         for p in paths {

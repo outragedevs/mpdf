@@ -447,10 +447,58 @@ impl PdfCraftApp {
         self.ocr_run = Some(OcrRun { doc: id, progress, guard, automatic: auto });
         self.poll_ocr();
     }
+}
+
+/// One input to Batch OCR: either already in memory (web/tests) or read lazily from disk inside
+/// the worker loop so only one file's bytes live in RAM at a time.
+pub(crate) enum BatchInput {
+    Bytes(String, Vec<u8>),
+    Path(String, std::path::PathBuf),
+}
+
+impl BatchInput {
+    fn name(&self) -> &str {
+        match self {
+            Self::Bytes(name, _) | Self::Path(name, _) => name,
+        }
+    }
+
+    fn read(self) -> Result<(String, Vec<u8>), (String, String)> {
+        match self {
+            Self::Bytes(name, bytes) => Ok((name, bytes)),
+            Self::Path(name, path) => match std::fs::read(&path) {
+                Ok(bytes) => Ok((name, bytes)),
+                Err(e) => Err((name, e.to_string())),
+            },
+        }
+    }
+}
+
+impl PdfCraftApp {
+    /// Recognize text in each file on disk, reading one file at a time on the worker thread and
+    /// writing the searchable copies into the chosen output folder under the same names.
+    pub fn ocr_file_paths(&mut self, paths: Vec<std::path::PathBuf>) {
+        let inputs: Vec<BatchInput> = paths
+            .into_iter()
+            .map(|p| {
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file.pdf".into());
+                BatchInput::Path(name, p)
+            })
+            .collect();
+        self.ocr_inputs(inputs);
+    }
 
     /// Recognize text in each file, writing the searchable copies into a folder the user picks
     /// (the export folder override in tests), under the same names.
     pub fn ocr_files(&mut self, files: Vec<(String, Vec<u8>)>) {
+        let inputs = files.into_iter().map(|(name, bytes)| BatchInput::Bytes(name, bytes)).collect();
+        self.ocr_inputs(inputs);
+    }
+
+    fn ocr_inputs(&mut self, inputs: Vec<BatchInput>) {
+        if inputs.is_empty() {
+            return;
+        }
         if self.ocr_batch_running() {
             self.notify_tr("Text recognition is already running");
             return;
@@ -459,16 +507,16 @@ impl PdfCraftApp {
         // batch's pick, persisted with the preferences) is reused; otherwise the user is asked.
         let settings = self.ocr_draft.settings();
         match self.export_dir_override.clone().or_else(|| self.ocr_draft.output_folder.clone()) {
-            Some(d) => self.ocr_files_into(files, settings, d.into()),
+            Some(d) => self.ocr_inputs_into(inputs, settings, d.into()),
             None => {
                 let dialog = rfd::AsyncFileDialog::new().set_title(tl!("Choose a folder for the searchable files").to_string());
-                self.ask_one(crate::pickers::Ask::Folder(dialog), None, move |app, dir| app.ocr_files_into(files, settings, dir));
+                self.ask_one(crate::pickers::Ask::Folder(dialog), None, move |app, dir| app.ocr_inputs_into(inputs, settings, dir));
             }
         }
     }
 
-    /// [`Self::ocr_files`] once the folder for the searchable files is known.
-    fn ocr_files_into(&mut self, files: Vec<(String, Vec<u8>)>, settings: OcrSettings, dir: std::path::PathBuf) {
+    /// [`Self::ocr_inputs`] once the folder for the searchable files is known.
+    fn ocr_inputs_into(&mut self, inputs: Vec<BatchInput>, settings: OcrSettings, dir: std::path::PathBuf) {
         // Another batch may have started while the folder picker was open.
         if self.ocr_batch_running() {
             self.notify_tr("Text recognition is already running");
@@ -478,7 +526,7 @@ impl PdfCraftApp {
         self.ocr_draft.output_folder = Some(dir.to_string_lossy().into_owned());
         // Two inputs of one file name (from different folders) would write the same output
         // (or download under the same name): refused before anything is read.
-        let twice = pdfcraft_engine::ocr::duplicate_output_names(files.iter().map(|(name, _)| name.as_str()));
+        let twice = pdfcraft_engine::ocr::duplicate_output_names(inputs.iter().map(BatchInput::name));
         if !twice.is_empty() {
             self.notify_error(crate::i18n::fmt(
                 tl!("Several files have the same name, so their results would overwrite each other; nothing was written: {list}"),
@@ -489,10 +537,10 @@ impl PdfCraftApp {
         // Collision pre-flight: a searchable copy never silently overwrites. Every target is
         // checked before the first page is read; a collision stops the batch here.
         {
-            let hits: Vec<String> = files
+            let hits: Vec<String> = inputs
                 .iter()
-                .filter_map(|(name, _)| {
-                    let target = dir.join(name);
+                .filter_map(|input| {
+                    let target = dir.join(input.name());
                     target.exists().then(|| target.to_string_lossy().into_owned())
                 })
                 .take(5)
@@ -505,7 +553,7 @@ impl PdfCraftApp {
                 return;
             }
         }
-        self.run_ocr_files(files, settings, dir);
+        self.run_ocr_inputs(inputs, settings, dir);
     }
 
     /// Whether Recognize Text in Multiple Files is running.
@@ -513,14 +561,14 @@ impl PdfCraftApp {
         self.ocr_batch.is_some()
     }
 
-    /// Recognize text in the files on a worker thread (inline in tests).
-    fn run_ocr_files(&mut self, files: Vec<(String, Vec<u8>)>, settings: OcrSettings, dir: std::path::PathBuf) {
+    /// Recognize text in the inputs on a worker thread (inline in tests).
+    fn run_ocr_inputs(&mut self, inputs: Vec<BatchInput>, settings: OcrSettings, dir: std::path::PathBuf) {
         // Reject immediately if no models are installed (cached probe, zero disk load on UI thread).
         if let Some(why) = pdfcraft_engine::ocr::engine_unavailable_reason() {
             self.notify_error(why);
             return;
         }
-        let progress = Arc::new(Mutex::new(BatchProgress { total: files.len(), ..Default::default() }));
+        let progress = Arc::new(Mutex::new(BatchProgress { total: inputs.len(), ..Default::default() }));
         let p = progress.clone();
         // The summary is written on the worker thread: draw it in the UI's language.
         let lang = crate::i18n::current();
@@ -535,7 +583,7 @@ impl PdfCraftApp {
             // and drop `recognizers` as soon as the batch finishes. A panic in the recognizer
             // still ends the batch with a summary (#3919).
             let msg = pdfcraft_engine::guard(|| match pdfcraft_engine::ocr::recognizers() {
-                Ok(recognizers) => run_batch_files(files, settings, &recognizers, javascript, &p, write),
+                Ok(recognizers) => run_batch_inputs(inputs, settings, &recognizers, javascript, &p, write),
                 Err(why) => failed(&why),
             })
             .unwrap_or_else(|panic| failed(&panic));
@@ -696,18 +744,33 @@ impl PdfCraftApp {
 /// option passes over is its own bucket and `write` is never called for it. A cancel is asked
 /// for between files: the file in flight finishes, the rest are counted as not run. `javascript`
 /// is the app session's preference, for each file's own session.
+#[cfg(test)]
 pub(crate) fn run_batch_files(
     files: Vec<(String, Vec<u8>)>,
     settings: OcrSettings,
     recognizers: &pdfcraft_engine::ocr::Recognizers,
     javascript: bool,
     progress: &Mutex<BatchProgress>,
+    write: impl FnMut(&str, &pdfcraft_engine::ocr::FileResult) -> Result<(), String>,
+) -> String {
+    let inputs = files.into_iter().map(|(name, bytes)| BatchInput::Bytes(name, bytes)).collect();
+    run_batch_inputs(inputs, settings, recognizers, javascript, progress, write)
+}
+
+/// [`run_batch_files`] reading each [`BatchInput::Path`] lazily one file at a time so multi-file
+/// batches never hold every source PDF in RAM simultaneously.
+pub(crate) fn run_batch_inputs(
+    inputs: Vec<BatchInput>,
+    settings: OcrSettings,
+    recognizers: &pdfcraft_engine::ocr::Recognizers,
+    javascript: bool,
+    progress: &Mutex<BatchProgress>,
     mut write: impl FnMut(&str, &pdfcraft_engine::ocr::FileResult) -> Result<(), String>,
 ) -> String {
-    let total = files.len();
+    let total = inputs.len();
     let (mut ok, mut skipped, mut words, mut failed, mut notes) = (0usize, 0usize, 0usize, Vec::new(), Vec::new());
     let mut not_run: Option<usize> = None;
-    for (i, (name, bytes)) in files.into_iter().enumerate() {
+    for (i, input) in inputs.into_iter().enumerate() {
         if progress.lock().map(|s| s.cancel).unwrap_or(false) {
             not_run = Some(total - i);
             break;
@@ -715,6 +778,13 @@ pub(crate) fn run_batch_files(
         if let Ok(mut s) = progress.lock() {
             s.done = i;
         }
+        let (name, bytes) = match input.read() {
+            Ok(pair) => pair,
+            Err((name, e)) => {
+                failed.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
         let r = pdfcraft_engine::ocr::recognize_file(&name, Arc::new(bytes), None, settings.clone(), recognizers, javascript, |_, _| true);
         match r {
             Ok(res) if res.skipped() => skipped += 1,
@@ -1165,5 +1235,42 @@ mod tests {
             after_edit,
             "nothing was written: the last undoable step is still the edit"
         );
+    }
+
+    /// Path-backed Batch OCR reads each file lazily on the worker thread: valid files succeed and
+    /// an unreadable/missing path is reported in `; failed:` without aborting the batch.
+    #[test]
+    fn batch_streams_paths_lazily_and_reports_read_failures() {
+        let dir = std::env::temp_dir().join(format!("pdfcraft-ocr-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("fixture");
+        let s = pdfcraft_engine::Session::new();
+        let pdf = s.create_from_text("t", "fake scan").expect("fixture");
+        let good = dir.join("good.pdf");
+        let missing = dir.join("missing.pdf");
+        std::fs::write(&good, &*pdf).expect("fixture");
+
+        let inputs = vec![BatchInput::Path("good.pdf".into(), good.clone()), BatchInput::Path("missing.pdf".into(), missing.clone())];
+        let progress = Mutex::new(BatchProgress { total: inputs.len(), ..Default::default() });
+        let recognizers = Recognizers { primary: Arc::new(Fake { confidence: 95.0 }) };
+        let settings = OcrSettings { skip_text_pages: false, ..Default::default() };
+        let mut written = Vec::new();
+        let msg = run_batch_inputs(inputs, settings, &recognizers, true, &progress, |name, _| {
+            written.push(name.to_string());
+            Ok(())
+        });
+        assert_eq!(written, vec!["good.pdf"]);
+        assert!(msg.contains("Recognized 1 words in 1 file"), "{msg}");
+        assert!(msg.contains("; failed: missing.pdf:"), "{msg}");
+
+        // Pre-flight duplicate-name refusal still works before reading any path from disk.
+        let mut app = PdfCraftApp::new();
+        app.run_inline = true;
+        app.ocr_draft.output_folder = Some(dir.join("out").to_string_lossy().into_owned());
+        app.ocr_file_paths(vec![dir.join("a/Scan.pdf"), dir.join("b/scan.PDF")]);
+        assert!(app.ocr_batch.is_none(), "duplicate basenames stop before starting");
+        let toast = app.toast.clone().map(|t| t.0).unwrap_or_default();
+        assert!(toast.contains("same name"), "{toast}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
