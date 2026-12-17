@@ -43,6 +43,9 @@ pub struct ScanCleanRun {
     pub progress: Arc<Mutex<ScanCleanProgress>>,
 }
 
+const SCAN_CLEAN_DIALOG_RESERVE: f32 = 220.0;
+const SCAN_CLEAN_MIN_SCROLL: f32 = 40.0;
+
 pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> (bool, bool) {
     let pages = app.active_ids().and_then(|(_, id)| app.session.get(id)).map_or(1, |d| d.info.pages.len().max(1));
     let d = &mut app.scan_clean_draft;
@@ -64,47 +67,57 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> (boo
         });
         ui.add_space(8.0);
     };
-    group(ui, "Pages", &mut |ui| {
-        widgets::radio_value(ui, &mut d.pages, OcrPages::All, tl!("All pages"));
-        widgets::radio_value(ui, &mut d.pages, OcrPages::Current, tl!("Current page"));
-        ui.horizontal(|ui| {
-            let from = widgets::radio_value(ui, &mut d.pages, OcrPages::Range, tl!("From"));
-            let on = d.pages == OcrPages::Range;
-            ui.add_enabled(on, egui::DragValue::new(&mut d.from).range(1..=pages)).labelled_by(from.id);
-            let to = ui.label(tl!("to"));
-            ui.add_enabled(on, egui::DragValue::new(&mut d.to).range(1..=pages)).labelled_by(to.id);
+    // Settings can outgrow a short window or large display scale: scroll them so the action
+    // buttons below always stay reachable.
+    let max = (ui.ctx().content_rect().height() - SCAN_CLEAN_DIALOG_RESERVE).max(SCAN_CLEAN_MIN_SCROLL);
+    egui::ScrollArea::vertical()
+        .id_salt("scan-clean-dialog-scroll")
+        .max_height(max)
+        .min_scrolled_height(max)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            group(ui, "Pages", &mut |ui| {
+                widgets::radio_value(ui, &mut d.pages, OcrPages::All, tl!("All pages"));
+                widgets::radio_value(ui, &mut d.pages, OcrPages::Current, tl!("Current page"));
+                ui.horizontal(|ui| {
+                    let from = widgets::radio_value(ui, &mut d.pages, OcrPages::Range, tl!("From"));
+                    let on = d.pages == OcrPages::Range;
+                    ui.add_enabled(on, egui::DragValue::new(&mut d.from).range(1..=pages)).labelled_by(from.id);
+                    let to = ui.label(tl!("to"));
+                    ui.add_enabled(on, egui::DragValue::new(&mut d.to).range(1..=pages)).labelled_by(to.id);
+                });
+            });
+            group(ui, "Filters", &mut |ui| {
+                ui.horizontal(|ui| {
+                    let label = ui.label(tl!("Background removal"));
+                    ui.spacing_mut().slider_width = 220.0;
+                    ui.add(egui::Slider::new(&mut d.settings.level, 0..=pdfcraft_engine::camera_clean::MAX_LEVEL).trailing_fill(true))
+                        .labelled_by(label.id)
+                        .on_hover_text(tl!("Evens out the paper so a grey or yellowed background turns white, and darkens faint strokes. 0 is off."));
+                });
+                ui.add(widgets::checkbox(&mut d.settings.edge_shadows, tl!("Edge shadow removal")))
+                    .on_hover_text(tl!("Lightens shadows along the edges of the scan, such as a book's gutter or a copier's dark border"));
+                ui.add(widgets::checkbox(&mut d.settings.despeckle, tl!("Despeckle")))
+                    .on_hover_text(tl!("Removes isolated dark specks such as dust and scanner noise. The only filter black and white scans take."));
+                ui.add(widgets::checkbox(&mut d.settings.deskew, tl!("Straighten skewed pages"))).on_hover_text(tl!(
+                    "Automatically straightens slightly tilted scanned pages (±8°) in place. Pages with an OCR text layer, annotations or links, and CCITT G4 / JBIG2 / JPEG 2000 scans are skipped automatically."
+                ));
+                if d.settings.deskew {
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new(tl!(
+                            "Note: pages with OCR text, annotations or links, and CCITT G4 / JBIG2 / JPEG 2000 scans are skipped automatically."
+                        ))
+                        .small()
+                        .color(t.text_muted),
+                    );
+                }
+                if d.settings.changes_something() {
+                    ui.add_space(2.0);
+                    ui.label(egui::RichText::new(tl!("Modified JPEG scans are re-encoded at quality 90.")).small().color(t.text_muted));
+                }
+            });
         });
-    });
-    group(ui, "Filters", &mut |ui| {
-        ui.horizontal(|ui| {
-            let label = ui.label(tl!("Background removal"));
-            ui.spacing_mut().slider_width = 220.0;
-            ui.add(egui::Slider::new(&mut d.settings.level, 0..=pdfcraft_engine::camera_clean::MAX_LEVEL).trailing_fill(true))
-                .labelled_by(label.id)
-                .on_hover_text(tl!("Evens out the paper so a grey or yellowed background turns white, and darkens faint strokes. 0 is off."));
-        });
-        ui.add(widgets::checkbox(&mut d.settings.edge_shadows, tl!("Edge shadow removal")))
-            .on_hover_text(tl!("Lightens shadows along the edges of the scan, such as a book's gutter or a copier's dark border"));
-        ui.add(widgets::checkbox(&mut d.settings.despeckle, tl!("Despeckle")))
-            .on_hover_text(tl!("Removes isolated dark specks such as dust and scanner noise. The only filter black and white scans take."));
-        ui.add(widgets::checkbox(&mut d.settings.deskew, tl!("Straighten skewed pages"))).on_hover_text(tl!(
-            "Automatically straightens slightly tilted scanned pages (±8°) in place. Pages with an OCR text layer, annotations or links, and CCITT G4 / JBIG2 / JPEG 2000 scans are skipped automatically."
-        ));
-        if d.settings.deskew {
-            ui.add_space(2.0);
-            ui.label(
-                egui::RichText::new(tl!(
-                    "Note: pages with OCR text, annotations or links, and CCITT G4 / JBIG2 / JPEG 2000 scans are skipped automatically."
-                ))
-                .small()
-                .color(t.text_muted),
-            );
-        }
-        if d.settings.changes_something() {
-            ui.add_space(2.0);
-            ui.label(egui::RichText::new(tl!("Modified JPEG scans are re-encoded at quality 90.")).small().color(t.text_muted));
-        }
-    });
     ui.add_space(6.0);
     let (mut go, mut cancel) = (false, false);
     ui.horizontal(|ui| {
@@ -330,5 +343,32 @@ mod tests {
         assert_eq!(summary(&r, true), "Straightened the scans on 2 pages. 1 page is not a scan. 1 image was left as it was (page 4: it is CMYK).");
         assert_eq!(summary(&ScanCleanReport::default(), false), "No scanned pages were cleaned up.");
         assert_eq!(summary(&ScanCleanReport::default(), true), "No scanned pages needed straightening.");
+    }
+
+    #[test]
+    fn enhance_button_stays_visible_and_clickable_in_short_window() {
+        use egui_kittest::kittest::Queryable;
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = PdfCraftApp::new();
+        app.scan_clean_draft.settings.deskew = true;
+        app.dialog = Some(crate::Dialog::EnhanceScan);
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(640.0, 450.0)).build_ui_state(
+            move |ui, app| {
+                if !fonts {
+                    ui.ctx().set_fonts(theme::font_definitions());
+                    fonts = true;
+                }
+                crate::dialogs::show(app, ui.ctx());
+            },
+            app,
+        );
+        h.run_steps(3);
+        let enhance = h.get_by_label("Enhance");
+        let rect = enhance.rect();
+        assert!(rect.bottom() <= 450.0, "Enhance button must stay inside 450-pt viewport, got bottom={}", rect.bottom());
+        enhance.click();
+        h.run_steps(2);
+        assert!(h.state().dialog.is_none(), "clicking Enhance in a short window must submit and close the dialog");
     }
 }

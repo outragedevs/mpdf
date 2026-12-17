@@ -65,10 +65,11 @@ The patches change the Win32 backend and add one method:
    `GetUpdateRect`, `IsIconic` and `GetClientRect` calls, each in its own block with a `SAFETY`
    comment); the owner approved `unsafe` in this vendored crate, and only here, on 2026-12-05.
    mPDF's own crates still forbid it.
-5. `Surface::release_buffer(&mut self)` (commit `3bfee3aa7`) drops the Win32 DIB section and
-   backing memory device context while a window stays idle/minimized, freeing ~14–25 MB of private
-   memory per hidden window; the next `resize` / `buffer_mut` allocates a fresh buffer on restore.
-   Non-Win32 backends return `SoftBufferError::Unimplemented`.
+5. `Surface::release_buffer(&mut self)` (commit `3bfee3aa7`) returns `()`. On Win32 it drops the
+   kept DIB section and backing memory device context while a window stays idle/minimized, freeing
+   ~14–25 MB of private memory per hidden window; `buffer_mut()` then returns an error until the
+   caller calls `resize()` to allocate a fresh buffer (even if the dimensions did not change).
+   Non-Win32 backends treat `release_buffer()` as a no-op.
 
 Patches 2 and 3 take their idea from rust-windowing/softbuffer#375, which presents the region
 Windows asks to repaint from the buffer; they were written by hand for this copy under softbuffer's
