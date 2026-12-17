@@ -847,7 +847,7 @@ pub struct PdfCraftApp {
     /// Detached one-shot threads cancelling pending `--handoff` acks/bundles when Undo returns a
     /// document to clean (independent of `autosave_writer` so a stalled autosave write cannot
     /// delay handoff cancellation).
-    pending_handoff_cancels: Vec<std::thread::JoinHandle<()>>,
+    pending_handoff_cancels: Vec<recovery::PendingHandoffCancel>,
     /// Entries left by a previous session, offered in the Recovery dialog.
     pub recoverable: Vec<RecoveryMeta>,
     recovery_keys: std::collections::HashMap<DocId, String>,

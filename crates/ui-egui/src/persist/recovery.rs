@@ -133,6 +133,42 @@ impl Drop for PromptLock {
     }
 }
 
+/// Handle to a detached one-shot thread cancelling a document's pending `--handoff` ack/bundle
+/// after Undo returns it to clean, supporting bounded per-document waiting.
+pub(crate) struct PendingHandoffCancel {
+    doc: pdfcraft_engine::DocId,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl PendingHandoffCancel {
+    fn is_done(&self) -> bool {
+        *self.done.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wait_until(&mut self, deadline: std::time::Instant) -> bool {
+        let mut guard = self.done.0.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*guard {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, result) = self.done.1.wait_timeout(guard, remaining).unwrap_or_else(PoisonError::into_inner);
+            guard = next;
+            if result.timed_out() && !*guard {
+                return false;
+            }
+        }
+        drop(guard);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        true
+    }
+}
+
 /// Tells this process's stores apart: tests make several, and a dropped one's lock is free.
 static CLAIMS: AtomicU64 = AtomicU64::new(0);
 /// Monotonic suffix so recovery keys never collide if a document is edited, undone to clean, and
@@ -202,21 +238,39 @@ impl RecoveryStore {
                 log::warn!("recovery folder {} can't be made: {e}", self.dir.display());
                 return None;
             }
-            let name = format!("instance-{}-{}.lock", std::process::id(), CLAIMS.fetch_add(1, Ordering::Relaxed));
-            let path = self.dir.join(&name);
-            let locked = File::options().read(true).write(true).create(true).truncate(false).open(&path).and_then(|file| match file.try_lock() {
-                Ok(()) => Ok(file),
-                Err(TryLockError::WouldBlock) => Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "held by another instance")),
-                Err(TryLockError::Error(e)) => Err(e),
-            });
-            match locked {
-                Ok(file) => Some(InstanceLock { name, path, file: Mutex::new(Some(file)) }),
-                Err(e) => {
-                    let _ = std::fs::remove_file(&path);
-                    log::warn!("recovery folder {} can't be claimed: {e}", self.dir.display());
-                    None
+            let now_ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+            let mut last_err = None;
+            for _ in 0..16 {
+                let name = format!("instance-{}-{now_ns}-{}.lock", std::process::id(), CLAIMS.fetch_add(1, Ordering::Relaxed));
+                let path = self.dir.join(&name);
+                match File::options().read(true).write(true).create_new(true).open(&path) {
+                    Ok(file) => match file.try_lock() {
+                        Ok(()) => return Some(InstanceLock { name, path, file: Mutex::new(Some(file)) }),
+                        Err(TryLockError::WouldBlock) => {
+                            let _ = std::fs::remove_file(&path);
+                            last_err = Some(std::io::Error::new(std::io::ErrorKind::WouldBlock, "held by another instance"));
+                            break;
+                        }
+                        Err(TryLockError::Error(e)) => {
+                            let _ = std::fs::remove_file(&path);
+                            last_err = Some(e);
+                            break;
+                        }
+                    },
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
                 }
             }
+            if let Some(e) = last_err {
+                log::warn!("recovery folder {} can't be claimed: {e}", self.dir.display());
+            }
+            None
         });
         self.sweep_stale();
     }
@@ -842,25 +896,28 @@ impl RecoveryStore {
 
     /// Atomically transition an open-confirmation marker from `"pending"` to `"ok:<fp>"` (or
     /// `"ok"`), serialized against [`Self::cancel_open_ack`] with an exclusive file lock.
-    /// Returns `false` if the source window already cancelled the handoff (`"cancel"`), in which
-    /// case the marker is removed so the caller can close its tab and delete its recovery snapshot.
+    /// Returns `false` if the marker is missing (e.g. swept after > 1 h or removed on parent
+    /// timeout), unreadable, or no longer `"pending"` (e.g. cancelled by the source window), in
+    /// which case any `"cancel"` marker is removed so the caller can roll back cleanly.
     pub fn commit_open_ack_if_pending(&self, name: &str, fingerprint: Option<&str>) -> bool {
         use std::io::{Read, Seek, SeekFrom, Write};
         if !Self::is_open_ack_name(name) {
-            return true;
+            return false;
         }
         let path = self.dir.join(name);
         if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-            return true;
+            return false;
         }
         let Ok(mut file) = File::options().read(true).write(true).open(&path) else {
-            return true;
+            return false;
         };
         let locked = file.lock().is_ok();
         let mut buf = String::new();
         let _ = (&file).take(MAX_OPEN_ACK_BYTES).read_to_string(&mut buf);
-        let cancelled = buf.trim() == "cancel";
-        if !cancelled {
+        let state = buf.trim();
+        let pending = state == "pending";
+        let cancelled = state == "cancel";
+        if pending {
             let payload = match fingerprint {
                 Some(fp) if !fp.is_empty() => format!("ok:{fp}\n"),
                 _ => "ok\n".to_owned(),
@@ -875,9 +932,8 @@ impl RecoveryStore {
         drop(file);
         if cancelled {
             let _ = std::fs::remove_file(&path);
-            return false;
         }
-        true
+        pending
     }
 
     /// Whether the source window explicitly cancelled this handoff (`"cancel"`). Removes the
@@ -1520,7 +1576,16 @@ impl PdfCraftApp {
     /// recovery opens or recovery password prompts remain in flight, and retry a deferred recovery
     /// scan once another window's prompt lock is released.
     pub(crate) fn sync_recovery_prompt_lock(&mut self) {
-        self.pending_handoff_cancels.retain(|h| !h.is_finished());
+        self.pending_handoff_cancels.retain_mut(|pending| {
+            if pending.is_done() {
+                if let Some(handle) = pending.handle.take() {
+                    let _ = handle.join();
+                }
+                false
+            } else {
+                true
+            }
+        });
         if self.recovery_scan_pending
             && self.dialog.is_none()
             && let Some(store) = self.recovery.clone()
@@ -1728,11 +1793,30 @@ impl PdfCraftApp {
         self.drop_recovery_snapshot(doc);
     }
 
-    /// Wait for any detached handoff-cancel threads started by `forget_recovery_on_clean` to finish.
-    fn join_pending_handoff_cancels(&mut self) {
-        for handle in self.pending_handoff_cancels.drain(..) {
-            let _ = handle.join();
+    /// Wait (bounded by `AUTOSAVE_WAIT_TIMEOUT`) for detached handoff-cancel threads started by
+    /// `forget_recovery_on_clean` to finish — either for one specific `doc` or for all documents
+    /// (`None`). Returns `true` when every matching cancellation finished before the timeout.
+    pub(crate) fn wait_pending_handoff_cancels(&mut self, filter: Option<pdfcraft_engine::DocId>) -> bool {
+        if self.pending_handoff_cancels.is_empty() {
+            return true;
         }
+        let deadline = std::time::Instant::now() + self.autosave_writer.wait_timeout();
+        let mut all_done = true;
+        self.pending_handoff_cancels.retain_mut(|pending| {
+            if filter.is_some_and(|doc| pending.doc != doc) {
+                return true;
+            }
+            if pending.wait_until(deadline) {
+                false
+            } else {
+                all_done = false;
+                true
+            }
+        });
+        if !all_done {
+            log::warn!("timed out waiting for detached handoff cancellation");
+        }
+        all_done
     }
 
     /// Drop a document's recovery snapshot after Undo/Redo returns it to clean, without blocking
@@ -1748,18 +1832,23 @@ impl PdfCraftApp {
         let async_io = self.ctx.is_some() && !self.run_inline;
         if !pending_handoffs.is_empty() {
             if async_io {
+                let done = Arc::new((Mutex::new(false), Condvar::new()));
+                let done_bg = done.clone();
                 let spawn = std::thread::Builder::new().name("pdfcraft-cancel-handoff".into()).spawn(move || {
                     for (h_store, ack, h_name) in pending_handoffs {
                         if let Some(ack) = &ack {
-                            h_store.cancel_open_ack(ack);
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h_store.cancel_open_ack(ack)));
                         }
                         if let Some(h_name) = &h_name {
-                            h_store.remove_handoff(h_name);
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h_store.remove_handoff(h_name)));
                         }
                     }
+                    let mut g = done_bg.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    *g = true;
+                    done_bg.1.notify_all();
                 });
                 match spawn {
-                    Ok(handle) => self.pending_handoff_cancels.push(handle),
+                    Ok(handle) => self.pending_handoff_cancels.push(PendingHandoffCancel { doc, done, handle: Some(handle) }),
                     Err(e) => log::warn!("could not start handoff cancel thread: {e}"),
                 }
             } else {
@@ -1794,10 +1883,9 @@ impl PdfCraftApp {
     /// Keeps `recovered_paths` intact so a sidecar-suggested path still requires Save As (#3923).
     pub(crate) fn renew_recovery(&mut self, doc: pdfcraft_engine::DocId) {
         self.cancel_pending_handoffs_for_doc(doc);
-        // Ensure any detached handoff cancellation started by `forget_recovery_on_clean` has
-        // finished syncing to disk before replacing the snapshot.
-        self.join_pending_handoff_cancels();
-        self.flush_autosave();
+        // Wait (bounded) for any detached handoff cancellation of *this* document started by
+        // `forget_recovery_on_clean` before replacing its snapshot.
+        self.wait_pending_handoff_cancels(Some(doc));
         self.drop_recovery_snapshot(doc);
         self.autosave_now();
     }
@@ -1951,7 +2039,7 @@ impl PdfCraftApp {
 
     /// Clean shutdown: documents were saved or discarded, so nothing needs recovering.
     pub fn shutdown_recovery(&mut self) {
-        self.join_pending_handoff_cancels();
+        self.wait_pending_handoff_cancels(None);
         if self.first_dirty().is_none()
             && let Some(store) = &self.recovery
         {
@@ -3028,9 +3116,11 @@ mod async_autosave_tests {
         let t0 = std::time::Instant::now();
         app.undo();
         assert!(t0.elapsed() < std::time::Duration::from_millis(500), "undo must not block");
-        app.join_pending_handoff_cancels();
+        assert!(app.wait_pending_handoff_cancels(Some(id)));
         assert!(!store.has_handoff(&handoff), "handoff removed while autosave writer is still stalled");
         assert_eq!(store.poll_open_ack(&ack), OpenAckState::Failed, "open-ack cancelled while autosave writer is still stalled");
+        // Missing (already swept) open-ack marker must refuse commit rather than succeed.
+        assert!(!store.commit_open_ack_if_pending(&ack, Some("fp")));
 
         // Unblock the stalled writer so cleanup finishes cleanly.
         {
