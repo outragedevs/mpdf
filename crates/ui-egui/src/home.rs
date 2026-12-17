@@ -22,8 +22,15 @@ pub(crate) fn card_lift(ui: &egui::Ui, t: &Tokens, rect: Rect, press: theme::Pre
 
 /// Render a single tool card with the standard lift, styling, icon, title, description, and action.
 /// If `allow_unpin` is true, an unpin button is always accessible in the top right corner.
-fn tool_card(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g: &'static catalog::ToolGroup, allow_unpin: bool) -> Option<&'static str> {
-    let (rect, resp) = ui.allocate_exact_size(vec2(190.0, 104.0), Sense::click());
+fn tool_card(
+    app: &mut PdfCraftApp,
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    g: &'static catalog::ToolGroup,
+    allow_unpin: bool,
+    card_width: f32,
+) -> Option<&'static str> {
+    let (rect, resp) = ui.allocate_exact_size(vec2(card_width, 104.0), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!(g.label)));
     let press = theme::Press::track(ui, &resp);
     card_lift(ui, t, rect, press);
@@ -48,13 +55,15 @@ fn tool_card(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g: &'static c
     }
 
     let mut title_job = egui::text::LayoutJob::simple_singleline(tl!(g.label).to_owned(), theme::semibold(13.5), t.text);
-    title_job.wrap = egui::text::TextWrapping { max_width: body.width() - 58.0, max_rows: 1, break_anywhere: true, ..Default::default() };
+    let title_reserve = if allow_unpin { 76.0 } else { 54.0 };
+    title_job.wrap =
+        egui::text::TextWrapping { max_width: (body.width() - title_reserve).max(1.0), max_rows: 1, break_anywhere: true, ..Default::default() };
     let title = ui.fonts_mut(|f| f.layout_job(title_job));
     let title_elided = title.elided;
     ui.painter().galley(body.min + vec2(44.0, 25.0 - title.size().y * 0.5), title, t.text);
     let blurb = g.sections.first().map(|s| s.items.iter().take(3).map(|i| tl!(i.label)).collect::<Vec<_>>().join(" · ")).unwrap_or_default();
     // Fixed-height cards must leave room for their action in every language.
-    let mut job = egui::text::LayoutJob::simple(blurb.clone(), theme::regular(11.5), t.text_muted, body.width() - 28.0);
+    let mut job = egui::text::LayoutJob::simple(blurb.clone(), theme::regular(11.5), t.text_muted, (body.width() - 28.0).max(1.0));
     job.wrap.max_rows = 2;
     let galley = ui.fonts_mut(|f| f.layout_job(job));
     let blurb_elided = galley.elided;
@@ -92,6 +101,8 @@ pub fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                     ui.set_width(ui.available_width());
                     ui.label(egui::RichText::new(tl!("Recommended tools")).font(theme::semibold(15.0)));
                     ui.add_space(10.0);
+                    let card_w = ui.available_width().clamp(96.0, 224.0);
+                    let open_w = ui.available_width().clamp(96.0, 170.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(14.0, 14.0);
                         for id in RECOMMENDED {
@@ -99,9 +110,9 @@ pub fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                                 continue;
                             }
                             let Some(g) = catalog::group(id) else { continue };
-                            tool_card(app, ui, &t, g, false);
+                            tool_card(app, ui, &t, g, false, card_w);
                         }
-                        let (rect, resp) = ui.allocate_exact_size(vec2(170.0, 104.0), Sense::click());
+                        let (rect, resp) = ui.allocate_exact_size(vec2(open_w, 104.0), Sense::click());
                         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Open file")));
                         let press = theme::Press::track(ui, &resp);
                         card_lift(ui, &t, rect, press);
@@ -137,11 +148,12 @@ pub fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
             } else {
                 ui.add_space(6.0);
                 let pinned = app.pinned_tools.clone();
+                let card_w = ui.available_width().clamp(96.0, 224.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(14.0, 14.0);
                     for id in &pinned {
                         let Some(g) = catalog::group(id) else { continue };
-                        if let Some(to_unpin) = tool_card(app, ui, &t, g, true) {
+                        if let Some(to_unpin) = tool_card(app, ui, &t, g, true, card_w) {
                             unpin_tool = Some(to_unpin);
                         }
                     }
@@ -303,6 +315,32 @@ mod tests {
     }
 
     #[test]
+    fn narrow_home_clamps_card_width_so_unpin_button_stays_visible() {
+        use egui_kittest::kittest::Queryable;
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = PdfCraftApp::new();
+        app.pinned_tools = vec!["edit".into()];
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(225.0, 1400.0)).build_ui_state(
+            move |ui, app| {
+                if !fonts {
+                    ui.ctx().set_fonts(theme::font_definitions());
+                    fonts = true;
+                }
+                show(app, ui);
+            },
+            app,
+        );
+        h.run_steps(3);
+        let unpin = h.get_by_label("Unpin tool");
+        let rect = unpin.rect();
+        assert!(rect.right() <= 225.0, "unpin button must remain inside narrow viewport, got right={}", rect.right());
+        unpin.click();
+        h.run_steps(2);
+        assert!(h.state().pinned_tools.is_empty());
+    }
+
+    #[test]
     fn a_focused_recent_row_opens_its_reveal_menu_from_the_keyboard() {
         use egui_kittest::kittest::Queryable;
         for chord in [(egui::Modifiers::NONE, egui::Key::Menu), (egui::Modifiers::SHIFT, egui::Key::F10)] {
@@ -356,6 +394,11 @@ mod tests {
             description.pos.y + description.galley.size().y + 4.0 <= action.pos.y,
             "the translated description must leave a visible gap before its action"
         );
+        for id in RECOMMENDED {
+            let label = crate::i18n::tr(de, catalog::group(id).unwrap().label);
+            let title = text_shapes.iter().find(|text| text.galley.job.text == label).unwrap_or_else(|| panic!("missing title {label:?}"));
+            assert!(!title.galley.elided, "German recommended tool title {label:?} must not truncate");
+        }
         output.drop_without_applying_deltas();
     }
 }

@@ -432,6 +432,7 @@ pub fn tr(lang: Lang, s: &str) -> &str {
 /// addresses the user with formal "Sie". Checked before the shared catalogs in [`tr`].
 const LOCAL_DE_OVERRIDES: &[(&str, &str)] = &[
     ("Pin your favorite tools here for quick access.", "Hefte deine bevorzugten Werkzeuge hier an, um schnell darauf zuzugreifen."),
+    ("Select tools to display on your Home page for quick access.", "Wähle Werkzeuge für den Schnellzugriff auf deiner Startseite aus."),
     (
         "This document hides the toolbars and panels. Press {key} to show them.",
         "Dieses Dokument blendet die Werkzeugleisten und Bereiche aus. Drücke {key}, um sie einzublenden.",
@@ -1120,7 +1121,7 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ),
     ("Creating non-editable PDF…", "Nicht bearbeitbares PDF wird erstellt…"),
     ("Creating non-editable PDF… {d} of {t}", "Nicht bearbeitbares PDF wird erstellt… {d} von {t}"),
-    ("Non-editable PDF cancelled", "Erstellung abgebrochen"),
+    ("Non-editable PDF cancelled", "Erstellung des nicht bearbeitbaren PDFs abgebrochen"),
     ("Saved non-editable PDF: {name} ({size})", "Nicht bearbeitbares PDF gespeichert: {name} ({size})"),
     ("Couldn't save non-editable PDF: {e}", "Nicht bearbeitbares PDF konnte nicht gespeichert werden: {e}"),
     (
@@ -1144,10 +1145,10 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("Image quality must be between 50 and 100.", "Die Bildqualität muss zwischen 50 und 100 liegen."),
     ("Invalid permissions password: {e}", "Ungültiges Berechtigungspasswort: {e}"),
     ("The document has no pages.", "Das Dokument hat keine Seiten."),
-    ("Page {page} could not be rendered: {e}", "Seite {page} konnte nicht gerendert werden: {e}"),
+    ("Page {page} could not be rendered: {e}", "Seite {page} konnte nicht dargestellt werden: {e}"),
     (
         "Page {page} could not be rendered completely, so no file was written.",
-        "Seite {page} konnte nicht vollständig gerendert werden, daher wurde keine Datei gespeichert.",
+        "Seite {page} konnte nicht vollständig dargestellt werden, daher wurde keine Datei gespeichert.",
     ),
     ("Page {page} has invalid page dimensions.", "Seite {page} hat ungültige Seitenmaße."),
     ("Page {page} exceeds the maximum PDF page size.", "Seite {page} überschreitet die maximale PDF-Seitengröße."),
@@ -1228,7 +1229,6 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("Place boxed text", "Kästchentext übernehmen"),
     ("Straighten scan", "Scan begradigen"),
     ("Straighten skewed pages", "Schiefe Seiten begradigen"),
-    ("Automatically straightens slightly tilted scanned pages (±8°) in place.", "Begradigt leicht schiefe gescannte Seiten (±8°) direkt im Bild."),
     ("Straightening scans… image {d} of {t}", "Scans werden begradigt… Bild {d} von {t}"),
     ("No scanned pages needed straightening.", "Keine gescannten Seiten mussten begradigt werden."),
     ("Straightening the scanned pages was cancelled", "Das Begradigen der gescannten Seiten wurde abgebrochen"),
@@ -1322,6 +1322,20 @@ const LOCAL_DE: &[(&str, &str)] = &[
     (
         "Could not finish moving this document to a new window. Please try again from the original window.",
         "Das Verschieben dieses Dokuments in ein neues Fenster konnte nicht abgeschlossen werden. Bitte versuche es im ursprünglichen Fenster erneut.",
+    ),
+    ("Could not encode the page image: {e}", "Seitenbild konnte nicht kodiert werden: {e}"),
+    ("Could not write the non-editable PDF: {e}", "Nicht bearbeitbares PDF konnte nicht geschrieben werden: {e}"),
+    (
+        "Automatically straightens slightly tilted scanned pages (±8°) in place. Pages with an OCR text layer, annotations or links are skipped automatically.",
+        "Richtet leicht schiefe gescannte Seiten (±8°) direkt aus. Seiten mit OCR-Textebene, Kommentaren oder Links werden automatisch übersprungen.",
+    ),
+    (
+        "Note: straightening skips pages that already have an OCR text layer, annotations or links.",
+        "Hinweis: Beim Begradigen werden Seiten mit OCR-Textebene, Kommentaren oder Links übersprungen.",
+    ),
+    (
+        "CCITT Fax, JBIG2 and JPEG 2000 scans are skipped automatically. Modified JPEG scans are re-encoded at quality 90.",
+        "CCITT-Fax-, JBIG2- und JPEG-2000-Scans werden automatisch übersprungen. Geänderte JPEG-Scans werden mit Qualität 90 neu gespeichert.",
     ),
 ];
 

@@ -93,7 +93,7 @@ impl PdfCraftApp {
             side_panels: Default::default(),
             left_open: true,
             right: None,
-            last_right: RightPanel::Comments,
+            last_right: RightPanel::Pages,
             right_before_read: None,
             comments_panel_closed: false,
             right_panel_closed: false,

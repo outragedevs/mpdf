@@ -931,9 +931,10 @@ impl<'a> Running<'a> {
         })
     }
 
-    /// Whether the shown window is currently minimized, hidden, or reported occluded, and no
-    /// screenshot/paint is pending on it. Reads live window state rather than cached
-    /// `ViewportInfo::minimized` so a restore right at the idle deadline is noticed immediately.
+    /// Whether the shown window is currently minimized or hidden (size 0), and no screenshot/paint
+    /// is pending on it. Reads live window state rather than cached `ViewportInfo::minimized` so a
+    /// restore right at the idle deadline is noticed immediately. Note: winit on Windows does not
+    /// currently emit `WindowEvent::Occluded`, so minimize drives idle release on Windows.
     fn window_hidden(&self) -> bool {
         if !self.shown || self.actions.iter().any(ActionRequested::wants_paint) {
             return false;
