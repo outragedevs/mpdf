@@ -79,6 +79,12 @@ pub struct RecoveryStore {
     /// one instance). Unset until [`claim`](Self::claim); `Some(None)` when claiming failed
     /// (the folder can't be written, or the platform has no file locks).
     lock: Arc<OnceLock<Option<InstanceLock>>>,
+    /// Exclusive lock on `.recovery-prompt.lock` held while this instance is displaying or
+    /// completing `Dialog::Recovery`. Released on prompt completion and on [`Self::release`].
+    prompt_lock: Arc<Mutex<Option<PromptLock>>>,
+    /// Whether this store has already checked/tightened its folder ACL on Windows.
+    #[cfg(windows)]
+    acl_checked: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// An open, exclusively locked `instance-<pid>-<n>.lock` in the folder, released and removed
@@ -113,19 +119,90 @@ impl Drop for InstanceLock {
     }
 }
 
+/// An exclusive lock on `.recovery-prompt.lock` held while a window displays or completes
+/// `Dialog::Recovery`, preventing concurrently opened windows from showing duplicate Recovery
+/// dialogs for the same crash while allowing later windows to discover fresh crash leftovers.
+#[derive(Debug)]
+struct PromptLock {
+    file: File,
+}
+
+impl Drop for PromptLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Handle to a detached one-shot thread cancelling a document's pending `--handoff` ack/bundle
+/// after Undo returns it to clean, supporting bounded per-document waiting.
+pub(crate) struct PendingHandoffCancel {
+    doc: pdfcraft_engine::DocId,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl PendingHandoffCancel {
+    fn is_done(&self) -> bool {
+        *self.done.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wait_until(&mut self, deadline: std::time::Instant) -> bool {
+        let mut guard = self.done.0.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*guard {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, result) = self.done.1.wait_timeout(guard, remaining).unwrap_or_else(PoisonError::into_inner);
+            guard = next;
+            if result.timed_out() && !*guard {
+                return false;
+            }
+        }
+        drop(guard);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        true
+    }
+}
+
 /// Tells this process's stores apart: tests make several, and a dropped one's lock is free.
 static CLAIMS: AtomicU64 = AtomicU64::new(0);
+/// Monotonic suffix so recovery keys never collide if a document is edited, undone to clean, and
+/// edited again within the same second.
+static RECOVERY_KEYS: AtomicU64 = AtomicU64::new(0);
+
+fn next_recovery_key(doc: pdfcraft_engine::DocId) -> String {
+    format!("{}-{}-{}-{}", now_secs(), std::process::id(), doc.0, RECOVERY_KEYS.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Cached current Windows user SID (`whoami /user`), resolved at most once per process so neither
+/// `default_dir` nor `create_dir` spawns `whoami.exe` repeatedly.
+#[cfg(windows)]
+fn cached_user_sid() -> Option<&'static str> {
+    static SID: OnceLock<Option<String>> = OnceLock::new();
+    SID.get_or_init(|| pdfcraft_platform::owner_only::current_user_sid().ok()).as_deref()
+}
 
 impl RecoveryStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into(), lock: Arc::default() }
+        Self {
+            dir: dir.into(),
+            lock: Arc::default(),
+            prompt_lock: Arc::default(),
+            #[cfg(windows)]
+            acl_checked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
     }
 
-    /// Create the folder if it is missing. On Unix only the owner may open it: snapshots are
-    /// unsaved copies of open documents, and with the default mode other accounts on the
-    /// machine could read them. A folder an earlier version made is tightened too. A volume
-    /// that can't change modes (FAT, some network shares) works as before, with one warning in
-    /// the log.
+    /// Create the folder if it is missing. On Unix and Windows only the owner (and SYSTEM on
+    /// Windows) may open it: snapshots are unsaved copies of open documents, and in a shared
+    /// portable folder other accounts on the machine could otherwise read them. A folder an
+    /// earlier version made is tightened too. A volume that can't change modes or ACLs (FAT,
+    /// some network shares) works as before, with one warning in the log.
     fn create_dir(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         #[cfg(unix)]
@@ -135,6 +212,18 @@ impl RecoveryStore {
             if open_to_others && let Err(e) = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700)) {
                 static WARNED: std::sync::Once = std::sync::Once::new();
                 WARNED.call_once(|| log::warn!("recovery folder {} can't be made owner-only: {e}", self.dir.display()));
+            }
+        }
+        #[cfg(windows)]
+        {
+            if !self.acl_checked.swap(true, Ordering::AcqRel) {
+                let restricted = cached_user_sid()
+                    .ok_or_else(|| std::io::Error::other("current user SID is unavailable"))
+                    .and_then(|me| pdfcraft_platform::owner_only::restrict_dir_to_owner(&self.dir, me));
+                if let Err(e) = restricted {
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| log::warn!("recovery folder {} can't be made owner-only: {e}", self.dir.display()));
+                }
             }
         }
         Ok(())
@@ -149,22 +238,124 @@ impl RecoveryStore {
                 log::warn!("recovery folder {} can't be made: {e}", self.dir.display());
                 return None;
             }
-            let name = format!("instance-{}-{}.lock", std::process::id(), CLAIMS.fetch_add(1, Ordering::Relaxed));
-            let path = self.dir.join(&name);
-            let locked = File::options().read(true).write(true).create(true).truncate(false).open(&path).and_then(|file| match file.try_lock() {
-                Ok(()) => Ok(file),
-                Err(TryLockError::WouldBlock) => Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "held by another instance")),
-                Err(TryLockError::Error(e)) => Err(e),
-            });
-            match locked {
-                Ok(file) => Some(InstanceLock { name, path, file: Mutex::new(Some(file)) }),
-                Err(e) => {
-                    let _ = std::fs::remove_file(&path);
-                    log::warn!("recovery folder {} can't be claimed: {e}", self.dir.display());
-                    None
+            let now_ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+            let mut last_err = None;
+            for _ in 0..16 {
+                let name = format!("instance-{}-{now_ns}-{}.lock", std::process::id(), CLAIMS.fetch_add(1, Ordering::Relaxed));
+                let path = self.dir.join(&name);
+                match File::options().read(true).write(true).create_new(true).open(&path) {
+                    Ok(file) => match file.try_lock() {
+                        Ok(()) => return Some(InstanceLock { name, path, file: Mutex::new(Some(file)) }),
+                        Err(TryLockError::WouldBlock) => {
+                            let _ = std::fs::remove_file(&path);
+                            last_err = Some(std::io::Error::new(std::io::ErrorKind::WouldBlock, "held by another instance"));
+                            break;
+                        }
+                        Err(TryLockError::Error(e)) => {
+                            let _ = std::fs::remove_file(&path);
+                            last_err = Some(e);
+                            break;
+                        }
+                    },
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
                 }
             }
+            if let Some(e) = last_err {
+                log::warn!("recovery folder {} can't be claimed: {e}", self.dir.display());
+            }
+            None
         });
+        self.sweep_stale();
+    }
+
+    /// Try to claim the folder-wide `.recovery-prompt.lock` without blocking so only one window
+    /// presents `Dialog::Recovery` at a time. Never unlinks the lock file, avoiding unlink races
+    /// across concurrent startups.
+    fn try_claim_prompt_lock(&self) -> bool {
+        let mut slot = self.prompt_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.is_some() {
+            return true;
+        }
+        let path = self.dir.join(".recovery-prompt.lock");
+        let Ok(file) = File::options().read(true).write(true).create(true).truncate(false).open(&path) else {
+            return true;
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                *slot = Some(PromptLock { file });
+                true
+            }
+            Err(TryLockError::WouldBlock) => false,
+            Err(TryLockError::Error(_)) => true,
+        }
+    }
+
+    /// Release this store's `.recovery-prompt.lock` if held.
+    fn release_prompt_lock(&self) {
+        let _ = self.prompt_lock.lock().unwrap_or_else(PoisonError::into_inner).take();
+    }
+
+    /// Remove stale leftovers left behind by killed processes or RDS logoffs:
+    /// - `open-ack-*.txt` markers older than 1 hour,
+    /// - dead `instance-*.lock` files whose exclusive lock is no longer held,
+    /// - atomic-save staging temp files (`.*.pdfcraft-*.tmp` / `.*.pdfcraft-tmp`) older than 1 hour.
+    pub fn sweep_stale(&self) {
+        self.sweep_stale_older_than(std::time::Duration::from_secs(3600));
+    }
+
+    fn sweep_stale_older_than(&self, max_age: std::time::Duration) {
+        let Ok(dir) = std::fs::read_dir(&self.dir) else { return };
+        let now = std::time::SystemTime::now();
+        let own_name = self.own_lock().map(|l| l.name.as_str());
+        for entry in dir.flatten() {
+            let path = entry.path();
+            if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) else { continue };
+            if name.starts_with("instance-") && name.ends_with(".lock") {
+                if own_name == Some(name) {
+                    continue;
+                }
+                // Only sweep lock files older than `max_age` so a concurrently starting window's
+                // freshly created lock file is never unlinked in the brief window before `try_lock`.
+                let old_enough = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|mtime| now.duration_since(mtime).ok())
+                    .is_some_and(|age| age >= max_age);
+                if old_enough
+                    && let Ok(file) = File::options().read(true).write(true).open(&path)
+                    && file.try_lock().is_ok()
+                {
+                    let _ = file.unlock();
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                }
+                continue;
+            }
+            let is_open_ack = Self::is_open_ack_name(name);
+            let is_staging_tmp =
+                name.starts_with('.') && (name.ends_with(".pdfcraft-tmp") || (name.contains(".pdfcraft-") && name.ends_with(".tmp")));
+            if (is_open_ack || is_staging_tmp)
+                && entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|mtime| now.duration_since(mtime).ok())
+                    .is_some_and(|age| age >= max_age)
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
     }
 
     /// Let the folder go while this instance still runs, keeping every snapshot: a second
@@ -172,6 +363,7 @@ impl RecoveryStore {
     /// recovers what this one leaves unsaved. Snapshots written after this name no instance.
     /// A store never claimed can't claim afterwards.
     pub fn release(&self) {
+        self.release_prompt_lock();
         match self.lock.get() {
             Some(Some(lock)) => lock.release(),
             Some(None) => {}
@@ -227,6 +419,11 @@ impl RecoveryStore {
     /// `Recovery` in the portable data folder in portable mode ([`crate::portable`]), otherwise
     /// the platform's per-user data folder: `~/Library/Application Support/mPDF/Recovery`
     /// (macOS) or `%LOCALAPPDATA%\mPDF\Recovery` (Windows).
+    ///
+    /// Portable mode is single-user by design (`mPDFData` holds settings, logs and digital IDs);
+    /// [`create_dir`](Self::create_dir) restricts the folder to the current user (mode 0700 on
+    /// Unix, owner + SYSTEM ACL on Windows) so other accounts cannot read snapshots. Multi-user
+    /// RDS hosts should use the installed layout (`%LOCALAPPDATA%\mPDF\Recovery`).
     pub fn default_dir() -> Option<PathBuf> {
         if let Some(dir) = crate::portable::data_dir() {
             return Some(dir.join("Recovery"));
@@ -252,6 +449,14 @@ impl RecoveryStore {
         crate::editing::write_atomically(&self.dir.join(format!("{}.pdf", meta.key)).to_string_lossy(), bytes)?;
         let json = serde_json::to_vec_pretty(meta).map_err(std::io::Error::other)?;
         crate::editing::write_atomically(&self.dir.join(format!("{}.json", meta.key)).to_string_lossy(), &json)
+    }
+
+    /// Whether either the `.pdf` or `.json` file for snapshot `key` still exists on disk.
+    fn has_snapshot_files(&self, key: &str) -> bool {
+        if Self::is_handoff_name(key) {
+            return self.has_handoff(key);
+        }
+        self.dir.join(format!("{key}.pdf")).exists() || self.dir.join(format!("{key}.json")).exists()
     }
 
     pub fn remove(&self, key: &str) {
@@ -339,6 +544,22 @@ impl RecoveryStore {
         out
     }
 
+    /// Always rewrite `meta`'s sidecar atomically (for instance when this instance adopts a
+    /// crashed session's snapshot so newly opened windows see our live lock and don't offer the
+    /// same document again). The PDF is untouched.
+    pub fn adopt_meta(&self, meta: &RecoveryMeta) {
+        if Self::is_handoff_name(&meta.key) {
+            return;
+        }
+        let path = self.dir.join(format!("{}.json", meta.key));
+        let written = serde_json::to_vec_pretty(meta)
+            .map_err(std::io::Error::other)
+            .and_then(|json| crate::editing::write_atomically(&path.to_string_lossy(), &json));
+        if let Err(e) = written {
+            log::warn!("couldn't update recovery metadata {}: {e}", path.display());
+        }
+    }
+
     /// Rewrite `meta`'s sidecar when it is missing, unreadable or names another key (a snapshot
     /// recovered without metadata), so damaged metadata doesn't stay behind. The PDF is untouched.
     pub fn repair_meta(&self, meta: &RecoveryMeta) {
@@ -350,12 +571,7 @@ impl RecoveryStore {
         if readable {
             return;
         }
-        let written = serde_json::to_vec_pretty(meta)
-            .map_err(std::io::Error::other)
-            .and_then(|json| crate::editing::write_atomically(&path.to_string_lossy(), &json));
-        if let Err(e) = written {
-            log::warn!("couldn't replace recovery metadata {}: {e}", path.display());
-        }
+        self.adopt_meta(meta);
     }
 
     ///
@@ -483,6 +699,20 @@ pub enum OpenAckState {
     Opened(Option<String>),
     /// The child failed or cancelled opening; the ack file has been removed.
     Failed,
+}
+
+/// Outcome of [`RecoveryStore::commit_open_ack_if_pending`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenAckCommit {
+    /// The marker was `"pending"` and has been transitioned atomically to `"ok"`.
+    Committed,
+    /// The source window explicitly marked the handoff `"cancel"`; the marker has been removed
+    /// and the caller may discard the handoff bundle as well.
+    Cancelled,
+    /// The marker was missing, unreadable, or in another state (e.g. swept > 1 h after a crash);
+    /// the caller should abort without deleting the handoff bundle so no copy of unsaved work is
+    /// lost.
+    Missing,
 }
 
 /// Whether `name` is one [`RecoveryStore::write_restart_files`] could have given: a plain file name
@@ -688,25 +918,26 @@ impl RecoveryStore {
 
     /// Atomically transition an open-confirmation marker from `"pending"` to `"ok:<fp>"` (or
     /// `"ok"`), serialized against [`Self::cancel_open_ack`] with an exclusive file lock.
-    /// Returns `false` if the source window already cancelled the handoff (`"cancel"`), in which
-    /// case the marker is removed so the caller can close its tab and delete its recovery snapshot.
-    pub fn commit_open_ack_if_pending(&self, name: &str, fingerprint: Option<&str>) -> bool {
+    /// Distinguishes an explicit `"cancel"` ([`OpenAckCommit::Cancelled`]) from a missing/swept
+    /// marker ([`OpenAckCommit::Missing`]) so callers only delete the source handoff bundle on an
+    /// explicit cancellation.
+    pub fn commit_open_ack_if_pending(&self, name: &str, fingerprint: Option<&str>) -> OpenAckCommit {
         use std::io::{Read, Seek, SeekFrom, Write};
         if !Self::is_open_ack_name(name) {
-            return true;
+            return OpenAckCommit::Missing;
         }
         let path = self.dir.join(name);
         if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-            return true;
+            return OpenAckCommit::Missing;
         }
         let Ok(mut file) = File::options().read(true).write(true).open(&path) else {
-            return true;
+            return OpenAckCommit::Missing;
         };
         let locked = file.lock().is_ok();
         let mut buf = String::new();
         let _ = (&file).take(MAX_OPEN_ACK_BYTES).read_to_string(&mut buf);
-        let cancelled = buf.trim() == "cancel";
-        if !cancelled {
+        let state = buf.trim();
+        let outcome = if state == "pending" {
             let payload = match fingerprint {
                 Some(fp) if !fp.is_empty() => format!("ok:{fp}\n"),
                 _ => "ok\n".to_owned(),
@@ -714,16 +945,20 @@ impl RecoveryStore {
             if file.seek(SeekFrom::Start(0)).is_ok() && file.set_len(0).is_ok() && file.write_all(payload.as_bytes()).is_ok() {
                 let _ = file.sync_all();
             }
-        }
+            OpenAckCommit::Committed
+        } else if state == "cancel" {
+            OpenAckCommit::Cancelled
+        } else {
+            OpenAckCommit::Missing
+        };
         if locked {
             let _ = file.unlock();
         }
         drop(file);
-        if cancelled {
+        if outcome == OpenAckCommit::Cancelled {
             let _ = std::fs::remove_file(&path);
-            return false;
         }
-        true
+        outcome
     }
 
     /// Whether the source window explicitly cancelled this handoff (`"cancel"`). Removes the
@@ -924,17 +1159,27 @@ struct PendingWrite {
     cleanup_handoff: Option<String>,
 }
 
+enum WorkerJob {
+    Write(PendingWrite),
+    Remove { store: RecoveryStore, key: Option<String>, handoff: Option<String> },
+}
+
 #[derive(Default)]
 struct WriterState {
-    /// Queued snapshots awaiting disk write; at most one entry per `meta.key` (newer replaces
-    /// older in place so superseded snapshots drop their bytes immediately).
-    pending: VecDeque<PendingWrite>,
+    /// Queued snapshots and removals awaiting background execution; at most one `Write` per
+    /// `meta.key` (newer replaces older in place so superseded snapshots drop their bytes at once).
+    pending: VecDeque<WorkerJob>,
     /// Document, key and sequence currently being written to disk by the worker thread, if any.
     in_flight: Option<(pdfcraft_engine::DocId, String, u64)>,
+    /// Whether the worker thread is currently executing a `WorkerJob::Remove`.
+    in_flight_remove: bool,
     /// Latest sequence number enqueued for each key (removed when cancelled by `forget_recovery`).
     latest_seq: HashMap<String, u64>,
     /// Failed writes `(doc, key)` waiting to be polled on the UI thread.
     failed: Vec<(pdfcraft_engine::DocId, String)>,
+    /// Snapshot keys whose background `WorkerJob::Remove` has finished, waiting to be pruned from
+    /// `PdfCraftApp::pending_clean_keys`.
+    removed_keys: Vec<String>,
     next_seq: u64,
     closed: bool,
     exited: bool,
@@ -951,6 +1196,8 @@ struct WriterShared {
     /// Fast-path flag so per-frame `poll_autosave_failures` avoids taking the mutex when no write
     /// has failed.
     has_failures: AtomicBool,
+    /// Fast-path flag so per-frame pruning avoids taking the mutex when no removal finished.
+    has_removed: AtomicBool,
 }
 
 /// Single ordered background writer for periodic recovery snapshots.
@@ -993,6 +1240,7 @@ impl AutosaveWriter {
             state.closed = false;
             state.exited = false;
             state.in_flight = None;
+            state.in_flight_remove = false;
         }
         let shared = self.shared.clone();
         match std::thread::Builder::new().name("pdfcraft-autosave".into()).spawn(move || autosave_worker(shared)) {
@@ -1034,14 +1282,45 @@ impl AutosaveWriter {
         state.failed.retain(|(_, k)| k != &meta.key);
         self.shared.has_failures.store(!state.failed.is_empty(), Ordering::Release);
         let job = PendingWrite { seq, doc, store, meta, bytes, wake, cleanup_handoff };
-        if let Some(existing) = state.pending.iter_mut().find(|p| p.meta.key == job.meta.key) {
+        state.pending.retain(|p| !matches!(p, WorkerJob::Remove { key: Some(k), .. } if k == &job.meta.key));
+        if let Some(WorkerJob::Write(existing)) = state.pending.iter_mut().find(|p| matches!(p, WorkerJob::Write(w) if w.meta.key == job.meta.key)) {
             *existing = job;
         } else {
-            state.pending.push_back(job);
+            state.pending.push_back(WorkerJob::Write(job));
         }
         drop(state);
         self.shared.changed.notify_all();
         Ok(())
+    }
+
+    /// Non-blocking cancel and removal for Undo/Redo returning a document to clean: invalidates
+    /// any queued or in-flight write for `key` immediately and schedules on-disk removal on the
+    /// background worker so the UI thread never blocks on storage.
+    fn cancel_and_remove_async(&mut self, store: RecoveryStore, key: Option<String>, handoff: Option<String>) {
+        if key.is_none() && handoff.is_none() {
+            return;
+        }
+        if !self.ensure_thread() {
+            if let Some(k) = &key
+                && self.cancel_and_wait_key(k)
+            {
+                store.remove(k);
+            }
+            if let Some(h) = &handoff {
+                store.remove_handoff(h);
+            }
+            return;
+        }
+        let mut state = lock_writer(&self.shared.state);
+        if let Some(k) = &key {
+            state.latest_seq.remove(k);
+            state.pending.retain(|p| !matches!(p, WorkerJob::Write(w) if w.meta.key == *k));
+            state.failed.retain(|(_, fk)| fk != k);
+            self.shared.has_failures.store(!state.failed.is_empty(), Ordering::Release);
+        }
+        state.pending.push_back(WorkerJob::Remove { store, key, handoff });
+        drop(state);
+        self.shared.changed.notify_all();
     }
 
     /// Cancel any queued write for `key` and wait (up to [`AUTOSAVE_WAIT_TIMEOUT`]) if a write
@@ -1055,7 +1334,7 @@ impl AutosaveWriter {
         let deadline = std::time::Instant::now() + self.wait_timeout();
         let mut state = lock_writer(&self.shared.state);
         state.latest_seq.remove(key);
-        state.pending.retain(|p| p.meta.key != key);
+        state.pending.retain(|p| !matches!(p, WorkerJob::Write(w) if w.meta.key == key));
         state.failed.retain(|(_, k)| k != key);
         let mut cleared = true;
         while state.in_flight.as_ref().is_some_and(|(_, k, _)| k == key) && !state.exited {
@@ -1092,7 +1371,7 @@ impl AutosaveWriter {
         }
         let deadline = std::time::Instant::now() + self.wait_timeout();
         let mut state = lock_writer(&self.shared.state);
-        while (!state.pending.is_empty() || state.in_flight.is_some()) && !state.exited {
+        while (!state.pending.is_empty() || state.in_flight.is_some() || state.in_flight_remove) && !state.exited {
             let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
                 log::warn!("timed out flushing background autosave writes");
                 break;
@@ -1103,12 +1382,12 @@ impl AutosaveWriter {
             }
             let (guard, result) = self.shared.changed.wait_timeout(state, remaining).unwrap_or_else(PoisonError::into_inner);
             state = guard;
-            if result.timed_out() && (!state.pending.is_empty() || state.in_flight.is_some()) && !state.exited {
+            if result.timed_out() && (!state.pending.is_empty() || state.in_flight.is_some() || state.in_flight_remove) && !state.exited {
                 log::warn!("timed out flushing background autosave writes");
                 break;
             }
         }
-        let completed = state.pending.is_empty() && state.in_flight.is_none();
+        let completed = state.pending.is_empty() && state.in_flight.is_none() && !state.in_flight_remove;
         let mut failures = std::mem::take(&mut state.failed);
         if !completed {
             if let Some((doc, key, seq)) = &state.in_flight
@@ -1117,7 +1396,9 @@ impl AutosaveWriter {
                 failures.push((*doc, key.clone()));
             }
             for job in &state.pending {
-                if state.latest_seq.get(&job.meta.key) == Some(&job.seq) {
+                if let WorkerJob::Write(job) = job
+                    && state.latest_seq.get(&job.meta.key) == Some(&job.seq)
+                {
                     failures.push((job.doc, job.meta.key.clone()));
                 }
             }
@@ -1134,6 +1415,16 @@ impl AutosaveWriter {
         let mut state = lock_writer(&self.shared.state);
         self.shared.has_failures.store(false, Ordering::Release);
         std::mem::take(&mut state.failed)
+    }
+
+    /// Drain snapshot keys whose background removal has finished without blocking.
+    fn take_removed_keys(&self) -> Vec<String> {
+        if !self.shared.has_removed.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut state = lock_writer(&self.shared.state);
+        self.shared.has_removed.store(false, Ordering::Release);
+        std::mem::take(&mut state.removed_keys)
     }
 
     #[cfg(test)]
@@ -1188,6 +1479,7 @@ impl Drop for WorkerExitGuard {
         {
             let mut state = lock_writer(&self.0.state);
             state.in_flight = None;
+            state.in_flight_remove = false;
             state.exited = true;
         }
         self.0.changed.notify_all();
@@ -1201,7 +1493,14 @@ fn autosave_worker(shared: Arc<WriterShared>) {
             let mut state = lock_writer(&shared.state);
             loop {
                 if let Some(job) = state.pending.pop_front() {
-                    state.in_flight = Some((job.doc, job.meta.key.clone(), job.seq));
+                    match &job {
+                        WorkerJob::Write(w) => {
+                            state.in_flight = Some((w.doc, w.meta.key.clone(), w.seq));
+                        }
+                        WorkerJob::Remove { .. } => {
+                            state.in_flight_remove = true;
+                        }
+                    }
                     #[cfg(test)]
                     let hook = state.write_hook.clone();
                     #[cfg(not(test))]
@@ -1212,6 +1511,30 @@ fn autosave_worker(shared: Arc<WriterShared>) {
                     return;
                 }
                 state = shared.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        let job = match job {
+            WorkerJob::Write(job) => job,
+            WorkerJob::Remove { store, key, handoff } => {
+                let removed_key = if let Some(key) = key {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.remove(&key)));
+                    (!store.has_snapshot_files(&key)).then_some(key)
+                } else {
+                    None
+                };
+                if let Some(handoff) = handoff {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.remove_handoff(&handoff)));
+                }
+                {
+                    let mut state = lock_writer(&shared.state);
+                    state.in_flight_remove = false;
+                    if let Some(key) = removed_key {
+                        state.removed_keys.push(key);
+                        shared.has_removed.store(true, Ordering::Release);
+                    }
+                    shared.changed.notify_all();
+                }
+                continue;
             }
         };
         #[cfg(test)]
@@ -1262,13 +1585,103 @@ fn autosave_worker(shared: Arc<WriterShared>) {
 impl PdfCraftApp {
     /// Turn on autosave into `store`, and look for documents a previous session left behind.
     pub fn enable_recovery(&mut self, store: RecoveryStore) {
+        self.enable_recovery_with_prompt(store, true);
+    }
+
+    /// Turn on autosave into `store`; when `offer_existing` is `false` (used by `--handoff`
+    /// children so the Recovery modal never covers a transferred tab), claims this instance's lock
+    /// and sweeps stale files without offering orphaned snapshots. When `offer_existing` is
+    /// `true`, coordinates via `.recovery-prompt.lock` so concurrently opened windows never raise
+    /// a duplicate Recovery dialog while later windows still see fresh crash leftovers.
+    pub fn enable_recovery_with_prompt(&mut self, store: RecoveryStore, offer_existing: bool) {
         self.flush_autosave();
+        if let Some(old) = &self.recovery {
+            old.release_prompt_lock();
+        }
+        self.recovery_scan_pending = false;
+        self.last_recovery_scan_poll = None;
         store.claim();
-        self.recoverable = store.list();
-        if !self.recoverable.is_empty() {
-            self.dialog = Some(crate::Dialog::Recovery);
+        if offer_existing {
+            if store.try_claim_prompt_lock() {
+                self.recoverable = store.list();
+                if !self.recoverable.is_empty() {
+                    self.dialog = Some(crate::Dialog::Recovery);
+                } else {
+                    store.release_prompt_lock();
+                }
+            } else {
+                self.recoverable.clear();
+                self.recovery_scan_pending = true;
+            }
+        } else {
+            self.recoverable.clear();
         }
         self.recovery = Some(store);
+    }
+
+    /// Release the folder-wide `.recovery-prompt.lock` once `Dialog::Recovery` is closed and no
+    /// recovery opens or recovery password prompts remain in flight, and retry a deferred recovery
+    /// scan once another window's prompt lock is released.
+    pub(crate) fn sync_recovery_prompt_lock(&mut self) {
+        self.pending_handoff_cancels.retain_mut(|pending| {
+            if pending.is_done() {
+                if let Some(handle) = pending.handle.take() {
+                    let _ = handle.join();
+                }
+                false
+            } else {
+                true
+            }
+        });
+        let removed = self.autosave_writer.take_removed_keys();
+        if !removed.is_empty() {
+            self.pending_clean_keys.retain(|_, keys| {
+                keys.retain(|k| !removed.contains(k));
+                !keys.is_empty()
+            });
+        }
+        if self.recovery_scan_pending
+            && !self.has_blocking_prompt()
+            && let Some(store) = self.recovery.clone()
+        {
+            const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+            let now = std::time::Instant::now();
+            let due = self.run_inline
+                || self.ctx.is_none()
+                || self.last_recovery_scan_poll.is_none_or(|t| now.saturating_duration_since(t) >= RETRY_INTERVAL);
+            if due {
+                self.last_recovery_scan_poll = Some(now);
+                if store.try_claim_prompt_lock() {
+                    self.recovery_scan_pending = false;
+                    let own_keys: std::collections::HashSet<&str> =
+                        self.recovery_keys.values().chain(self.orphaned_handoff_keys.values()).map(String::as_str).collect();
+                    let own_inst = store.instance();
+                    self.recoverable = store
+                        .list()
+                        .into_iter()
+                        .filter(|m| !own_keys.contains(m.key.as_str()) && (own_inst.is_none() || m.instance != own_inst))
+                        .collect();
+                    if !self.recoverable.is_empty() {
+                        self.dialog = Some(crate::Dialog::Recovery);
+                        return;
+                    }
+                    store.release_prompt_lock();
+                } else if let Some(ctx) = self.ctx.as_ref() {
+                    ctx.request_repaint_after(RETRY_INTERVAL);
+                }
+            } else if let Some(ctx) = self.ctx.as_ref()
+                && let Some(last) = self.last_recovery_scan_poll
+            {
+                ctx.request_repaint_after(RETRY_INTERVAL.saturating_sub(now.saturating_duration_since(last)));
+            }
+        }
+        if let Some(store) = &self.recovery
+            && !matches!(self.dialog, Some(crate::Dialog::Recovery))
+            && !self.pending_opens.iter().any(|p| p.recovered.is_some())
+            && self.password_prompt.as_ref().is_none_or(|p| p.recovered.is_none())
+        {
+            store.release_prompt_lock();
+        }
     }
 
     /// Apply any background autosave failures reported by the writer thread so the affected
@@ -1319,7 +1732,7 @@ impl PdfCraftApp {
     fn autosave_async(&mut self, ctx: &egui::Context) {
         let Some(store) = self.recovery.clone() else { return };
         for snap in self.session.autosave_snapshots() {
-            let key = self.recovery_keys.entry(snap.doc).or_insert_with(|| format!("{}-{}-{}", now_secs(), std::process::id(), snap.doc.0)).clone();
+            let key = self.recovery_keys.entry(snap.doc).or_insert_with(|| next_recovery_key(snap.doc)).clone();
             let meta = RecoveryMeta {
                 key,
                 name: snap.name,
@@ -1345,7 +1758,7 @@ impl PdfCraftApp {
     /// document due ([`pdfcraft_engine::Session::autosave_due`]).
     pub(crate) fn autosave_into(&mut self, store: &RecoveryStore) {
         for snap in self.session.autosave_snapshots() {
-            let key = self.recovery_keys.entry(snap.doc).or_insert_with(|| format!("{}-{}-{}", now_secs(), std::process::id(), snap.doc.0)).clone();
+            let key = self.recovery_keys.entry(snap.doc).or_insert_with(|| next_recovery_key(snap.doc)).clone();
             let meta = RecoveryMeta {
                 key,
                 name: snap.name,
@@ -1438,7 +1851,109 @@ impl PdfCraftApp {
         // Saved (to a destination the user chose), closed or reloaded from its file: the path is
         // no longer only what the sidecar said.
         self.recovered_paths.remove(&doc);
+        if let (Some(store), Some(keys)) = (&self.recovery, self.pending_clean_keys.remove(&doc)) {
+            for key in keys {
+                if self.autosave_writer.cancel_and_wait_key(&key) {
+                    store.remove(&key);
+                }
+            }
+        }
         self.drop_recovery_snapshot(doc);
+    }
+
+    /// Wait (bounded by `AUTOSAVE_WAIT_TIMEOUT`) for detached handoff-cancel threads started by
+    /// `forget_recovery_on_clean` to finish — either for one specific `doc` or for all documents
+    /// (`None`). Returns `true` when every matching cancellation finished before the timeout.
+    pub(crate) fn wait_pending_handoff_cancels(&mut self, filter: Option<pdfcraft_engine::DocId>) -> bool {
+        if self.pending_handoff_cancels.is_empty() {
+            return true;
+        }
+        let deadline = std::time::Instant::now() + self.autosave_writer.wait_timeout();
+        let mut all_done = true;
+        self.pending_handoff_cancels.retain_mut(|pending| {
+            if filter.is_some_and(|doc| pending.doc != doc) {
+                return true;
+            }
+            if pending.wait_until(deadline) {
+                false
+            } else {
+                all_done = false;
+                true
+            }
+        });
+        if !all_done {
+            log::warn!("timed out waiting for detached handoff cancellation");
+        }
+        all_done
+    }
+
+    /// Detach any unconfirmed `--handoff` transfers for `doc` and cancel them on a dedicated
+    /// background thread (with inline fallback if thread spawning fails or in inline tests),
+    /// tracked in `pending_handoff_cancels` so callers can wait with a bounded timeout.
+    pub(crate) fn cancel_pending_handoffs_async(&mut self, doc: pdfcraft_engine::DocId) {
+        let pending_handoffs = self.take_pending_handoffs_for_doc(doc);
+        if pending_handoffs.is_empty() {
+            return;
+        }
+        let run_cancels = |items: Vec<(RecoveryStore, Option<String>, Option<String>)>| {
+            for (h_store, ack, h_name) in items {
+                if let Some(ack) = &ack {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h_store.cancel_open_ack(ack)));
+                }
+                if let Some(h_name) = &h_name {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h_store.remove_handoff(h_name)));
+                }
+            }
+        };
+        if self.ctx.is_some() && !self.run_inline {
+            let fallback = pending_handoffs.clone();
+            let done = Arc::new((Mutex::new(false), Condvar::new()));
+            let done_bg = done.clone();
+            let spawn = std::thread::Builder::new().name("pdfcraft-cancel-handoff".into()).spawn(move || {
+                run_cancels(pending_handoffs);
+                let mut g = done_bg.0.lock().unwrap_or_else(PoisonError::into_inner);
+                *g = true;
+                done_bg.1.notify_all();
+            });
+            match spawn {
+                Ok(handle) => self.pending_handoff_cancels.push(PendingHandoffCancel { doc, done, handle: Some(handle) }),
+                Err(e) => {
+                    log::warn!("could not start handoff cancel thread: {e}; cancelling inline");
+                    run_cancels(fallback);
+                }
+            }
+        } else {
+            run_cancels(pending_handoffs);
+        }
+    }
+
+    /// Drop a document's recovery snapshot after Undo/Redo returns it to clean, without blocking
+    /// the UI thread if a background autosave is currently in flight or storage is slow. Also
+    /// cancels any unconfirmed `--handoff` transfer immediately on its own thread (independent of
+    /// `autosave_writer`, so a stalled autosave write cannot delay cancellation before a child
+    /// commits the pre-Undo handoff).
+    pub(crate) fn forget_recovery_on_clean(&mut self, doc: pdfcraft_engine::DocId) {
+        self.cancel_pending_handoffs_async(doc);
+        self.recovered_paths.remove(&doc);
+        let key = self.recovery_keys.remove(&doc);
+        let handoff = self.orphaned_handoff_keys.remove(&doc);
+        let async_io = self.ctx.is_some() && !self.run_inline;
+        let Some(store) = self.recovery.clone() else { return };
+        if async_io {
+            if let Some(k) = &key {
+                self.pending_clean_keys.entry(doc).or_default().push(k.clone());
+            }
+            self.autosave_writer.cancel_and_remove_async(store, key, handoff);
+        } else {
+            if let Some(key) = key
+                && self.autosave_writer.cancel_and_wait_key(&key)
+            {
+                store.remove(&key);
+            }
+            if let Some(handoff) = handoff {
+                store.remove_handoff(&handoff);
+            }
+        }
     }
 
     /// Replace a document's recovery snapshot with its current state now. After an edit that takes
@@ -1447,6 +1962,18 @@ impl PdfCraftApp {
     /// Keeps `recovered_paths` intact so a sidecar-suggested path still requires Save As (#3923).
     pub(crate) fn renew_recovery(&mut self, doc: pdfcraft_engine::DocId) {
         self.cancel_pending_handoffs_for_doc(doc);
+        // Wait (bounded) for any detached handoff cancellation of *this* document started by
+        // `forget_recovery_on_clean` before replacing its snapshot.
+        self.wait_pending_handoff_cancels(Some(doc));
+        // Also remove any snapshot keys of *this* document still queued for async cleanup behind
+        // another document's stalled autosave write so pre-redaction snapshots cannot survive.
+        if let (Some(store), Some(keys)) = (&self.recovery, self.pending_clean_keys.remove(&doc)) {
+            for key in keys {
+                if self.autosave_writer.cancel_and_wait_key(&key) {
+                    store.remove(&key);
+                }
+            }
+        }
         self.drop_recovery_snapshot(doc);
         self.autosave_now();
     }
@@ -1529,6 +2056,10 @@ impl PdfCraftApp {
             }
         }
         self.recoverable.retain(|m| !keys.contains(&m.key));
+        if self.recoverable.is_empty() && matches!(self.dialog, Some(crate::Dialog::Recovery)) {
+            self.dialog = None;
+        }
+        self.sync_recovery_prompt_lock();
     }
 
     /// The most recently opened tab came from `meta`: keep its recovery entry and path.
@@ -1562,10 +2093,12 @@ impl PdfCraftApp {
             return;
         }
         self.recovery_keys.insert(id, meta.key.clone());
-        // A snapshot recovered without readable metadata gets a fresh sidecar now, so the
-        // damaged one doesn't linger until the next autosave (or forever, if none comes).
+        // Always rewrite the sidecar naming *this* live instance so newly opened windows see our
+        // live lock and never re-offer the already-recovered snapshot, and so any damaged metadata
+        // is repaired immediately.
         if let Some(store) = &self.recovery {
             let mut meta = meta.clone();
+            meta.instance = store.instance();
             if let Some(doc) = self.session.get(id) {
                 meta.encrypted = doc.info.encrypted;
                 meta.xfa_initialized = doc.info.xfa.is_some();
@@ -1574,7 +2107,7 @@ impl PdfCraftApp {
             }
             meta.placed_signature = self.placed_signatures.contains(&id);
             meta.redactions = self.redactions.get(&id).copied().unwrap_or_default();
-            store.repair_meta(&meta);
+            store.adopt_meta(&meta);
         }
     }
 
@@ -1586,10 +2119,15 @@ impl PdfCraftApp {
             }
         }
         self.recoverable.retain(|m| !keys.contains(&m.key));
+        if self.recoverable.is_empty() && matches!(self.dialog, Some(crate::Dialog::Recovery)) {
+            self.dialog = None;
+        }
+        self.sync_recovery_prompt_lock();
     }
 
     /// Clean shutdown: documents were saved or discarded, so nothing needs recovering.
     pub fn shutdown_recovery(&mut self) {
+        self.wait_pending_handoff_cancels(None);
         if self.first_dirty().is_none()
             && let Some(store) = &self.recovery
         {
@@ -2461,5 +2999,284 @@ mod async_autosave_tests {
         assert_eq!(next.read(&crashed).unwrap(), payload);
         next.clear();
         assert!(!next.has_handoff(&crashed), "Discard all / clear sweeps orphaned handoff bundles");
+    }
+
+    #[test]
+    fn recovered_document_is_adopted_by_live_instance_and_not_offered_again() {
+        let dir = TestDir::new();
+        let pdf = include_bytes!("../../tests/data/form.pdf");
+
+        // Simulate a crashed first instance leaving an autosave snapshot behind.
+        let crashed_store = RecoveryStore::new(dir.path());
+        let mut crashed = crate::PdfCraftApp::new();
+        crashed.enable_recovery(crashed_store.clone());
+        crashed.open_bytes("Bescheid.pdf", Some("/tmp/Bescheid.pdf".into()), pdf.to_vec()).unwrap();
+        let id = crashed.views[0].id;
+        crashed.session.apply(id, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
+        crashed.autosave_now();
+        crashed_store.release();
+        drop(crashed);
+
+        // Window A starts and recovers the snapshot; its sidecar must now name Window A's live lock.
+        let store_a = RecoveryStore::new(dir.path());
+        let mut win_a = crate::PdfCraftApp::new();
+        win_a.enable_recovery(store_a.clone());
+        assert_eq!(win_a.recoverable.len(), 1);
+        let key = win_a.recoverable[0].key.clone();
+        win_a.recover(&[key]);
+        assert_eq!(win_a.views.len(), 1);
+
+        // Window B opens while Window A is still alive: the recovered snapshot must NOT be offered again.
+        let store_b = RecoveryStore::new(dir.path());
+        store_b.claim();
+        assert!(store_b.list().is_empty(), "already-recovered snapshot must be hidden from new windows");
+    }
+
+    #[test]
+    fn undoing_back_to_clean_drops_stale_autosave_snapshot() {
+        let dir = TestDir::new();
+        let pdf = include_bytes!("../../tests/data/form.pdf");
+
+        let store = RecoveryStore::new(dir.path());
+        let mut app = crate::PdfCraftApp::new();
+        app.enable_recovery(store.clone());
+        app.open_bytes("clean.pdf", Some("/tmp/clean.pdf".into()), pdf.to_vec()).unwrap();
+        let id = app.views[0].id;
+        app.session.apply(id, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
+        app.autosave_now();
+        assert!(app.recovery_keys.contains_key(&id), "snapshot exists while dirty");
+
+        // Undo returns the document to clean: the stale autosave snapshot must be removed at once.
+        app.undo();
+        assert!(!app.session.get(id).unwrap().dirty);
+        assert!(!app.recovery_keys.contains_key(&id), "snapshot key cleared on clean undo");
+        store.release();
+        drop(app);
+
+        let next = RecoveryStore::new(dir.path());
+        next.claim();
+        assert!(next.list().is_empty(), "undone changes must not be offered after a subsequent crash");
+    }
+
+    #[test]
+    fn sweep_stale_removes_old_open_acks_staging_temps_and_dead_locks() {
+        let dir = TestDir::new();
+        let store = RecoveryStore::new(dir.path());
+        store.claim();
+
+        let ack = store.create_open_ack().unwrap();
+        let dead_lock = dir.path().join("instance-999999-0.lock");
+        std::fs::write(&dead_lock, b"").unwrap();
+        let staging_tmp = dir.path().join(".1.json.pdfcraft-0000000000000001.tmp");
+        std::fs::write(&staging_tmp, b"partial").unwrap();
+
+        // A freshly created unlocked lock (such as a concurrently starting window before `try_lock`)
+        // must NOT be swept by the default 1-hour threshold.
+        store.sweep_stale();
+        assert!(dead_lock.exists(), "fresh lock file must not be swept before max_age");
+        assert!(dir.path().join(&ack).exists(), "fresh open-ack must not be swept before max_age");
+        assert!(staging_tmp.exists(), "fresh staging temp must not be swept before max_age");
+
+        // Sweep with zero max_age removes the ack, staging temp, and dead lock while keeping our own lock.
+        store.sweep_stale_older_than(std::time::Duration::ZERO);
+        assert!(!dir.path().join(&ack).exists(), "stale open-ack swept");
+        assert!(!dead_lock.exists(), "dead instance lock swept");
+        assert!(!staging_tmp.exists(), "stale staging temp swept");
+        let own = store.instance().unwrap();
+        assert!(dir.path().join(own).exists(), "live instance lock kept");
+    }
+
+    #[test]
+    fn undoing_back_to_clean_does_not_block_on_in_flight_autosave_and_still_removes_snapshot() {
+        let dir = TestDir::new();
+        let pdf = include_bytes!("../../tests/data/form.pdf");
+
+        let store = RecoveryStore::new(dir.path());
+        let mut app = crate::PdfCraftApp::new();
+        let ctx = egui::Context::default();
+        app.ctx = Some(ctx.clone());
+        app.run_inline = false;
+        app.enable_recovery(store.clone());
+        app.open_bytes("async-clean.pdf", Some("/tmp/async-clean.pdf".into()), pdf.to_vec()).unwrap();
+        let id = app.views[0].id;
+        app.session.apply(id, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
+
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_hook = entered.clone();
+        let release_hook = release.clone();
+        app.autosave_writer.set_write_hook(Some(Arc::new(move |_| {
+            {
+                let mut g = entered_hook.0.lock().unwrap();
+                *g = true;
+                entered_hook.1.notify_all();
+            }
+            let mut g = release_hook.0.lock().unwrap();
+            while !*g {
+                g = release_hook.1.wait(g).unwrap();
+            }
+        })));
+
+        app.autosave_async(&ctx);
+        {
+            let mut g = entered.0.lock().unwrap();
+            while !*g {
+                g = entered.1.wait(g).unwrap();
+            }
+        }
+
+        // Undo while the background write is still stalled in the hook: must return immediately
+        // without waiting for the hook or the 5-second timeout.
+        let t0 = std::time::Instant::now();
+        app.undo();
+        assert!(t0.elapsed() < std::time::Duration::from_millis(500), "undo must not block on in-flight autosave");
+        assert!(!app.recovery_keys.contains_key(&id));
+
+        // Let the background write finish, then flush: the worker must remove the cancelled snapshot.
+        {
+            let mut g = release.0.lock().unwrap();
+            *g = true;
+            release.1.notify_all();
+        }
+        assert!(app.flush_autosave());
+        store.release();
+        drop(app);
+
+        let next = RecoveryStore::new(dir.path());
+        next.claim();
+        assert!(next.list().is_empty(), "cancelled in-flight snapshot must be removed once worker finishes");
+    }
+
+    #[test]
+    fn undoing_back_to_clean_cancels_pending_handoff_even_while_autosave_writer_is_stalled() {
+        let dir = TestDir::new();
+        let pdf = include_bytes!("../../tests/data/form.pdf");
+
+        let store = RecoveryStore::new(dir.path());
+        let mut app = crate::PdfCraftApp::new();
+        let ctx = egui::Context::default();
+        app.ctx = Some(ctx.clone());
+        app.run_inline = false;
+        let launched = Arc::new(Mutex::new(Vec::<crate::new_window::NewWindowRequest>::new()));
+        let sink = Arc::clone(&launched);
+        app.new_window_launcher = Some(Arc::new(move |req| {
+            sink.lock().unwrap().push(req.clone());
+            Ok(())
+        }));
+        app.enable_recovery(store.clone());
+        app.open_bytes("stalled-handoff.pdf", Some("/tmp/stalled-handoff.pdf".into()), pdf.to_vec()).unwrap();
+        let id = app.views[0].id;
+        app.session.apply(id, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
+
+        // Stage and launch a handoff synchronously via `open_tab_in_new_window_sync`.
+        app.open_tab_in_new_window_sync(0, None).unwrap();
+        let req = launched.lock().unwrap().remove(0);
+        let handoff = req.handoff.unwrap();
+        let ack = req.open_ack.unwrap();
+        assert!(store.has_handoff(&handoff));
+
+        // Stall `autosave_writer` on an in-flight write.
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_hook = entered.clone();
+        let release_hook = release.clone();
+        app.autosave_writer.set_write_hook(Some(Arc::new(move |_| {
+            {
+                let mut g = entered_hook.0.lock().unwrap();
+                *g = true;
+                entered_hook.1.notify_all();
+            }
+            let mut g = release_hook.0.lock().unwrap();
+            while !*g {
+                g = release_hook.1.wait(g).unwrap();
+            }
+        })));
+        app.autosave_async(&ctx);
+        {
+            let mut g = entered.0.lock().unwrap();
+            while !*g {
+                g = entered.1.wait(g).unwrap();
+            }
+        }
+
+        // Undo back to clean while `autosave_writer` is STILL stalled: UI returns immediately AND
+        // the pending handoff is cancelled independently of the stalled autosave queue.
+        let t0 = std::time::Instant::now();
+        app.undo();
+        assert!(t0.elapsed() < std::time::Duration::from_millis(500), "undo must not block");
+        assert!(app.wait_pending_handoff_cancels(Some(id)));
+        assert!(!store.has_handoff(&handoff), "handoff removed while autosave writer is still stalled");
+        assert_eq!(store.poll_open_ack(&ack), OpenAckState::Failed, "open-ack cancelled while autosave writer is still stalled");
+        // Missing (already swept) open-ack marker returns Missing so caller doesn't delete handoff.
+        assert_eq!(store.commit_open_ack_if_pending(&ack, Some("fp")), OpenAckCommit::Missing);
+
+        // Unblock the stalled writer so cleanup finishes cleanly.
+        {
+            let mut g = release.0.lock().unwrap();
+            *g = true;
+            release.1.notify_all();
+        }
+        assert!(app.flush_autosave());
+    }
+
+    #[test]
+    fn prompt_lock_blocks_duplicate_recovery_modal_and_allows_later_crash_discovery() {
+        let dir = TestDir::new();
+        let pdf = include_bytes!("../../tests/data/form.pdf");
+
+        // Crash 1 leaves a snapshot behind.
+        let crashed1_store = RecoveryStore::new(dir.path());
+        let mut crashed1 = crate::PdfCraftApp::new();
+        crashed1.enable_recovery(crashed1_store.clone());
+        crashed1.open_bytes("first.pdf", Some("/tmp/first.pdf".into()), pdf.to_vec()).unwrap();
+        let id1 = crashed1.views[0].id;
+        crashed1.session.apply(id1, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
+        crashed1.autosave_now();
+        crashed1_store.release();
+        drop(crashed1);
+
+        // Window A starts and shows Dialog::Recovery (holding `.recovery-prompt.lock`).
+        let store_a = RecoveryStore::new(dir.path());
+        let mut win_a = crate::PdfCraftApp::new();
+        win_a.enable_recovery(store_a.clone());
+        assert_eq!(win_a.dialog, Some(crate::Dialog::Recovery));
+        assert_eq!(win_a.recoverable.len(), 1);
+
+        // Window B starts while Window A's Recovery dialog is still unanswered: must NOT duplicate,
+        // and records a deferred scan so it still discovers new leftovers once Window A finishes.
+        let store_b = RecoveryStore::new(dir.path());
+        let mut win_b = crate::PdfCraftApp::new();
+        win_b.enable_recovery(store_b.clone());
+        assert_eq!(win_b.dialog, None, "concurrent window must not duplicate active Recovery dialog");
+        assert!(win_b.recoverable.is_empty());
+        assert!(win_b.recovery_scan_pending, "deferred recovery scan queued while prompt lock is busy");
+
+        // Window A recovers Doc 1 -> sidecar adopted and prompt lock released.
+        let key1 = win_a.recoverable[0].key.clone();
+        win_a.recover(&[key1]);
+        assert_eq!(win_a.dialog, None);
+
+        // Window B retries its deferred scan now that the prompt lock is free: Window A's live doc
+        // is hidden, so no duplicate dialog opens and the deferred flag clears.
+        win_b.sync_recovery_prompt_lock();
+        assert_eq!(win_b.dialog, None);
+        assert!(!win_b.recovery_scan_pending);
+
+        // Later, Window B edits Doc 2 and crashes while Window A is still alive.
+        win_b.open_bytes("second.pdf", Some("/tmp/second.pdf".into()), pdf.to_vec()).unwrap();
+        let id2 = win_b.views[0].id;
+        win_b.session.apply(id2, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
+        win_b.autosave_now();
+        store_b.release();
+        drop(win_b);
+
+        // Window C starts while Window A is still alive: discovers Window B's new crash leftover
+        // without re-offering Window A's live document!
+        let store_c = RecoveryStore::new(dir.path());
+        let mut win_c = crate::PdfCraftApp::new();
+        win_c.enable_recovery(store_c.clone());
+        assert_eq!(win_c.dialog, Some(crate::Dialog::Recovery));
+        assert_eq!(win_c.recoverable.len(), 1);
+        assert_eq!(win_c.recoverable[0].name, "second.pdf");
     }
 }

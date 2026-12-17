@@ -348,10 +348,10 @@ impl SessionWatch {
     }
 }
 
-/// How long a window must stay minimized or occluded before its framebuffer, page rasters and
-/// render worker pools are released. Matches `PARK_POOL_AFTER` so quick Alt-Tab switches stay
-/// instant without re-rendering.
-pub(crate) const IDLE_RELEASE_AFTER: Duration = Duration::from_secs(25);
+/// How long a window must stay minimized (or hidden) before its framebuffer, page rasters and
+/// render worker pools are released. Set to 5 minutes so brief minimizations and Alt-Tab switches
+/// on RDS stay instant without re-rendering large scans, while long-idle windows still drop RAM.
+pub(crate) const IDLE_RELEASE_AFTER: Duration = Duration::from_secs(300);
 
 /// Tracks how long the window has been hidden (minimized or occluded) and when to release its
 /// framebuffer, cached rasters and worker pools with a single one-shot wake-up (no polling).

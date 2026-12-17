@@ -1437,9 +1437,10 @@ fn mpdf_logs(job: &Job) -> Vec<PathBuf> {
     let desktop = known_folders::get_known_folder_path(known_folders::KnownFolder::Desktop);
     let profile = std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("Desktop"));
     let portable = job.exe.parent().map(|dir| dir.join("mPDFData").join("logs"));
-    let installed = std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("mPDF").join("data").join("logs"));
+    let installed_local = std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("mPDF").join("logs"));
+    let installed_roaming = std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("mPDF").join("data").join("logs"));
     let mut logs: Vec<PathBuf> = desktop.into_iter().chain(profile).map(|dir| dir.join("mpdf.log")).collect();
-    logs.extend(portable.into_iter().chain(installed).map(|dir| dir.join("mpdf-diagnostics.log")));
+    logs.extend(portable.into_iter().chain(installed_local).chain(installed_roaming).map(|dir| dir.join("mpdf-diagnostics.log")));
     logs.dedup();
     logs
 }

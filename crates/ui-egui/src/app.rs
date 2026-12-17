@@ -150,6 +150,8 @@ impl PdfCraftApp {
             settings_writer: None,
             settings_promoter: None,
             last_settings_probe: None,
+            pending_settings_probe: None,
+            deferred_promoted_settings: None,
             launch_fallback_doc: None,
             launch_fallback_pending: false,
             javascript_override: None,
@@ -309,6 +311,10 @@ impl PdfCraftApp {
             page_title: String::new(),
             autosave_writer: Default::default(),
             recovery: None,
+            recovery_scan_pending: false,
+            last_recovery_scan_poll: None,
+            pending_handoff_cancels: Vec::new(),
+            pending_clean_keys: std::collections::HashMap::new(),
             recoverable: Vec::new(),
             recovery_keys: Default::default(),
             orphaned_handoff_keys: Default::default(),
@@ -760,6 +766,15 @@ impl PdfCraftApp {
     /// document, the control channel's client), a normal quit drops them without asking
     /// too, and refusing would keep a window that can no longer be shown waiting on a dialog
     /// nobody can see.
+    fn cancel_handoffs_for_dirty_docs(&mut self, docs: &[DocId]) {
+        for doc_id in docs {
+            if self.session.get(*doc_id).is_some_and(|d| d.dirty) {
+                self.cancel_pending_handoffs_async(*doc_id);
+            }
+        }
+        let _ = self.wait_pending_handoff_cancels(None);
+    }
+
     pub(crate) fn answer_restart(&mut self, ctx: &egui::Context) {
         let Some(reason) = restart::pending(ctx) else { return };
         log::warn!("getting ready to restart: {reason}");
@@ -790,9 +805,10 @@ impl PdfCraftApp {
                 failed.push(doc.name.clone());
             }
         }
-        // Finish any background periodic autosave before checking which documents are still due
-        // and releasing the recovery store for the restarted process.
-        let flushed = self.flush_autosave();
+        // Finish any background periodic autosave and detached handoff cancellations before
+        // checking which documents are still due and releasing the recovery store for the
+        // restarted process.
+        let flushed = self.flush_autosave() && self.wait_pending_handoff_cancels(None);
         // Autosave off: snapshots just for the restart, where the next start looks for them.
         let one_off = self.recovery.is_none();
         let store = self.recovery.clone().or_else(|| self.restart_store.clone()).or_else(|| RecoveryStore::default_dir().map(RecoveryStore::new));
@@ -826,6 +842,16 @@ impl PdfCraftApp {
             restart::refuse(ctx, why);
             return;
         }
+        if !flushed {
+            let why = "pending autosave or handoff cancellation did not finish in time for a restart".to_string();
+            log::error!("{why}; not restarting");
+            restart::refuse(ctx, why);
+            return;
+        }
+        // Every dirty document now has its current state persisted as a recovery snapshot; cancel
+        // any still-unconfirmed `--handoff` transfers for those documents so the restarted process
+        // doesn't offer both the recovery snapshot and a duplicate handoff bundle.
+        self.cancel_handoffs_for_dirty_docs(&seen);
         // The saved documents, in tab order, for the next start to open as it opens any file.
         // A saved document in no file (a compare report, an attachment opened in its own tab)
         // has nothing to open again: like staging, it still has its source, and is dropped.
@@ -903,6 +929,7 @@ impl PdfCraftApp {
         }
         self.poll_pending_destinations();
         self.poll_pending_opens();
+        self.sync_recovery_prompt_lock();
         self.drain_deferred_os_events();
         self.show_reveal_errors();
         self.poll_pending_window_moves(ctx);

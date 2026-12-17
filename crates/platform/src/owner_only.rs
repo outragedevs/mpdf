@@ -22,6 +22,17 @@
 /// file over. [`restrict_to_owner`] never grants it, so the app's own file always passes; a file
 /// that inherited it from a user's folder is refused.
 pub fn foreign_access(sddl: &str, me: &str) -> Option<String> {
+    foreign_access_inner(sddl, me, false)
+}
+
+/// Like [`foreign_access`], for a folder whose access list is inherited by files created inside
+/// it: inherit-only (`IO`) allow entries grant access to newly created children and are therefore
+/// rejected too.
+pub fn foreign_dir_access(sddl: &str, me: &str) -> Option<String> {
+    foreign_access_inner(sddl, me, true)
+}
+
+fn foreign_access_inner(sddl: &str, me: &str, include_inherit_only: bool) -> Option<String> {
     let me = me.trim();
     let owner = section(sddl, "O:");
     match owner {
@@ -40,9 +51,10 @@ pub fn foreign_access(sddl: &str, me: &str) -> Option<String> {
         let parts: Vec<&str> = ace.split(';').collect();
         // `type;flags;rights;object guid;inherited object guid;account SID[;(condition)]`.
         let (Some(kind), Some(flags)) = (parts.first(), parts.get(1)) else { continue };
-        // Deny entries take access away, and inherit-only entries apply to children, not the file.
+        // Deny entries take access away; inherit-only entries apply to children, not the file
+        // itself, so file checks skip them while folder checks inspect them.
         let allows = matches!(*kind, "A" | "OA" | "XA" | "ZA");
-        if !allows || flags.contains("IO") {
+        if !allows || (!include_inherit_only && flags.contains("IO")) {
             continue;
         }
         // An entry that grants access but names no account can't be shown to be the user's.
@@ -213,13 +225,28 @@ pub fn create_private_dir(dir: &std::path::Path, me: &str) -> std::io::Result<()
     fn restrict(dir: &std::path::Path, me: &str) -> std::io::Result<()> {
         set_access_list(dir, me, Kind::Folder)?;
         icacls(dir, &["/setowner".into(), format!("*{me}")])?;
-        still_foreign(&sddl_of(dir)?, me)
+        still_foreign_dir(&sddl_of(dir)?, me)
     }
     let restricted = restrict(dir, me);
     if restricted.is_err() {
         let _ = std::fs::remove_dir(dir);
     }
     restricted
+}
+
+/// Tighten an existing folder `dir` to user `me` and SYSTEM only (inherited by files created in
+/// it), skipping modification only when `sddl_of` already shows no foreign access on the folder
+/// itself or via inherit-only (`IO`) entries.
+#[cfg(windows)]
+pub fn restrict_dir_to_owner(dir: &std::path::Path, me: &str) -> std::io::Result<()> {
+    if let Ok(sddl) = sddl_of(dir)
+        && foreign_dir_access(&sddl, me).is_none()
+    {
+        return Ok(());
+    }
+    set_access_list(dir, me, Kind::Folder)?;
+    icacls(dir, &["/setowner".into(), format!("*{me}")])?;
+    still_foreign_dir(&sddl_of(dir)?, me)
 }
 
 /// `Err` naming the problem when the descriptor read back after restricting still isn't `me`'s
@@ -229,6 +256,15 @@ fn still_foreign(sddl: &str, me: &str) -> std::io::Result<()> {
     match foreign_access(sddl, me) {
         None => Ok(()),
         Some(problem) => Err(std::io::Error::other(format!("the file could not be restricted to its owner: {problem}"))),
+    }
+}
+
+/// Folder counterpart to [`still_foreign`] that also rejects inherit-only (`IO`) foreign entries.
+#[cfg(windows)]
+fn still_foreign_dir(sddl: &str, me: &str) -> std::io::Result<()> {
+    match foreign_dir_access(sddl, me) {
+        None => Ok(()),
+        Some(problem) => Err(std::io::Error::other(format!("the folder could not be restricted to its owner: {problem}"))),
     }
 }
 
@@ -378,6 +414,12 @@ mod tests {
         }
         // Inherit-only entries and deny entries don't grant access to the file itself.
         assert_eq!(foreign_access(&format!("O:{ME}D:(A;OICIIO;GA;;;CO)(D;;FA;;;BU)(A;;FA;;;{ME})"), ME), None);
+        // Folder checks DO reject inherit-only entries for foreign accounts, because files created
+        // inside the folder inherit them.
+        let io_foreign = format!("O:{ME}D:(A;OICIIO;FR;;;BU)(A;OICI;FA;;;{ME})(A;OICI;FA;;;SY)");
+        assert_eq!(foreign_access(&io_foreign, ME), None);
+        assert!(foreign_dir_access(&io_foreign, ME).is_some_and(|p| p.contains("BU")), "{io_foreign}");
+        assert_eq!(foreign_dir_access(&format!("O:{ME}D:P(A;OICI;FA;;;{ME})(A;OICI;FA;;;SY)"), ME), None);
     }
 
     /// Review on #3956: each tool is started by its full path in System32, never looked up by

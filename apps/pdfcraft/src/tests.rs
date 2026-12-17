@@ -85,14 +85,32 @@ fn a_relaunch_runs_this_program_with_the_rest_of_its_environment() {
     assert_eq!(args_of(&c), ["--new-window", "--relaunch-primary"]);
     assert_eq!(c.get_envs().count(), 1);
     assert_eq!(c.get_current_dir(), None, "the working folder is inherited too");
-    // A restarting secondary window omits `--relaunch-primary` even with a restart list and
-    // preserves an explicit `--javascript=off` flag so disabled scripts never re-enable.
+    // A restarting secondary window passes `--relaunch-secondary` (never `--relaunch-primary`)
+    // even with a restart list and preserves an explicit `--javascript=off` flag so disabled
+    // scripts never re-enable.
     let sec = super::relaunch_command(exe, Some("open-after-restart-1-2-3.list"), None, true, Some(false));
-    assert_eq!(args_of(&sec), ["--new-window", "--javascript=off", "--restart-files", "open-after-restart-1-2-3.list"]);
+    assert_eq!(args_of(&sec), ["--new-window", "--relaunch-secondary", "--javascript=off", "--restart-files", "open-after-restart-1-2-3.list"]);
     let parsed_primary = super::startup::Arguments::parse(args_of(&c).into_iter().map(str::to_owned));
-    assert!(parsed_primary.new_window && parsed_primary.relaunch_primary);
+    assert!(parsed_primary.new_window && parsed_primary.relaunch_primary && !parsed_primary.relaunch_secondary);
     let parsed_secondary = super::startup::Arguments::parse(args_of(&sec).into_iter().map(str::to_owned));
-    assert!(parsed_secondary.new_window && !parsed_secondary.relaunch_primary && parsed_secondary.javascript == Some(false));
+    assert!(
+        parsed_secondary.new_window
+            && !parsed_secondary.relaunch_primary
+            && parsed_secondary.relaunch_secondary
+            && parsed_secondary.javascript == Some(false)
+    );
+    // A restarting secondary window with only unsaved tabs (no `--restart-files`) still carries
+    // `--relaunch-secondary` so it offers recovery on startup.
+    let sec_unsaved = super::relaunch_command(exe, None, None, true, None);
+    assert_eq!(args_of(&sec_unsaved), ["--new-window", "--relaunch-secondary"]);
+    let parsed_sec_unsaved = super::startup::Arguments::parse(args_of(&sec_unsaved).into_iter().map(str::to_owned));
+    assert!(parsed_sec_unsaved.new_window && !parsed_sec_unsaved.relaunch_primary && parsed_sec_unsaved.relaunch_secondary);
+    // Normal launches, `--new-window`, and wgpu restarts all check recovery (cross-window
+    // duplicate prompts are coordinated by `RecoveryStore`'s prompt lock); only `--handoff`
+    // children skip the prompt so the modal doesn't cover the transferred tab.
+    assert!(super::should_offer_recovery_on_startup(false, false));
+    assert!(!super::should_offer_recovery_on_startup(true, false));
+    assert!(super::should_offer_recovery_on_startup(false, true));
 }
 
 /// Launched with `--control`, the relaunch keeps the control channel on, at the same file: the

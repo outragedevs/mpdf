@@ -1437,12 +1437,25 @@ impl PdfCraftApp {
         // Atomically commit `--open-ack` under an exclusive file lock against parent cancellation:
         // if the user clicked "Don't save" while we were persisting our recovery snapshot, roll
         // back both the tab and its newly written recovery snapshot cleanly.
-        if let Some((store, ack)) = open_ack
-            && !store.commit_open_ack_if_pending(&ack, opened_fingerprint.as_deref())
-        {
-            self.close_tab(view_idx);
-            self.remove_handoff(name);
-            return Err("handoff cancelled by source window".into());
+        if let Some((store, ack)) = open_ack {
+            match store.commit_open_ack_if_pending(&ack, opened_fingerprint.as_deref()) {
+                crate::persist::recovery::OpenAckCommit::Committed => {}
+                crate::persist::recovery::OpenAckCommit::Cancelled => {
+                    self.close_tab(view_idx);
+                    self.remove_handoff(name);
+                    return Err("handoff cancelled by source window".into());
+                }
+                crate::persist::recovery::OpenAckCommit::Missing => {
+                    // Marker is missing (e.g. swept > 1 h after a crashed parent or removed on
+                    // parent timeout): roll back the newly opened tab WITHOUT deleting the handoff
+                    // bundle so it stays recoverable, schedule a recovery scan in case the parent
+                    // crashed and orphaned it, and inform the user.
+                    self.close_tab(view_idx);
+                    self.recovery_scan_pending = true;
+                    self.notify(tl!("Could not finish moving this document to a new window. Please try again from the original window."));
+                    return Err("handoff confirmation marker expired".into());
+                }
+            }
         }
         if let Some((layout, continuous)) = display_override
             && let Some(view) = self.views.get_mut(view_idx)
@@ -1457,6 +1470,7 @@ impl PdfCraftApp {
         if self.recoverable.is_empty() && matches!(self.dialog, Some(crate::Dialog::Recovery)) {
             self.dialog = None;
         }
+        self.sync_recovery_prompt_lock();
         Ok(())
     }
 

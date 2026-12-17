@@ -635,6 +635,12 @@ pub struct PdfCraftApp {
     pub settings_promoter: Option<SettingsPromoter>,
     /// Last time this read-only window checked whether `settings.lock` became free.
     last_settings_probe: Option<std::time::Instant>,
+    /// In-flight background probe for `settings.lock` so secondary windows never stall the UI
+    /// thread on redirected network AppData folders.
+    pending_settings_probe: Option<std::sync::mpsc::Receiver<Option<PromotedSettings>>>,
+    /// Settings ownership already acquired by a background probe while a modal or signing draft
+    /// temporarily deferred applying `restore`.
+    deferred_promoted_settings: Option<PromotedSettings>,
     /// Last document opened earlier in this startup's CLI file list, used as fallback target for
     /// view options (`--page`, `--zoom`, …) when the final CLI file fails to open.
     pub launch_fallback_doc: Option<DocId>,
@@ -833,6 +839,19 @@ pub struct PdfCraftApp {
     autosave_writer: recovery::AutosaveWriter,
     /// Where autosaves go (`None`: autosave off, e.g. in tests).
     pub recovery: Option<RecoveryStore>,
+    /// Deferred recovery scan when another window held `.recovery-prompt.lock` during startup,
+    /// retried once that lock is released so a concurrently restarted window never misses its
+    /// snapshots.
+    recovery_scan_pending: bool,
+    last_recovery_scan_poll: Option<std::time::Instant>,
+    /// Detached one-shot threads cancelling pending `--handoff` acks/bundles when Undo returns a
+    /// document to clean (independent of `autosave_writer` so a stalled autosave write cannot
+    /// delay handoff cancellation).
+    pending_handoff_cancels: Vec<recovery::PendingHandoffCancel>,
+    /// Snapshot keys queued for async removal by `forget_recovery_on_clean`, kept per document so
+    /// a subsequent `renew_recovery` (redaction / sanitize) can remove them immediately even if
+    /// `autosave_writer` is stalled on another document.
+    pending_clean_keys: std::collections::HashMap<DocId, Vec<String>>,
     /// Entries left by a previous session, offered in the Recovery dialog.
     pub recoverable: Vec<RecoveryMeta>,
     recovery_keys: std::collections::HashMap<DocId, String>,
