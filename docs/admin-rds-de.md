@@ -9,18 +9,18 @@ Das MSI-Paket ist als Dual-Scope-Paket (`perUserOrMachine`) gebaut und installie
 Da `/qn` keine UAC-Abfrage anzeigt, muss der Befehl in einer **als Administrator gestarteten PowerShell** oder über ein Softwareverteilungssystem mit Administrator-/SYSTEM-Rechten ausgeführt werden. Auf Terminalservern außerdem immer **`/norestart`** mitgeben, damit Windows Installer den Host bei geöffneten Sitzungen nicht ungefragt neu startet, und über `Start-Process -Wait -PassThru` auf den Abschluss sowie den Exit-Code warten (`0` = erfolgreich, `3010` = erfolgreich mit ausstehendem Neustart für das Wartungsfenster, jeder andere Wert = Fehler):
 
 ```powershell
-$msi = ".\mpdf-1.0.0-windows-x64.msi"  # Produktivpaket; Vorab-Builds (*.test.<sha>.*) nur für Testsysteme!
+$msi = ".\mpdf-1.0.0-windows-x64.msi"  # Produktivpaket; Test-/CI-Pakete (*-test.<sha>-* / *-notemplates-*) nicht auf Produktivservern!
 $p = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" ALLUSERS=1 /qn /norestart" -Wait -PassThru
 $p.ExitCode
 ```
 
-> **Achtung bei Vorab-Builds (`-test.<sha>`):** Windows Installer verwendet nur die numerische Version (`1.0.0`) und erlaubt Same-Version-Upgrades. Ein Vorab-Build aus CI (ohne Kanzlei-Vorlagen für Deckblatt/Stempel) überschreibt daher eine bestehende Produktivinstallation derselben Version `1.0.0` stillschweigend. Vorab-Builds deshalb ausschließlich auf Testsystemen einsetzen.
+> **Achtung bei Test- und Vorab-Paketen (`-test.<sha>` / `-notemplates`):** Windows Installer verwendet nur die numerische Version (`1.0.0`) und erlaubt Same-Version-Upgrades. Sowohl CI-Vorab-Pakete (z. B. `mpdf-1.0.0-test.abc12345-windows-x64.msi`) als auch lokale Builds ohne Vorlagen (z. B. `mpdf-1.0.0-notemplates-windows-x64.msi`) überschreiben eine bestehende Produktivinstallation derselben Version `1.0.0` stillschweigend und entfernen damit Kanzlei-Vorlagen (Deckblatt/Stempel). Keines dieser Pakete ist für Produktivserver bestimmt.
 
 Standard-Installationspfad bei einer **Neuinstallation** mit `ALLUSERS=1`: `C:\Program Files\Merkel\mPDF` (inkl. `mpdf.exe`, `mpdf-cli.exe` und `models\`). Bei einer Aktualisierung ohne explizites `INSTALLFOLDER` behält das MSI automatisch das bisherige Installationsverzeichnis bei.
 
 ### Optionale MSI-Eigenschaften
 
-Bei Updates übernimmt das MSI für Desktop-Symbol und Kontextmenüs standardmäßig den Zustand der bestehenden Installation; eine explizit übergebene Eigenschaft (`0` oder `1`) überschreibt diesen Zustand.
+Bei Updates übernimmt das MSI für Desktop-Symbol und Kontextmenüs standardmäßig den Zustand der bestehenden Installation (Ausnahmen: beim Umstieg von PdfCraft wird nach `mPDF.lnk` statt `PdfCraft.lnk` gesucht, und Updates aus sehr alten Versionen vor Einführung des jeweiligen Kontextmenüs aktivieren es wie bei einer Neuinstallation). Für ein reproduzierbares Ergebnis bei automatisierten Rollouts deshalb explizit `0` oder `1` übergeben.
 
 | Eigenschaft | Standard (Neuinstallation) | Wirkung |
 |---|---|---|
@@ -67,4 +67,4 @@ setx PDFCRAFT_DIAGNOSTICS 0
 - **Kein Netzwerkverkehr:** mPDF führt weder Update-Prüfungen noch Telemetrie durch. Neue Versionen werden ausschließlich durch die Administration ausgerollt. Externe Links innerhalb eines PDFs öffnen den Standardbrowser erst nach Rückfrage.
 - **Standard-App für `.pdf`:** Das MSI übernimmt die `.pdf`-Standardzuordnung nicht automatisch, sondern registriert mPDF in *Öffnen mit*, in den Windows-*Standard-Apps* sowie über `SystemFileAssociations\.pdf` im Kontextmenü. Je nach Gruppenrichtlinie (z. B. `NoNewAppAlert`) zeigt Windows Benutzern nach der Installation einmalig den Hinweis auf die neue App an oder unterdrückt ihn.
 - **Mehrere Fenster:** Wenn ein Benutzer mehrere mPDF-Fenster gleichzeitig nutzt, sperrt das erste Fenster die Einstellungsdatei (`settings.lock`). Änderungen an Einstellungen, angehefteten Werkzeugen und der Liste *Zuletzt geöffnet* werden nur im primären Fenster gespeichert; wird dieses geschlossen, übernimmt das nächste Fenster automatisch.
-- **Tab mit ungespeicherten Änderungen in neues Fenster ziehen:** Beim Herausziehen eines bearbeiteten Tabs in ein eigenes Fenster wird der Bearbeitungsverlauf (Rückgängig/Wiederholen) für diesen Tab geleert; beim ersten `Strg+S` fragt das neue Fenster vorsorglich nach dem Speicherort (*Speichern unter*), damit das Original im alten Fenster nicht unbemerkt überschrieben wird.
+- **Tab mit ungespeicherten Änderungen in neues Fenster ziehen:** Beim Herausziehen eines unverschlüsselten, bearbeiteten Tabs in ein eigenes Fenster wird der Bearbeitungsverlauf (Rückgängig/Wiederholen) für diesen Tab geleert; beim ersten `Strg+S` fragt das neue Fenster vorsorglich nach dem Speicherort (*Speichern unter*), damit das Original im alten Fenster nicht unbemerkt überschrieben wird. Verschlüsselte PDFs mit ungespeicherten Änderungen müssen vor dem Herausziehen im bisherigen Fenster gespeichert werden.
