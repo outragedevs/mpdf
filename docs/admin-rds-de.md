@@ -32,18 +32,20 @@ Bei Updates übernimmt das MSI für Desktop-Symbol und Kontextmenüs standardmä
 | `INSTALLPDFCONTEXTMENU=0` | `1` (an) | Keine PDF-Rechtsklick-Einträge im Explorer |
 | `INSTALLIMAGECONTEXTMENU=0` | `1` (an) | Kein Bild-zu-PDF-Rechtsklick-Eintrag im Explorer |
 
-**Updates und Ablösung von PdfCraft:** Ein neueres MSI ersetzt eine bestehende Installation (auch eine ältere PdfCraft-Installation) im selben Kontext automatisch; bei stillen RDS-Updates erneut `ALLUSERS=1 /qn /norestart` übergeben. Ein Wechsel zwischen Benutzer- und Maschinen-Installation erfordert zuerst die Deinstallation der alten Kopie. **Hinweis:** Beim Umstieg von PdfCraft auf mPDF werden Einstellungen, angeheftete Werkzeuge und die Liste *Zuletzt geöffnet* nicht übernommen – mPDF startet pro Benutzer mit einer eigenen, frischen Konfiguration unter `mPDF`.
+**Updates und Ablösung von PdfCraft:** Ein neueres MSI ersetzt eine bestehende Installation (auch eine ältere PdfCraft-Installation) im selben Kontext automatisch; bei stillen RDS-Updates erneut `ALLUSERS=1 /qn /norestart` übergeben. Ein Wechsel zwischen Benutzer- und Maschinen-Installation erfordert zuerst die Deinstallation der alten Kopie. **Wichtig auf RDS:** Wenn zuvor einzelne Benutzer mPDF oder PdfCraft im Benutzerkontext installiert haben, erkennt ein als Administrator/`SYSTEM` gestartetes `ALLUSERS=1`-Setup diese fremden Benutzer-Installationen nicht automatisch (`HKCU` prüft nur das ausführende Konto) – sie müssen vor der Umstellung in den jeweiligen Benutzerkonten deinstalliert werden. **Hinweis:** Beim Umstieg von PdfCraft auf mPDF werden Einstellungen, angeheftete Werkzeuge und die Liste *Zuletzt geöffnet* nicht übernommen – mPDF startet pro Benutzer mit einer eigenen, frischen Konfiguration unter `mPDF`.
 
 **Wichtig zum Portable-ZIP auf RDS:** Der Portable-Modus (`portable.txt` bzw. `mPDF.portable` neben `mpdf.exe`) speichert Einstellungen, Wiederherstellungsdateien, Logs und lokale digitale IDs im gemeinsamen Ordner `mPDFData\` neben der Programmdatei und ist ausschließlich für Einzelbenutzer gedacht. Auf Mehrbenutzer-RDS-Hosts muss die MSI-Installation verwendet werden. Falls ausnahmsweise ein entpacktes ZIP maschinenweit bereitgestellt wird, muss eine **frisch entpackte** Kopie (ohne vorhandenen `mPDFData`-Ordner) in einem lokalen, für normale Benutzer schreibgeschützten Programmordner liegen (kein Download-Ordner und kein Netzlaufwerk), `portable.txt` / `mPDF.portable` gelöscht werden und anschließend das im ZIP neben `mpdf.exe` liegende Skript `register-context-menu.ps1` mit `-AllUsers` als Administrator gemäß der geltenden PowerShell-Execution-Policy ausgeführt werden (siehe [Anleitung im ZIP](../packaging/windows/portable.txt)).
 
 ## 2. Dateipfade und Profil-Verhalten (Roaming vs. Lokal)
 
-| Zweck | Pfad (installierter Modus) | Roaming |
+Die Spalte *Profil* gilt für klassische Windows-Roaming-Profile (bei denen `%LOCALAPPDATA%` lokal bleibt). Bei Profil-Containern (z. B. **FSLogix**) werden auch `%LOCALAPPDATA%`-Pfade im Container gespeichert, sofern sie nicht per `redirections.xml` ausgeschlossen sind.
+
+| Zweck | Pfad (installierter Modus) | Profil (klassisches Roaming) |
 |---|---|---|
 | Programmdateien | `C:\Program Files\Merkel\mPDF\` *(Neuinstallation; bei Updates das bestehende Verzeichnis)* | Maschinenweit |
-| Einstellungen & Zuletzt geöffnet | `%APPDATA%\mPDF\data\` (`app.ron`, `settings.lock`) | Roaming-Profil |
-| Anwendungs-Logs | `%LOCALAPPDATA%\mPDF\logs\mpdf.log` | **Lokal** (kein Roaming) |
-| Absturz-Wiederherstellung | `%LOCALAPPDATA%\mPDF\Recovery\` | **Lokal** (Benutzer + SYSTEM ACL) |
+| Einstellungen & Zuletzt geöffnet | `%APPDATA%\mPDF\data\` (`app.ron`, `settings.lock`) | Roaming (`%APPDATA%`) |
+| Anwendungs-Logs | `%LOCALAPPDATA%\mPDF\logs\mpdf.log` | **Lokal** (`%LOCALAPPDATA%`) |
+| Absturz-Wiederherstellung | `%LOCALAPPDATA%\mPDF\Recovery\` | **Lokal** (mPDF versucht, die ACL auf Benutzer + SYSTEM zu beschränken; bei Ablehnung erscheint eine Warnung in `mpdf.log` — Rechte ggf. per `icacls` prüfen) |
 | Neu erzeugte lokale PFX-IDs | `%LOCALAPPDATA%\mPDF\Digital IDs\` | **Lokal** |
 | Einzelinstanz-Sperre / IPC | `%LOCALAPPDATA%\mPDF\` | **Lokal** |
 
