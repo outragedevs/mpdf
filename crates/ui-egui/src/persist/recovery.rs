@@ -451,6 +451,14 @@ impl RecoveryStore {
         crate::editing::write_atomically(&self.dir.join(format!("{}.json", meta.key)).to_string_lossy(), &json)
     }
 
+    /// Whether either the `.pdf` or `.json` file for snapshot `key` still exists on disk.
+    fn has_snapshot_files(&self, key: &str) -> bool {
+        if Self::is_handoff_name(key) {
+            return self.has_handoff(key);
+        }
+        self.dir.join(format!("{key}.pdf")).exists() || self.dir.join(format!("{key}.json")).exists()
+    }
+
     pub fn remove(&self, key: &str) {
         if Self::is_handoff_name(key) {
             self.remove_handoff(key);
@@ -1508,16 +1516,19 @@ fn autosave_worker(shared: Arc<WriterShared>) {
         let job = match job {
             WorkerJob::Write(job) => job,
             WorkerJob::Remove { store, key, handoff } => {
-                if let Some(key) = &key {
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.remove(key)));
-                }
+                let removed_key = if let Some(key) = key {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.remove(&key)));
+                    (!store.has_snapshot_files(&key)).then_some(key)
+                } else {
+                    None
+                };
                 if let Some(handoff) = handoff {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.remove_handoff(&handoff)));
                 }
                 {
                     let mut state = lock_writer(&shared.state);
                     state.in_flight_remove = false;
-                    if let Some(key) = key {
+                    if let Some(key) = removed_key {
                         state.removed_keys.push(key);
                         shared.has_removed.store(true, Ordering::Release);
                     }
@@ -1630,7 +1641,7 @@ impl PdfCraftApp {
             });
         }
         if self.recovery_scan_pending
-            && self.dialog.is_none()
+            && !self.has_blocking_prompt()
             && let Some(store) = self.recovery.clone()
         {
             const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
@@ -1876,49 +1887,57 @@ impl PdfCraftApp {
         all_done
     }
 
+    /// Detach any unconfirmed `--handoff` transfers for `doc` and cancel them on a dedicated
+    /// background thread (with inline fallback if thread spawning fails or in inline tests),
+    /// tracked in `pending_handoff_cancels` so callers can wait with a bounded timeout.
+    pub(crate) fn cancel_pending_handoffs_async(&mut self, doc: pdfcraft_engine::DocId) {
+        let pending_handoffs = self.take_pending_handoffs_for_doc(doc);
+        if pending_handoffs.is_empty() {
+            return;
+        }
+        let run_cancels = |items: Vec<(RecoveryStore, Option<String>, Option<String>)>| {
+            for (h_store, ack, h_name) in items {
+                if let Some(ack) = &ack {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h_store.cancel_open_ack(ack)));
+                }
+                if let Some(h_name) = &h_name {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h_store.remove_handoff(h_name)));
+                }
+            }
+        };
+        if self.ctx.is_some() && !self.run_inline {
+            let fallback = pending_handoffs.clone();
+            let done = Arc::new((Mutex::new(false), Condvar::new()));
+            let done_bg = done.clone();
+            let spawn = std::thread::Builder::new().name("pdfcraft-cancel-handoff".into()).spawn(move || {
+                run_cancels(pending_handoffs);
+                let mut g = done_bg.0.lock().unwrap_or_else(PoisonError::into_inner);
+                *g = true;
+                done_bg.1.notify_all();
+            });
+            match spawn {
+                Ok(handle) => self.pending_handoff_cancels.push(PendingHandoffCancel { doc, done, handle: Some(handle) }),
+                Err(e) => {
+                    log::warn!("could not start handoff cancel thread: {e}; cancelling inline");
+                    run_cancels(fallback);
+                }
+            }
+        } else {
+            run_cancels(pending_handoffs);
+        }
+    }
+
     /// Drop a document's recovery snapshot after Undo/Redo returns it to clean, without blocking
     /// the UI thread if a background autosave is currently in flight or storage is slow. Also
     /// cancels any unconfirmed `--handoff` transfer immediately on its own thread (independent of
     /// `autosave_writer`, so a stalled autosave write cannot delay cancellation before a child
     /// commits the pre-Undo handoff).
     pub(crate) fn forget_recovery_on_clean(&mut self, doc: pdfcraft_engine::DocId) {
-        let pending_handoffs = self.take_pending_handoffs_for_doc(doc);
+        self.cancel_pending_handoffs_async(doc);
         self.recovered_paths.remove(&doc);
         let key = self.recovery_keys.remove(&doc);
         let handoff = self.orphaned_handoff_keys.remove(&doc);
         let async_io = self.ctx.is_some() && !self.run_inline;
-        if !pending_handoffs.is_empty() {
-            let run_cancels = |items: Vec<(RecoveryStore, Option<String>, Option<String>)>| {
-                for (h_store, ack, h_name) in items {
-                    if let Some(ack) = &ack {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h_store.cancel_open_ack(ack)));
-                    }
-                    if let Some(h_name) = &h_name {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h_store.remove_handoff(h_name)));
-                    }
-                }
-            };
-            if async_io {
-                let fallback = pending_handoffs.clone();
-                let done = Arc::new((Mutex::new(false), Condvar::new()));
-                let done_bg = done.clone();
-                let spawn = std::thread::Builder::new().name("pdfcraft-cancel-handoff".into()).spawn(move || {
-                    run_cancels(pending_handoffs);
-                    let mut g = done_bg.0.lock().unwrap_or_else(PoisonError::into_inner);
-                    *g = true;
-                    done_bg.1.notify_all();
-                });
-                match spawn {
-                    Ok(handle) => self.pending_handoff_cancels.push(PendingHandoffCancel { doc, done, handle: Some(handle) }),
-                    Err(e) => {
-                        log::warn!("could not start handoff cancel thread: {e}; cancelling inline");
-                        run_cancels(fallback);
-                    }
-                }
-            } else {
-                run_cancels(pending_handoffs);
-            }
-        }
         let Some(store) = self.recovery.clone() else { return };
         if async_io {
             if let Some(k) = &key {

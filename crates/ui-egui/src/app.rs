@@ -769,9 +769,10 @@ impl PdfCraftApp {
     fn cancel_handoffs_for_dirty_docs(&mut self, docs: &[DocId]) {
         for doc_id in docs {
             if self.session.get(*doc_id).is_some_and(|d| d.dirty) {
-                self.cancel_pending_handoffs_for_doc(*doc_id);
+                self.cancel_pending_handoffs_async(*doc_id);
             }
         }
+        let _ = self.wait_pending_handoff_cancels(None);
     }
 
     pub(crate) fn answer_restart(&mut self, ctx: &egui::Context) {

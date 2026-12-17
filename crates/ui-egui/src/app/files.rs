@@ -1448,9 +1448,10 @@ impl PdfCraftApp {
                 crate::persist::recovery::OpenAckCommit::Missing => {
                     // Marker is missing (e.g. swept > 1 h after a crashed parent or removed on
                     // parent timeout): roll back the newly opened tab WITHOUT deleting the handoff
-                    // bundle so it stays recoverable, and inform the user so they don't see a
-                    // silent empty window.
+                    // bundle so it stays recoverable, schedule a recovery scan in case the parent
+                    // crashed and orphaned it, and inform the user.
                     self.close_tab(view_idx);
+                    self.recovery_scan_pending = true;
                     self.notify(tl!("Could not finish moving this document to a new window. Please try again from the original window."));
                     return Err("handoff confirmation marker expired".into());
                 }
