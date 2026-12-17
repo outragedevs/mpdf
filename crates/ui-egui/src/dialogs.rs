@@ -1680,6 +1680,8 @@ fn dialog_about(ui: &mut egui::Ui) -> bool {
             let upstream = pdfcraft_engine::build_info::upstream_name();
             let based_on = crate::i18n::fmt(tl!("Based on {name}, an open-source PDF application."), &[("name", upstream.as_str())]);
             ui.label(egui::RichText::new(based_on).color(t.text_muted).small());
+            let modified_by = crate::i18n::fmt(tl!("mPDF modifications: {author}"), &[("author", "Jerzy Dabrowski")]);
+            ui.label(egui::RichText::new(modified_by).color(t.text_muted).small());
         }
     }
     true

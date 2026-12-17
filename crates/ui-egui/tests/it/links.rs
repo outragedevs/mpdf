@@ -37,6 +37,7 @@ fn about_dialog_says_what_it_is_based_on_without_the_marks() {
     let h = harness(|app| app.dialog = Some(Dialog::About));
     let expected = format!("Based on {}, an open-source PDF application.", pdfcraft_engine::build_info::upstream_name());
     h.get_by_label(&expected);
+    h.get_by_label("mPDF modifications: Jerzy Dabrowski");
     assert_eq!(h.query_all_by_label_contains("ArtCraft").count(), 0, "the publisher's name, a mark or wordmark (alt text) is still shown");
     assert!(h.query_by_label("Join our Discord").is_none());
 }

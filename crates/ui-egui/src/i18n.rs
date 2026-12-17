@@ -711,6 +711,7 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Die Bates-Nummerierung wurde aus mPDF entfernt; verwende stattdessen Seitenzahlen wie <<1>> oder <<Page 1 of n>>",
     ),
     ("Based on {name}, an open-source PDF application.", "Basiert auf {name}, einer Open-Source-PDF-Anwendung."),
+    ("mPDF modifications: {author}", "mPDF-Anpassungen: {author}"),
     ("1 line", "1 Zeile"),
     ("{n} lines", "{n} Zeilen"),
     ("A CMap maps a character code to a CID above 65535", "Eine CMap ordnet einem Zeichencode eine CID über 65535 zu"),
@@ -1358,7 +1359,8 @@ fn local(lang: Lang, s: &str) -> Option<&'static str> {
 
 /// Polish for wordings this fork changed where the shared catalog still translates only the
 /// earlier wording, so the Polish interface doesn't fall back to English for them.
-const LOCAL_PL: &[(&str, &str)] = &[("Has JavaScript actions", "Zawiera akcje JavaScript")];
+const LOCAL_PL: &[(&str, &str)] =
+    &[("Has JavaScript actions", "Zawiera akcje JavaScript"), ("mPDF modifications: {author}", "Modyfikacje mPDF: {author}")];
 
 /// How the layers below say their own sentences in the current language.
 ///
