@@ -836,32 +836,19 @@ fn collect_page_annots(cos: &Document, max_pages: usize, is_cancelled: &(dyn Fn(
             continue;
         };
         let node_type = dict.get(b"Type").map(|t| cos.resolve(t));
-        match node_type.as_deref().and_then(Object::as_name) {
-            Some(b"Pages") => {
-                if let Some(kids) = dict.get(b"Kids").and_then(|k| cos.resolve(k).as_array().cloned()) {
-                    for kid in kids.into_iter().rev() {
-                        stack.push((kid.as_ref(), kid, depth + 1));
-                    }
+        // Match `hayro-syntax`'s page-tree walk: only `/Type /Pages` nodes descend into `/Kids`;
+        // any other dictionary node is treated as a leaf page.
+        if node_type.as_deref().and_then(Object::as_name) == Some(b"Pages") {
+            if let Some(kids) = dict.get(b"Kids").and_then(|k| cos.resolve(k).as_array().cloned()) {
+                for kid in kids.into_iter().rev() {
+                    stack.push((kid.as_ref(), kid, depth + 1));
                 }
             }
-            Some(b"Page") => {
-                if out.len() >= max_pages {
-                    return Err(FixedPdfError::HiddenCommentsFilterFailed);
-                }
-                out.push(PageAnnotsEntry { page_ref: obj_ref, annots: dict.get(b"Annots").cloned() });
+        } else {
+            if out.len() >= max_pages {
+                return Err(FixedPdfError::HiddenCommentsFilterFailed);
             }
-            _ => {
-                if let Some(kids) = dict.get(b"Kids").and_then(|k| cos.resolve(k).as_array().cloned()) {
-                    for kid in kids.into_iter().rev() {
-                        stack.push((kid.as_ref(), kid, depth + 1));
-                    }
-                } else if dict.contains(b"MediaBox") || dict.contains(b"Contents") || dict.contains(b"Annots") {
-                    if out.len() >= max_pages {
-                        return Err(FixedPdfError::HiddenCommentsFilterFailed);
-                    }
-                    out.push(PageAnnotsEntry { page_ref: obj_ref, annots: dict.get(b"Annots").cloned() });
-                }
-            }
+            out.push(PageAnnotsEntry { page_ref: obj_ref, annots: dict.get(b"Annots").cloned() });
         }
     }
     Ok(out)
@@ -900,8 +887,8 @@ fn keep_fill_sign_when_hiding_comments(
         if pages.len() != expected_pages {
             return Err(FixedPdfError::HiddenCommentsFilterFailed);
         }
-        const FLAG_HIDDEN: i64 = 1 << 1;
-        const FLAG_NO_VIEW: i64 = 1 << 5;
+        const FLAG_HIDDEN: u32 = 1 << 1;
+        const FLAG_NO_VIEW: u32 = 1 << 5;
         const MAX_SCANNED_ANNOT_ENTRIES: usize = 1_000_000;
         let mut seen_annots_refs = std::collections::HashSet::new();
         let mut scanned_entries: usize = 0;
@@ -920,7 +907,8 @@ fn keep_fill_sign_when_hiding_comments(
             {
                 continue;
             }
-            let Some(annots) = cos.resolve(&annots_entry).as_array().cloned() else {
+            let resolved_annots = cos.resolve(&annots_entry);
+            let Some(annots) = resolved_annots.as_array() else {
                 continue;
             };
             scanned_entries = scanned_entries.saturating_add(annots.len());
@@ -928,31 +916,42 @@ fn keep_fill_sign_when_hiding_comments(
                 return Err(FixedPdfError::OutOfMemory);
             }
             let before = annots.len();
-            let mut kept = Vec::with_capacity(before);
+            let mut kept = Vec::new();
+            let mut removed_any = false;
             for entry in annots {
                 if is_cancelled() {
                     return Err(FixedPdfError::Cancelled);
                 }
-                let resolved = cos.resolve(&entry);
+                let resolved = cos.resolve(entry);
                 let Some(d) = resolved.as_dict() else {
+                    removed_any = true;
                     continue;
                 };
                 if pdfcraft_annot::is_fill_sign(&cos, d) {
-                    let flags = d.get(b"F").and_then(|f| cos.resolve(f).as_int()).unwrap_or(0);
+                    // Match `hayro-syntax`'s `/F` parsing: real truncated to i64, out-of-range
+                    // (including negative) values treated as 0 flags.
+                    let raw_flags = match d.get(b"F").map(|f| cos.resolve(f)).as_deref() {
+                        Some(Object::Int(i)) => *i,
+                        Some(Object::Real(r)) => *r as i64,
+                        _ => 0,
+                    };
+                    let flags = u32::try_from(raw_flags).unwrap_or(0);
                     if flags & (FLAG_HIDDEN | FLAG_NO_VIEW) == 0 {
                         has_visible_fill_sign = true;
                     }
-                    kept.push(entry);
+                    kept.push(entry.clone());
                     continue;
                 }
                 // Match `hayro-interpret`'s `hide_comments` rule: only Widget and Link
                 // annotations remain drawn when comments are hidden.
                 let subtype = d.get(b"Subtype").map(|s| cos.resolve(s));
                 if matches!(subtype.as_deref().and_then(Object::as_name), Some(b"Widget" | b"Link")) {
-                    kept.push(entry);
+                    kept.push(entry.clone());
+                } else {
+                    removed_any = true;
                 }
             }
-            if kept.len() != before {
+            if removed_any && kept.len() != before {
                 updates.push((page_ref, indirect_ref, kept));
             }
         }
