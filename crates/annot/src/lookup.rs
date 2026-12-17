@@ -199,10 +199,12 @@ pub fn is_fill_sign(doc: &Document, d: &Dict) -> bool {
         return true;
     }
     if name_is(b"Subtype", b"Stamp") {
-        if matches!(d.name(b"Name"), Some(b"PCCheck" | b"PCCross" | b"PCDot" | b"PCLine" | b"PCTypedSignature")) {
+        let stamp_name = d.get(b"Name").map(|o| doc.resolve(o));
+        let stamp_name = stamp_name.as_deref().and_then(Object::as_name);
+        if matches!(stamp_name, Some(b"PCCheck" | b"PCCross" | b"PCDot" | b"PCLine" | b"PCTypedSignature")) {
             return true;
         }
-        if matches!(d.name(b"Name"), Some(b"PCCustomSignature" | b"PCCustomInitials"))
+        if matches!(stamp_name, Some(b"PCCustomSignature" | b"PCCustomInitials"))
             && matches!(d.get(b"PCPictureImage").map(|o| doc.resolve(o)).as_deref(), Some(Object::Bool(true)))
         {
             return true;

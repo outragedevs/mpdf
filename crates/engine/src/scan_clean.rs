@@ -36,8 +36,9 @@ const PART_OF_SCAN: f64 = 0.1;
 /// Why a scan drawn through grouped Form artwork stays as it is.
 const IN_FORM: &str = "it is drawn inside grouped artwork (a form XObject), which can't be cleaned up yet";
 /// Cumulative cap on encoded cleaned image streams held in memory during one scan-clean job
-/// (256 MiB), preventing multi-hundred-page scan jobs from exhausting RAM on shared RDS hosts.
-const MAX_SCAN_CLEAN_BYTES: usize = 256 << 20;
+/// (1 GiB), preventing multi-hundred-page scan jobs from exhausting RAM on shared RDS hosts while
+/// comfortably handling large multi-hundred-page colour scans.
+const MAX_SCAN_CLEAN_BYTES: usize = 1 << 30;
 
 /// How scanned pages are cleaned up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

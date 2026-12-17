@@ -411,7 +411,9 @@ impl Session {
             notices.push(EditNotice::FieldsNotFlattened { count, fields });
         }
         if changed {
-            Self::record_edit(doc, next, &edit, label, scope, &cx)?;
+            if Self::record_edit(doc, next, &edit, label, scope, &cx)? {
+                notices.push(EditNotice::HistoryTrimmed);
+            }
         } else {
             // No undo step, but what the edit said is said: the values an import refused, the
             // repairs it made notes of.
@@ -452,8 +454,16 @@ impl Session {
 
     /// Make `next` the document's state as edit `edit`'s undo step: the view refreshed for
     /// `scope`, the document unsaved. A state that can't be shown is rolled back, and the edit's
-    /// script callbacks discarded.
-    fn record_edit(doc: &mut Document, next: pdfcraft_cos::Document, edit: &Edit, label: Label, scope: Scope, cx: &EditCtx) -> Result<(), EditError> {
+    /// script callbacks discarded. Returns `true` when older history snapshots were dropped to
+    /// stay within [`MAX_UNDO_EXTRA_BYTES`].
+    fn record_edit(
+        doc: &mut Document,
+        next: pdfcraft_cos::Document,
+        edit: &Edit,
+        label: Label,
+        scope: Scope,
+        cx: &EditCtx,
+    ) -> Result<bool, EditError> {
         let Some(editor) = doc.editor.as_mut() else { return Err(EditError::ReadOnly(String::new())) };
         let previous_streams = editor.current_streams();
         let previous = std::mem::replace(&mut editor.cos, next);
@@ -481,15 +491,13 @@ impl Session {
             }
             return Err(e);
         }
-        if let Some(ed) = doc.editor.as_mut() {
-            ed.trim_history_to_budget(MAX_UNDO_EXTRA_BYTES);
-        }
+        let history_trimmed = doc.editor.as_mut().is_some_and(|ed| ed.trim_history_to_budget(MAX_UNDO_EXTRA_BYTES));
         doc.dirty = true;
         if let Ok(mut runtime) = doc.js_runtime.lock() {
             runtime.sync_field_ids(doc.form.iter().map(|f| crate::js::field_object_id(f.obj)));
         }
         doc.generation += 1;
-        Ok(())
+        Ok(history_trimmed)
     }
 
     /// Undo the last edit of document `id`, keeping it for [`Session::redo`]. Returns its label.
@@ -530,8 +538,10 @@ impl Session {
         {
             sync_script_history(doc, previous, &editor.cos);
         }
-        if let Some(ed) = doc.editor.as_mut() {
-            ed.trim_history_to_budget(MAX_UNDO_EXTRA_BYTES);
+        if let Some(ed) = doc.editor.as_mut()
+            && ed.trim_history_to_budget(MAX_UNDO_EXTRA_BYTES)
+        {
+            doc.edit_notices.push(EditNotice::HistoryTrimmed);
         }
         // The change whose exit ran is undone (or redone without its scripts): skip no exit.
         doc.xfa_exited.clear();
@@ -577,8 +587,10 @@ impl Session {
         {
             sync_script_history(doc, previous, &editor.cos);
         }
-        if let Some(ed) = doc.editor.as_mut() {
-            ed.trim_history_to_budget(MAX_UNDO_EXTRA_BYTES);
+        if let Some(ed) = doc.editor.as_mut()
+            && ed.trim_history_to_budget(MAX_UNDO_EXTRA_BYTES)
+        {
+            doc.edit_notices.push(EditNotice::HistoryTrimmed);
         }
         // The change whose exit ran is undone (or redone without its scripts): skip no exit.
         doc.xfa_exited.clear();

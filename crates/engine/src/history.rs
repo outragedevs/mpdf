@@ -11,7 +11,7 @@ pub(crate) const MAX_UNDO: usize = 100;
 /// Upper bound on extra bytes retained by undo/redo snapshots beyond the live document's own
 /// backing buffer and overlay (`MAX_UNDO` still caps total steps). Bounds RAM across repeated
 /// `Ctrl+S` saves (each creating a new backing `Arc<Vec<u8>>`) and heavy stream-replacing edits
-/// such as `EnhanceScan`, while always keeping at least the most recent undo step.
+/// such as `EnhanceScan`, while always keeping at least the most recent undo and redo steps.
 pub(crate) const MAX_UNDO_EXTRA_BYTES: usize = 128 * 1024 * 1024;
 
 /// The passwords that go with one state of a document (protection can change them).
@@ -216,41 +216,60 @@ impl Editor {
 
     /// Enforce [`MAX_UNDO`] and a byte budget (`max_extra_bytes`) on extra backing buffers and
     /// unshared overlay streams pinned by `undo` and `redo` beyond `self.cos` and `self.saved`.
-    /// Always retains at least the most recent undo step (when `undo` is non-empty) so single-step
-    /// Undo never breaks even on PDFs larger than `max_extra_bytes`. Redo entries beyond the
-    /// budget (including a just-undone edit larger than `max_extra_bytes`) are dropped so undoing
-    /// a huge edit actually releases its memory.
-    pub(crate) fn trim_history_to_budget(&mut self, max_extra_bytes: usize) {
+    /// Always retains at least the most recent undo step (when `undo` is non-empty) and the most
+    /// recent redo step (when `redo` is non-empty) so single-step Undo→Redo never loses a heavy
+    /// edit even on PDFs larger than `max_extra_bytes`. Returns `true` when older steps were
+    /// dropped to stay within `max_extra_bytes`.
+    pub(crate) fn trim_history_to_budget(&mut self, max_extra_bytes: usize) -> bool {
         if self.undo.len() > MAX_UNDO {
             let excess = self.undo.len() - MAX_UNDO;
             self.undo.drain(..excess);
         }
+        let mut dropped_for_budget = false;
         let live_streams = self.current_streams();
         let (mut seen_bases, mut seen_streams) = self.seed_live_buffers(&live_streams);
         let mut used = 0usize;
-        for i in (0..self.undo.len()).rev() {
-            let delta = snapshot_delta(&self.undo[i].1, &self.undo[i].5, &seen_bases, &seen_streams);
-            let next = used.saturating_add(delta.bytes);
-            let is_newest = i + 1 == self.undo.len();
-            // Never drop a zero-cost step (e.g. light edits sharing the mandatory newest step's
-            // base): dropping it would free 0 bytes.
-            if !is_newest && delta.bytes > 0 && next > max_extra_bytes {
-                self.undo.drain(..=i);
-                break;
-            }
-            used = next;
+        // Account for both mandatory newest steps (latest undo and latest redo) first so neither
+        // stack can admit older entries that crowd out the other mandatory step's memory budget.
+        if let Some(newest_undo) = self.undo.last() {
+            let delta = snapshot_delta(&newest_undo.1, &newest_undo.5, &seen_bases, &seen_streams);
+            used = used.saturating_add(delta.bytes);
             delta.commit(&mut seen_bases, &mut seen_streams);
         }
-        for i in (0..self.redo.len()).rev() {
-            let delta = snapshot_delta(&self.redo[i].1, &self.redo[i].5, &seen_bases, &seen_streams);
-            let next = used.saturating_add(delta.bytes);
-            if delta.bytes > 0 && next > max_extra_bytes {
-                self.redo.drain(..=i);
-                break;
-            }
-            used = next;
+        if let Some(newest_redo) = self.redo.last() {
+            let delta = snapshot_delta(&newest_redo.1, &newest_redo.5, &seen_bases, &seen_streams);
+            used = used.saturating_add(delta.bytes);
             delta.commit(&mut seen_bases, &mut seen_streams);
         }
+        if self.undo.len() > 1 {
+            for i in (0..self.undo.len() - 1).rev() {
+                let delta = snapshot_delta(&self.undo[i].1, &self.undo[i].5, &seen_bases, &seen_streams);
+                let next = used.saturating_add(delta.bytes);
+                // Never drop a zero-cost step (e.g. light edits sharing a retained base):
+                // dropping it would free 0 bytes.
+                if delta.bytes > 0 && next > max_extra_bytes {
+                    self.undo.drain(..=i);
+                    dropped_for_budget = true;
+                    break;
+                }
+                used = next;
+                delta.commit(&mut seen_bases, &mut seen_streams);
+            }
+        }
+        if self.redo.len() > 1 {
+            for i in (0..self.redo.len() - 1).rev() {
+                let delta = snapshot_delta(&self.redo[i].1, &self.redo[i].5, &seen_bases, &seen_streams);
+                let next = used.saturating_add(delta.bytes);
+                if delta.bytes > 0 && next > max_extra_bytes {
+                    self.redo.drain(..=i);
+                    dropped_for_budget = true;
+                    break;
+                }
+                used = next;
+                delta.commit(&mut seen_bases, &mut seen_streams);
+            }
+        }
+        dropped_for_budget
     }
 
     /// Extra backing-file and overlay-stream bytes currently pinned by `undo` and `redo` beyond
@@ -482,7 +501,7 @@ mod tests {
         }
         // Budget fits 2 distinct bases (~128 KiB), dropping the oldest 4.
         let budget = one_len * 2 + 1024;
-        editor.trim_history_to_budget(budget);
+        assert!(editor.trim_history_to_budget(budget));
         assert_eq!(editor.undo.len(), 2, "only the 2 newest saved bases fit within budget");
         assert!(editor.extra_history_bytes() <= budget);
 
@@ -490,8 +509,39 @@ mod tests {
         // and earlier zero-cost steps sharing that exact same base survive alongside it.
         let shared_old = editor.undo[1].1.clone();
         editor.undo.insert(1, snap("SameBase", shared_old));
-        editor.trim_history_to_budget(1024);
+        assert!(editor.trim_history_to_budget(1024));
         assert_eq!(editor.undo.len(), 2, "newest undo step plus zero-cost steps sharing its base survive");
+    }
+
+    #[test]
+    fn trim_history_keeps_newest_redo_over_budget_and_drops_older_redo() {
+        let mut editor = make_editor(padded_pdf(16 * 1024));
+        let older_redo = pdfcraft_cos::Document::open(padded_pdf(32 * 1024)).unwrap();
+        let newest_redo = pdfcraft_cos::Document::open(padded_pdf(32 * 1024)).unwrap();
+        editor.redo.push(snap("OlderRedo", older_redo));
+        editor.redo.push(snap("NewestRedo", newest_redo));
+
+        // Even when the newest redo alone exceeds the budget, Undo→Redo must keep it while
+        // older redo entries beyond budget are discarded.
+        assert!(editor.trim_history_to_budget(4 * 1024));
+        assert_eq!(editor.redo.len(), 1);
+        assert_eq!(editor.redo[0].0.as_str(), "NewestRedo");
+
+        // Re-running trim when only the mandatory newest redo remains reports no drop.
+        assert!(!editor.trim_history_to_budget(4 * 1024));
+        assert_eq!(editor.redo.len(), 1);
+
+        // Mandatory newest undo (40 KiB) + mandatory newest redo (80 KiB) fit in 128 KiB, so an
+        // older undo (48 KiB) must be dropped rather than letting total exceed 128 KiB.
+        let mut ed2 = make_editor(padded_pdf(4 * 1024));
+        ed2.undo.push(snap("OlderUndo", pdfcraft_cos::Document::open(padded_pdf(48 * 1024)).unwrap()));
+        ed2.undo.push(snap("NewestUndo", pdfcraft_cos::Document::open(padded_pdf(40 * 1024)).unwrap()));
+        ed2.redo.push(snap("NewestRedo", pdfcraft_cos::Document::open(padded_pdf(80 * 1024)).unwrap()));
+        assert!(ed2.trim_history_to_budget(128 * 1024));
+        assert_eq!(ed2.undo.len(), 1);
+        assert_eq!(ed2.undo[0].0.as_str(), "NewestUndo");
+        assert_eq!(ed2.redo.len(), 1);
+        assert!(ed2.extra_history_bytes() <= 128 * 1024);
     }
 
     #[test]
@@ -504,7 +554,7 @@ mod tests {
             c.add(pdfcraft_cos::Object::Int(42));
             editor.undo.push(snap("Light", c));
         }
-        editor.trim_history_to_budget(4 * 1024);
+        assert!(!editor.trim_history_to_budget(4 * 1024));
         assert_eq!(editor.undo.len(), 15, "shared-base light edits cost 0 extra bytes");
         assert_eq!(editor.extra_history_bytes(), 0);
 
@@ -516,16 +566,21 @@ mod tests {
             editor.undo.push(snap("Heavy", c));
         }
         // Budget of 36 KiB fits 2 heavy overlays (32 KiB) and drops the oldest 3.
-        editor.trim_history_to_budget(36 * 1024);
+        assert!(editor.trim_history_to_budget(36 * 1024));
         assert_eq!(editor.undo.len(), 2);
         assert!(editor.extra_history_bytes() <= 36 * 1024);
 
-        // Redo sharing a base that was ONLY in a dropped undo snapshot is still counted properly.
+        // An older redo sharing a base that was ONLY in a dropped undo snapshot is still counted
+        // properly and dropped, while the newest redo survives.
         let orphan_base = padded_pdf(20 * 1024);
         let orphan_cos = pdfcraft_cos::Document::open(orphan_base).unwrap();
+        let newest_redo_cos = editor.cos.clone();
         editor.undo.insert(0, snap("DroppedUndo", orphan_cos.clone()));
-        editor.redo.push(snap("RedoOnOrphan", orphan_cos));
-        editor.trim_history_to_budget(36 * 1024);
-        assert!(editor.extra_history_bytes() <= 36 * 1024, "redo referencing dropped undo base must not bypass budget");
+        editor.redo.push(snap("OlderRedoOnOrphan", orphan_cos));
+        editor.redo.push(snap("NewestLightRedo", newest_redo_cos));
+        assert!(editor.trim_history_to_budget(36 * 1024));
+        assert_eq!(editor.redo.len(), 1);
+        assert_eq!(editor.redo[0].0.as_str(), "NewestLightRedo");
+        assert!(editor.extra_history_bytes() <= 36 * 1024, "older redo referencing dropped undo base must not bypass budget");
     }
 }

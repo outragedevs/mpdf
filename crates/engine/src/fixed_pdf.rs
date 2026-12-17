@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
-use pdfcraft_cos::{Algorithm, Dict, Document, NewEncryption, Object, SaveOptions, Stream, write_full};
+use pdfcraft_cos::{Algorithm, Dict, Document, NewEncryption, Object, SaveOptions, Stream, write_full, write_incremental};
 use pdfcraft_render::{PageRenderer, RenderRequest, RenderWarning};
 
 use crate::export::ExportSource;
@@ -94,6 +94,7 @@ pub enum FixedPdfError {
     SizeLimitExceeded { limit_mib: usize, page: usize },
     OutOfMemory,
     NoRandomness,
+    HiddenCommentsFilterFailed,
     Encode(String),
     Pdf(String),
 }
@@ -124,6 +125,9 @@ impl fmt::Display for FixedPdfError {
             }
             Self::OutOfMemory => write!(f, "not enough memory to encode page image"),
             Self::NoRandomness => write!(f, "no secure randomness available"),
+            Self::HiddenCommentsFilterFailed => {
+                write!(f, "could not filter hidden comments on every page while preserving Fill & Sign entries; show comments before exporting")
+            }
             Self::Encode(detail) | Self::Pdf(detail) => write!(f, "{detail}"),
         }
     }
@@ -394,42 +398,78 @@ fn encode_bilevel_flate(gray: &[u8], width: usize, height: usize) -> Result<Vec<
     Ok(stream.raw.to_vec())
 }
 
-/// Fast compressibility pre-check before allocating full-page PNG-Up / Flate buffers.
+/// Fast lossless Flate size estimate before allocating full-page PNG-Up / Flate buffers.
 ///
-/// Applies PNG-Up prediction to up to 16 evenly spaced rows (at most ~256 KiB of raw bytes) and
-/// Flate-compresses only that small sample (~1 ms). Digital pages — including smooth gradients,
-/// text, tables, cover sheets and stamps — compress well below 50% of raw size, whereas noisy
-/// camera/scanner rasters stay near 100% and skip the >1 s full-page Flate trial.
-fn should_try_flate(raw: &[u8], row_bytes: usize, height: usize) -> bool {
+/// Applies PNG-Up prediction to contiguous 6-row strips distributed across the page (up to ~256
+/// KiB of raw bytes total) and takes the smaller of:
+/// 1. Compressing all strips together (capturing cross-strip LZ77 repetition on repeating
+///    horizontal textures), and
+/// 2. The median per-strip compressed size scaled to the full raster (robust against multiple
+///    narrow textured bands landing on sampled strips of an otherwise white digital page, while
+///    scans with widespread noise stay well above JPEG size).
+fn estimate_flate_bytes(raw: &[u8], row_bytes: usize, height: usize) -> Option<usize> {
     if raw.len() > MAX_FLATE_TRY_BYTES || row_bytes == 0 {
-        return false;
+        return None;
     }
     if height < 2 {
-        return true;
+        return Some(raw.len());
     }
-    let max_sample_rows = (256 * 1024 / row_bytes).clamp(2, 16);
-    let samples = max_sample_rows.min(height - 1);
-    let step = ((height - 1) / samples).max(1);
-    let Some(sample_cap) = samples.checked_mul(row_bytes) else {
-        return false;
-    };
-    let mut sample = Vec::new();
-    if sample.try_reserve_exact(sample_cap).is_err() {
-        return false;
-    }
-    for i in 0..samples {
-        let y = (i * step + 1).min(height - 1);
-        let Some(cur) = raw.get(y * row_bytes..(y + 1) * row_bytes) else { break };
-        let Some(up) = raw.get((y - 1) * row_bytes..y * row_bytes) else { break };
-        for (&a, &b) in cur.iter().zip(up.iter()) {
-            sample.push(a.wrapping_sub(b));
+    // Scale strip thickness down on very wide pages so the 256 KiB sample budget still spreads
+    // across at least 6 vertical positions instead of sampling only the top header rows.
+    let max_sample_rows = (256 * 1024 / row_bytes).clamp(4, 36);
+    let strip_rows = (max_sample_rows / 6).clamp(1, 6);
+    let max_strips = (max_sample_rows / strip_rows).max(1);
+    let usable = height - 1;
+    let strips = max_strips.min((usable / strip_rows).max(1));
+    let span = usable.saturating_sub(strip_rows);
+    let total_cap = (strips * strip_rows).checked_mul(row_bytes)?;
+    let mut all_strips = Vec::new();
+    all_strips.try_reserve_exact(total_cap).ok()?;
+    let mut per_strip: Vec<(usize, usize)> = Vec::with_capacity(strips);
+    let mut last_y = 0usize;
+    for s in 0..strips {
+        let base_y = if strips == 1 { 1 } else { 1 + (s * span) / (strips - 1) };
+        let start = all_strips.len();
+        for offset in 0..strip_rows {
+            let y = base_y + offset;
+            if y >= height || y <= last_y {
+                continue;
+            }
+            last_y = y;
+            let Some(cur) = raw.get(y * row_bytes..(y + 1) * row_bytes) else { break };
+            let Some(up) = raw.get((y - 1) * row_bytes..y * row_bytes) else { break };
+            for (&a, &b) in cur.iter().zip(up.iter()) {
+                all_strips.push(a.wrapping_sub(b));
+            }
+        }
+        if let Some(strip_slice) = all_strips.get(start..)
+            && !strip_slice.is_empty()
+        {
+            let compressed = Stream::flate(Dict::new(), strip_slice);
+            per_strip.push((compressed.raw.len(), strip_slice.len()));
         }
     }
-    if sample.is_empty() {
-        return false;
+    if all_strips.is_empty() || per_strip.is_empty() {
+        return None;
     }
-    let compressed = Stream::flate(Dict::new(), &sample);
-    compressed.raw.len().saturating_mul(2) <= sample.len()
+    let raw_len = u128::try_from(raw.len()).ok()?;
+    let combined_comp = u128::try_from(Stream::flate(Dict::new(), &all_strips).raw.len()).ok()?;
+    let combined_est = combined_comp.checked_mul(raw_len)? / u128::try_from(all_strips.len()).ok()?;
+
+    per_strip.sort_unstable_by_key(|&(comp, raw_s)| {
+        u128::try_from(comp).unwrap_or(0).saturating_mul(raw_len).checked_div(u128::try_from(raw_s).unwrap_or(1)).unwrap_or(u128::MAX)
+    });
+    let est = per_strip
+        .get((per_strip.len() - 1) / 2)
+        .and_then(|&(med_comp, med_raw)| u128::try_from(med_comp).ok()?.checked_mul(raw_len)?.checked_div(u128::try_from(med_raw).ok()?))
+        .map_or(combined_est, |med_est| combined_est.min(med_est));
+    usize::try_from(est).ok()
+}
+
+/// Whether `est` is small enough (within 10% margin of `jpeg_len`) to justify running full-page
+/// PNG-Up Flate compression.
+fn flate_may_beat_jpeg(est: Option<usize>, jpeg_len: usize) -> bool {
+    est.is_some_and(|e| e.saturating_mul(10) <= jpeg_len.saturating_mul(11))
 }
 
 fn encode_page_image(
@@ -475,15 +515,11 @@ fn encode_page_image(
             let k = 255 - p[3];
             gray.push(p[0].saturating_add(k));
         }
-        // Release the 4 B/px RGBA raster before allocating PNG-Up / Flate / JPEG buffers.
+        // Release the 4 B/px RGBA raster before allocating JPEG / PNG-Up / Flate buffers.
         drop(premultiplied);
         if is_binary {
             return Ok(PageImage::BilevelFlate(encode_bilevel_flate(&gray, w, h)?));
         }
-        // Try lossless Flate + PNG Up when the page looks digitally compressible and fits within
-        // MAX_FLATE_TRY_BYTES: digital text/table pages compress sharply and losslessly to a
-        // fraction of JPEG size, while noisy scans skip the expensive Flate pass immediately.
-        let flate = if should_try_flate(&gray, w, h) { Some(encode_flate_png_up(&gray, w, h)?) } else { None };
         if cancelled() {
             return Err(FixedPdfError::Cancelled);
         }
@@ -497,13 +533,21 @@ fn encode_page_image(
             ..Default::default()
         };
         let mut jpeg = craft_image_codecs::encode(&img, craft_image_codecs::Format::Jpeg, &opts).map_err(|e| FixedPdfError::Encode(e.to_string()))?;
-        match flate {
-            Some(f) if f.len() <= jpeg.len() => Ok(PageImage::GrayFlateUp(f)),
-            _ => {
-                jpeg.shrink_to_fit();
-                Ok(PageImage::GrayJpeg(jpeg))
+        if cancelled() {
+            return Err(FixedPdfError::Cancelled);
+        }
+        // Only run full-page lossless Flate + PNG Up when the ~1 ms row sample predicts it can
+        // beat JPEG (with a 10% margin): digital text/table pages win losslessly while scans skip
+        // the expensive full-page Flate pass completely.
+        if flate_may_beat_jpeg(estimate_flate_bytes(img.data(), w, h), jpeg.len()) {
+            let flate = encode_flate_png_up(img.data(), w, h)?;
+            if flate.len() <= jpeg.len() {
+                return Ok(PageImage::GrayFlateUp(flate));
             }
         }
+        drop(img);
+        jpeg.shrink_to_fit();
+        Ok(PageImage::GrayJpeg(jpeg))
     } else {
         let rgb_len = pixels.len().checked_mul(3).ok_or(FixedPdfError::OutOfMemory)?;
         let mut rgb = Vec::new();
@@ -514,17 +558,12 @@ fn encode_page_image(
             rgb.push(p[1].saturating_add(k));
             rgb.push(p[2].saturating_add(k));
         }
-        // Release the 4 B/px RGBA raster before allocating PNG-Up / Flate / JPEG buffers.
+        // Release the 4 B/px RGBA raster before allocating JPEG / PNG-Up / Flate buffers.
         drop(premultiplied);
-        // For coloured pages (e.g. cover sheets or red stamps on white text pages), compare
-        // lossless RGB Flate (PNG Up) against 4:4:4 JPEG (no chroma subsampling so coloured text
-        // and red stamps stay fringe-free) when within MAX_FLATE_TRY_BYTES, and pick whichever
-        // is smaller.
-        let row_bytes = w.checked_mul(3).ok_or(FixedPdfError::OutOfMemory)?;
-        let flate = if should_try_flate(&rgb, row_bytes, h) { Some(encode_flate_png_up(&rgb, row_bytes, h)?) } else { None };
         if cancelled() {
             return Err(FixedPdfError::Cancelled);
         }
+        let row_bytes = w.checked_mul(3).ok_or(FixedPdfError::OutOfMemory)?;
         let mut img = craft_image_codecs::Image::from_u8(width, height, craft_image_codecs::ChannelLayout::Rgb, rgb)
             .map_err(|e| FixedPdfError::Encode(e.to_string()))?;
         img.meta.dpi = Some((d, d));
@@ -535,13 +574,21 @@ fn encode_page_image(
             ..Default::default()
         };
         let mut jpeg = craft_image_codecs::encode(&img, craft_image_codecs::Format::Jpeg, &opts).map_err(|e| FixedPdfError::Encode(e.to_string()))?;
-        match flate {
-            Some(f) if f.len() <= jpeg.len() => Ok(PageImage::RgbFlateUp(f)),
-            _ => {
-                jpeg.shrink_to_fit();
-                Ok(PageImage::RgbJpeg(jpeg))
+        if cancelled() {
+            return Err(FixedPdfError::Cancelled);
+        }
+        // For coloured pages (e.g. cover sheets or red stamps on white text pages), compare
+        // lossless RGB Flate (PNG Up) against 4:4:4 JPEG only when the sampled estimate predicts
+        // Flate can beat JPEG (10% margin), so noisy colour scans never waste CPU on Flate.
+        if flate_may_beat_jpeg(estimate_flate_bytes(img.data(), row_bytes, h), jpeg.len()) {
+            let flate = encode_flate_png_up(img.data(), row_bytes, h)?;
+            if flate.len() <= jpeg.len() {
+                return Ok(PageImage::RgbFlateUp(flate));
             }
         }
+        drop(img);
+        jpeg.shrink_to_fit();
+        Ok(PageImage::RgbJpeg(jpeg))
     }
 }
 
@@ -682,6 +729,279 @@ pub fn build_fixed_pdf(
     build_fixed_pdf_with_limit(src, opts, cancel, MAX_FIXED_PDF_BYTES, on_page)
 }
 
+/// Optional content group `(num, gen, name)` entries in `/Root /OCProperties /OCGs` order.
+fn ocg_entries(cos: &Document) -> Vec<(i32, i32, Option<String>)> {
+    let props =
+        cos.trailer().get(b"Root").map(|r| cos.resolve(r)).and_then(|r| r.as_dict().and_then(|r| r.get(b"OCProperties").map(|p| cos.resolve(p))));
+    let groups = props.as_deref().and_then(|p| p.as_dict()).and_then(|p| p.get(b"OCGs").map(|g| cos.resolve(g)));
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for group in groups.as_deref().and_then(|g| g.as_array()).into_iter().flatten() {
+        let Some(r) = group.as_ref() else { continue };
+        let Some(d) = cos.resolve(group).as_dict().cloned() else { continue };
+        let id = (r.num as i32, i32::from(r.generation));
+        if !seen.insert(id) {
+            continue;
+        }
+        let name = d.get(b"Name").map(|n| cos.resolve(n)).and_then(|n| n.as_string().map(|s| s.to_text()));
+        out.push((id.0, id.1, name));
+    }
+    out
+}
+
+type LayerOverrides = Arc<Vec<(i32, i32, bool)>>;
+
+/// Remap `layers` overrides after a rewrite that may have renumbered OCG objects (for instance
+/// when `write_incremental` falls back to a full rewrite on a repaired xref table).
+fn remap_layer_overrides(
+    layers: &[(i32, i32, bool)],
+    old_ocgs: &[(i32, i32, Option<String>)],
+    new_ocgs: &[(i32, i32, Option<String>)],
+) -> LayerOverrides {
+    if layers.is_empty() || old_ocgs.iter().map(|(n, g, _)| (*n, *g)).eq(new_ocgs.iter().map(|(n, g, _)| (*n, *g))) {
+        return Arc::new(layers.to_vec());
+    }
+    let mut remapped = Vec::with_capacity(layers.len());
+    if old_ocgs.len() == new_ocgs.len() {
+        let old_index: std::collections::HashMap<(i32, i32), usize> = old_ocgs.iter().enumerate().map(|(i, &(n, g, _))| ((n, g), i)).collect();
+        for &(old_num, old_gen, vis) in layers {
+            if let Some(&idx) = old_index.get(&(old_num, old_gen))
+                && let Some(&(new_num, new_gen, _)) = new_ocgs.get(idx)
+            {
+                remapped.push((new_num, new_gen, vis));
+            }
+        }
+    } else {
+        let vis_by_id: std::collections::HashMap<(i32, i32), bool> = layers.iter().map(|&(n, g, vis)| ((n, g), vis)).collect();
+        let mut old_by_name: std::collections::HashMap<Option<&str>, Vec<bool>> = std::collections::HashMap::new();
+        for (old_num, old_gen, old_name) in old_ocgs {
+            if let Some(&vis) = vis_by_id.get(&(*old_num, *old_gen)) {
+                old_by_name.entry(old_name.as_deref()).or_default().push(vis);
+            }
+        }
+        let mut seen: std::collections::HashMap<Option<&str>, usize> = std::collections::HashMap::new();
+        for (new_num, new_gen, new_name) in new_ocgs {
+            let nth = seen.entry(new_name.as_deref()).or_insert(0);
+            if let Some(vis) = old_by_name.get(&new_name.as_deref()).and_then(|v| v.get(*nth)) {
+                remapped.push((*new_num, *new_gen, *vis));
+            }
+            *nth += 1;
+        }
+    }
+    Arc::new(remapped)
+}
+
+struct FilteredFixedSource {
+    bytes: Arc<Vec<u8>>,
+    layers: LayerOverrides,
+}
+
+/// Maximum source PDF size (512 MiB) allowed for creating an in-memory filtered copy when hiding
+/// ordinary comments while keeping Fill & Sign entries, bounding peak RAM on shared RDS hosts.
+const MAX_FILTER_COPY_BYTES: usize = 512 << 20;
+
+struct PageAnnotsEntry {
+    page_ref: Option<pdfcraft_cos::ObjRef>,
+    annots: Option<Object>,
+}
+
+/// Walk `/Root /Pages`, visiting both indirect page references and direct page dictionaries in
+/// `/Kids` (matching `hayro`), without copying inherited `/Resources`. Returns each page's
+/// optional indirect reference and `/Annots` value.
+fn collect_page_annots(cos: &Document, max_pages: usize, is_cancelled: &(dyn Fn() -> bool + Sync)) -> Result<Vec<PageAnnotsEntry>, FixedPdfError> {
+    const MAX_TREE_NODES: usize = 1_000_000;
+    let Some(root) = cos.root() else {
+        return Err(FixedPdfError::HiddenCommentsFilterFailed);
+    };
+    let Some(pages_obj) = cos.get(root).as_dict().and_then(|d| d.get(b"Pages").cloned()) else {
+        return Err(FixedPdfError::HiddenCommentsFilterFailed);
+    };
+    let mut visited = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut queued: usize = 1;
+    let mut stack: Vec<(Option<pdfcraft_cos::ObjRef>, Object, bool)> = vec![(pages_obj.as_ref(), pages_obj, true)];
+    while let Some((obj_ref, obj, is_root)) = stack.pop() {
+        if is_cancelled() {
+            return Err(FixedPdfError::Cancelled);
+        }
+        if let Some(r) = obj_ref
+            && !visited.insert(r)
+        {
+            continue;
+        }
+        let resolved = cos.resolve(&obj);
+        let Some(dict) = resolved.as_dict() else {
+            continue;
+        };
+        let node_type = dict.get(b"Type").map(|t| cos.resolve(t));
+        // Match `hayro-syntax`'s page-tree walk: the catalog `/Pages` root and any `/Type /Pages`
+        // node descend into `/Kids`; any other dictionary node is treated as a leaf page.
+        if is_root || node_type.as_deref().and_then(Object::as_name) == Some(b"Pages") {
+            if let Some(kids_obj) = dict.get(b"Kids") {
+                let kids_resolved = cos.resolve(kids_obj);
+                if let Some(kids) = kids_resolved.as_array() {
+                    queued = queued.saturating_add(kids.len());
+                    if queued > MAX_TREE_NODES {
+                        return Err(FixedPdfError::OutOfMemory);
+                    }
+                    for kid in kids.iter().rev() {
+                        stack.push((kid.as_ref(), kid.clone(), false));
+                    }
+                }
+            }
+        } else {
+            if out.len() >= max_pages {
+                return Err(FixedPdfError::HiddenCommentsFilterFailed);
+            }
+            out.push(PageAnnotsEntry { page_ref: obj_ref, annots: dict.get(b"Annots").cloned() });
+        }
+    }
+    Ok(out)
+}
+
+/// When `hide_comments` is active in the view, keep Fill & Sign marks (`FreeTextTypeWriter`,
+/// `PCFillSign`, checkmarks, signatures) in the fixed PDF while omitting every other annotation
+/// that the renderer itself hides under `hide_comments: true` (matching `hayro-interpret`: only
+/// `/Widget` and `/Link` stay visible, plus our Fill & Sign exception). Also remaps `layers`
+/// overrides if rewriting a repaired PDF renumbers OCG objects.
+///
+/// Returns `Ok(None)` when the document has no visible Fill & Sign marks (so the caller can render
+/// with `hide_comments: true` untouched). Returns `Err` if Fill & Sign marks are present but not
+/// every rendered page can be filtered or rewritten cleanly — never silently dropping Fill & Sign
+/// marks or leaking hidden comments from unvisited pages.
+fn keep_fill_sign_when_hiding_comments(
+    bytes: &Arc<Vec<u8>>,
+    password: Option<&str>,
+    layers: &[(i32, i32, bool)],
+    expected_pages: usize,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<FilteredFixedSource>, FixedPdfError> {
+    if is_cancelled() {
+        return Err(FixedPdfError::Cancelled);
+    }
+    crate::guard(|| -> Result<Option<FilteredFixedSource>, FixedPdfError> {
+        let Ok(mut cos) = Document::open_with_password(bytes.clone(), password) else {
+            return Ok(None);
+        };
+        if is_cancelled() {
+            return Err(FixedPdfError::Cancelled);
+        }
+        // Walk all pages (including direct `/Kids` page dicts) in one bounded pass before
+        // deciding whether Fill & Sign marks exist.
+        let pages = collect_page_annots(&cos, expected_pages, is_cancelled)?;
+        if pages.len() != expected_pages {
+            return Err(FixedPdfError::HiddenCommentsFilterFailed);
+        }
+        const FLAG_HIDDEN: u32 = 1 << 1;
+        const FLAG_NO_VIEW: u32 = 1 << 5;
+        const MAX_SCANNED_ANNOT_ENTRIES: usize = 1_000_000;
+        let mut seen_annots_refs = std::collections::HashSet::new();
+        let mut scanned_entries: usize = 0;
+        let mut has_visible_fill_sign = false;
+        let mut updates: Vec<(Option<pdfcraft_cos::ObjRef>, Option<pdfcraft_cos::ObjRef>, Vec<Object>)> = Vec::new();
+        for PageAnnotsEntry { page_ref, annots: annots_opt } in pages {
+            if is_cancelled() {
+                return Err(FixedPdfError::Cancelled);
+            }
+            let Some(annots_entry) = annots_opt else {
+                continue;
+            };
+            let indirect_ref = annots_entry.as_ref();
+            if let Some(r) = indirect_ref
+                && !seen_annots_refs.insert(r)
+            {
+                continue;
+            }
+            let resolved_annots = cos.resolve(&annots_entry);
+            let Some(annots) = resolved_annots.as_array() else {
+                continue;
+            };
+            scanned_entries = scanned_entries.saturating_add(annots.len());
+            if scanned_entries > MAX_SCANNED_ANNOT_ENTRIES {
+                return Err(FixedPdfError::OutOfMemory);
+            }
+            let before = annots.len();
+            let mut kept = Vec::new();
+            let mut removed_any = false;
+            for entry in annots {
+                if is_cancelled() {
+                    return Err(FixedPdfError::Cancelled);
+                }
+                let resolved = cos.resolve(entry);
+                let Some(d) = resolved.as_dict() else {
+                    removed_any = true;
+                    continue;
+                };
+                if pdfcraft_annot::is_fill_sign(&cos, d) {
+                    // Match `hayro-syntax`'s `/F` parsing: real truncated to i64, out-of-range
+                    // (including negative) values treated as 0 flags.
+                    let raw_flags = match d.get(b"F").map(|f| cos.resolve(f)).as_deref() {
+                        Some(Object::Int(i)) => *i,
+                        Some(Object::Real(r)) => *r as i64,
+                        _ => 0,
+                    };
+                    let flags = u32::try_from(raw_flags).unwrap_or(0);
+                    if flags & (FLAG_HIDDEN | FLAG_NO_VIEW) == 0 {
+                        has_visible_fill_sign = true;
+                    }
+                    kept.push(entry.clone());
+                    continue;
+                }
+                // Match `hayro-interpret`'s `hide_comments` rule: only Widget and Link
+                // annotations remain drawn when comments are hidden.
+                let subtype = d.get(b"Subtype").map(|s| cos.resolve(s));
+                if matches!(subtype.as_deref().and_then(Object::as_name), Some(b"Widget" | b"Link")) {
+                    kept.push(entry.clone());
+                } else {
+                    removed_any = true;
+                }
+            }
+            if removed_any && kept.len() != before {
+                updates.push((page_ref, indirect_ref, kept));
+            }
+        }
+        if !has_visible_fill_sign {
+            return Ok(None);
+        }
+        if updates.is_empty() {
+            return Ok(Some(FilteredFixedSource { bytes: bytes.clone(), layers: Arc::new(layers.to_vec()) }));
+        }
+        if is_cancelled() {
+            return Err(FixedPdfError::Cancelled);
+        }
+        if bytes.len() > MAX_FILTER_COPY_BYTES {
+            return Err(FixedPdfError::OutOfMemory);
+        }
+        for (page_ref, indirect_ref, kept) in updates {
+            if let Some(r) = indirect_ref {
+                cos.set(r, Object::Array(kept));
+            } else if let Some(pr) = page_ref {
+                cos.update_dict(pr, |d| {
+                    d.set(b"Annots".to_vec(), Object::Array(kept));
+                })
+                .map_err(|_| FixedPdfError::HiddenCommentsFilterFailed)?;
+            } else {
+                // Direct page dict in `/Kids` with a direct `/Annots` array that holds removable comments.
+                return Err(FixedPdfError::HiddenCommentsFilterFailed);
+            }
+        }
+        let old_ocgs = if layers.is_empty() { Vec::new() } else { ocg_entries(&cos) };
+        let filtered = Arc::new(write_incremental(&cos, &SaveOptions::default()).map_err(|_| FixedPdfError::HiddenCommentsFilterFailed)?);
+        if is_cancelled() {
+            return Err(FixedPdfError::Cancelled);
+        }
+        let mapped_layers = if layers.is_empty() {
+            Arc::new(Vec::new())
+        } else {
+            let reopened = Document::open_with_password(filtered.clone(), password).map_err(|_| FixedPdfError::HiddenCommentsFilterFailed)?;
+            let new_ocgs = ocg_entries(&reopened);
+            remap_layer_overrides(layers, &old_ocgs, &new_ocgs)
+        };
+        Ok(Some(FilteredFixedSource { bytes: filtered, layers: mapped_layers }))
+    })
+    .map_err(|_| FixedPdfError::HiddenCommentsFilterFailed)?
+}
+
 fn build_fixed_pdf_with_limit(
     src: ExportSource,
     opts: &FixedPdfOptions,
@@ -725,15 +1045,26 @@ fn build_fixed_pdf_with_limit(
         Ok(())
     };
 
-    // Display-only view settings (accessibility reading colours, transparent overlay mode) must
-    // not alter the exported page, while `hide_comments` is preserved so comments the user chose
-    // to hide in the view are never leaked into the flat copy.
-    let mut render_config = src.config.clone();
-    render_config.reading_colors = pdfcraft_render::ReadingColors::default();
-    render_config.transparent = false;
-
     let workers = choose_workers(&src, opts.dpi);
     let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+
+    // Destructure `src` so replacing `render_bytes` with a filtered copy releases the original
+    // handle immediately rather than retaining two source buffers across the whole render loop.
+    let ExportSource { bytes: mut render_bytes, sizes, config: mut render_config, .. } = src;
+    // Display-only view settings (accessibility reading colours, transparent overlay mode) must
+    // not alter the exported page. Ordinary comments hidden in the view stay omitted, while Fill
+    // & Sign marks (typed/boxed text, checkmarks, signatures) are treated as document content so
+    // filled forms are never exported blank when comments are hidden.
+    render_config.reading_colors = pdfcraft_render::ReadingColors::default();
+    render_config.transparent = false;
+    if render_config.hide_comments
+        && let Some(filtered) =
+            keep_fill_sign_when_hiding_comments(&render_bytes, render_config.password.as_deref(), &render_config.layers, total, &is_cancelled)?
+    {
+        render_bytes = filtered.bytes;
+        render_config.layers = filtered.layers;
+        render_config.hide_comments = false;
+    }
 
     let mut ran_parallel = false;
     if workers > 1 {
@@ -745,7 +1076,7 @@ fn build_fixed_pdf_with_limit(
             let mut handles = Vec::with_capacity(workers);
             for idx in 0..workers {
                 let tx = tx.clone();
-                let (bytes, config, sizes, used_dpis) = (&src.bytes, &render_config, &src.sizes, &used_dpis);
+                let (bytes, config, sizes, used_dpis) = (&render_bytes, &render_config, &sizes, &used_dpis);
                 let (next, stop, handed_over) = (&next, &stop, &handed_over);
                 let spawned = std::thread::Builder::new().name(format!("pdfcraft-fixed-{idx}")).spawn_scoped(s, move || {
                     let mut renderer = PageRenderer::new(bytes.clone(), config.clone());
@@ -836,13 +1167,13 @@ fn build_fixed_pdf_with_limit(
     }
 
     if !ran_parallel {
-        let mut renderer = PageRenderer::new(src.bytes.clone(), render_config);
+        let mut renderer = PageRenderer::new(render_bytes.clone(), render_config);
         for (page, &used_dpi) in used_dpis.iter().enumerate() {
             if is_cancelled() {
                 return Err(FixedPdfError::Cancelled);
             }
             let mut encoded =
-                catch_unwind(AssertUnwindSafe(|| render_and_encode(&mut renderer, page, src.sizes.get(page), used_dpi, opts, cancel, None)))
+                catch_unwind(AssertUnwindSafe(|| render_and_encode(&mut renderer, page, sizes.get(page), used_dpi, opts, cancel, None)))
                     .unwrap_or_else(|_| Err(FixedPdfError::RenderPage { page: page + 1, detail: "rendering failed unexpectedly".into() }))?;
             check_budget(&mut accumulated_bytes, encoded.image.encoded_len(), page)?;
             for w in encoded.warnings.drain(..) {
@@ -855,7 +1186,8 @@ fn build_fixed_pdf_with_limit(
 
     // Release source PDF bytes and page list before encryption and full serialization so peak RAM
     // does not hold both the input PDF and the serialized output concurrently.
-    drop(src);
+    drop(render_bytes);
+    drop(sizes);
     drop(used_dpis);
 
     let count = i64::try_from(kids.len()).map_err(|_| FixedPdfError::Pdf("too many pages".into()))?;
@@ -1070,9 +1402,18 @@ mod tests {
             noisy.extend_from_slice(&[r, g, b, 255]);
             noisy_rgb.extend_from_slice(&[r, g, b]);
         }
-        assert!(!should_try_flate(&noisy_rgb, (w * 3) as usize, h as usize), "noisy scan must skip expensive Flate trial");
+        let PageImage::RgbJpeg(jpeg) = encode_page_image(w, h, noisy, 88, 300.0, &|| false).unwrap() else {
+            panic!("noisy colour photo must pick RgbJpeg");
+        };
+        assert!(
+            !flate_may_beat_jpeg(estimate_flate_bytes(&noisy_rgb, (w * 3) as usize, h as usize), jpeg.len()),
+            "noisy scan must skip expensive Flate trial"
+        );
         let flat_rgb = vec![255u8; (w * h * 3) as usize];
-        assert!(should_try_flate(&flat_rgb, (w * 3) as usize, h as usize), "flat digital page must try lossless Flate");
+        assert!(
+            flate_may_beat_jpeg(estimate_flate_bytes(&flat_rgb, (w * 3) as usize, h as usize), jpeg.len()),
+            "flat digital page must try lossless Flate"
+        );
         // Smooth vertical grayscale gradient: every row differs from the previous row by +1,
         // so PNG-Up produces a constant 1-delta stream that Flate compresses to a tiny fraction.
         let mut grad = Vec::with_capacity((w * h * 4) as usize);
@@ -1084,9 +1425,6 @@ mod tests {
         }
         let grad_img = encode_page_image(w, h, grad, 88, 300.0, &|| false).unwrap();
         assert!(matches!(grad_img, PageImage::GrayFlateUp(_)), "vertical gradient must pick lossless PNG-Up Flate");
-        let PageImage::RgbJpeg(jpeg) = encode_page_image(w, h, noisy, 88, 300.0, &|| false).unwrap() else {
-            panic!("noisy colour photo must pick RgbJpeg");
-        };
         // Find SOF0 marker (0xFF 0xC0) and confirm Y/Cb/Cr sampling factors are all 0x11 (4:4:4).
         let sof = jpeg.windows(2).position(|w| w == [0xFF, 0xC0]).expect("JPEG SOF0 marker");
         assert_eq!(jpeg[sof + 9], 3, "3 colour components");
@@ -1263,6 +1601,208 @@ mod tests {
         hidden_src.config.hide_comments = true;
         let hidden_res = build_fixed_pdf(hidden_src, &FixedPdfOptions { dpi: 100.0, ..Default::default() }, None, |_, _| {}).unwrap();
         assert!(!center_is_red(hidden_res.bytes), "hidden comment annotation must not leak into fixed PDF");
+    }
+
+    #[test]
+    fn build_fixed_pdf_keeps_fill_sign_marks_when_comments_are_hidden() {
+        let red_ap = b"1 0 0 rg 0 0 60 60 re f";
+        let blue_ap = b"0 0 1 rg 0 0 60 60 re f";
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R 6 0 R] >>".to_vec(),
+            // Regular Square comment on the left half (red).
+            b"<< /Type /Annot /Subtype /Square /Rect [20 70 80 130] /F 4 /AP << /N 5 0 R >> >>".to_vec(),
+            [
+                format!("<< /Type /XObject /Subtype /Form /BBox [0 0 60 60] /Length {} >>\nstream\n", red_ap.len()).as_bytes(),
+                red_ap.as_slice(),
+                b"\nendstream",
+            ]
+            .concat(),
+            // Fill & Sign typewriter annotation on the right half (blue).
+            b"<< /Type /Annot /Subtype /FreeText /IT /FreeTextTypeWriter /PCFillSign true /Rect [120 70 180 130] /F 4 /AP << /N 7 0 R >> >>".to_vec(),
+            [
+                format!("<< /Type /XObject /Subtype /Form /BBox [0 0 60 60] /Length {} >>\nstream\n", blue_ap.len()).as_bytes(),
+                blue_ap.as_slice(),
+                b"\nendstream",
+            ]
+            .concat(),
+        ];
+        let pdf = build_raw_pdf(&objects, "1.4");
+        let mut s = Session::new();
+        let id = s.open("filled.pdf", None, Arc::new(pdf), None).unwrap();
+
+        let mut hidden_src = s.get(id).unwrap().export_source();
+        hidden_src.config.hide_comments = true;
+        let res = build_fixed_pdf(hidden_src, &FixedPdfOptions { dpi: 100.0, ..Default::default() }, None, |_, _| {}).unwrap();
+
+        let mut r = PageRenderer::new(Arc::new(res.bytes), Default::default());
+        let img = r.render(RenderRequest { page: 0, scale: 1.0, ..Default::default() });
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let idx = (y * img.width + x) as usize * 4;
+            [img.rgba[idx], img.rgba[idx + 1], img.rgba[idx + 2], img.rgba[idx + 3]]
+        };
+        let left = px(img.width / 4, img.height / 2);
+        let right = px((img.width * 3) / 4, img.height / 2);
+        assert!(left[0] > 230 && left[1] > 230 && left[2] > 230, "hidden regular comment must stay omitted, got {left:?}");
+        assert!(right[2] > 200 && right[0] < 60 && right[1] < 60, "Fill & Sign mark must remain visible in fixed PDF, got {right:?}");
+    }
+
+    #[test]
+    fn build_fixed_pdf_omits_watermark_annot_and_keeps_hidden_layer_on_repaired_xref() {
+        let green_ap = b"0 1 0 rg 0 0 50 50 re f";
+        let blue_ap = b"0 0 1 rg 0 0 50 50 re f";
+        let content = b"/OC /L1 BDC 1 0 0 rg 20 120 60 60 re f EMC";
+        // Build a repaired-xref PDF (corrupt startxref forces xref recovery, so `write_incremental`
+        // falls back to a full rewrite that renumbers object 10 -> a lower number).
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut push_obj = |num: usize, body: &[u8]| {
+            pdf.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        };
+        push_obj(1, b"<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [10 0 R] /D << /ON [10 0 R] >> >> >>");
+        push_obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        push_obj(
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Properties << /L1 10 0 R >> >> /Contents 4 0 R /Annots [5 0 R 7 0 R] >>",
+        );
+        push_obj(4, &[format!("<< /Length {} >>\nstream\n", content.len()).as_bytes(), content, b"\nendstream"].concat());
+        // Watermark annotation (hidden by renderer when `hide_comments = true`) on bottom-left (green).
+        push_obj(5, b"<< /Type /Annot /Subtype /Watermark /Rect [20 20 70 70] /F 4 /AP << /N 6 0 R >> >>");
+        push_obj(
+            6,
+            &[
+                format!("<< /Type /XObject /Subtype /Form /BBox [0 0 50 50] /Length {} >>\nstream\n", green_ap.len()).as_bytes(),
+                green_ap,
+                b"\nendstream",
+            ]
+            .concat(),
+        );
+        // Fill & Sign annotation on right (blue).
+        push_obj(7, b"<< /Type /Annot /Subtype /FreeText /IT /FreeTextTypeWriter /PCFillSign true /Rect [120 75 170 125] /F 4 /AP << /N 8 0 R >> >>");
+        push_obj(
+            8,
+            &[
+                format!("<< /Type /XObject /Subtype /Form /BBox [0 0 50 50] /Length {} >>\nstream\n", blue_ap.len()).as_bytes(),
+                blue_ap,
+                b"\nendstream",
+            ]
+            .concat(),
+        );
+        // OCG object deliberately at object number 10 (gap at 9) so full rewrite renumbers it.
+        push_obj(10, b"<< /Type /OCG /Name (SecretLayer) >>");
+        pdf.extend_from_slice(b"trailer\n<< /Size 11 /Root 1 0 R >>\nstartxref\n999999\n%%EOF\n");
+
+        let mut s = Session::new();
+        let id = s.open("repaired.pdf", None, Arc::new(pdf), None).unwrap();
+        assert!(s.set_layer_visible(id, 0, false));
+        assert!(s.set_hide_comments(id, true));
+
+        let src = s.get(id).unwrap().export_source();
+        let res = build_fixed_pdf(src, &FixedPdfOptions { dpi: 100.0, ..Default::default() }, None, |_, _| {}).unwrap();
+
+        let mut r = PageRenderer::new(Arc::new(res.bytes), Default::default());
+        let img = r.render(RenderRequest { page: 0, scale: 1.0, ..Default::default() });
+        let px = |x_frac: f32, y_frac: f32| -> [u8; 4] {
+            let x = ((img.width as f32 * x_frac) as u32).min(img.width - 1);
+            let y = ((img.height as f32 * y_frac) as u32).min(img.height - 1);
+            let idx = (y * img.width + x) as usize * 4;
+            [img.rgba[idx], img.rgba[idx + 1], img.rgba[idx + 2], img.rgba[idx + 3]]
+        };
+        // Top-left (PDF y=150 -> image y=0.25): hidden red OCG layer must remain hidden!
+        let layer_px = px(0.25, 0.25);
+        assert!(layer_px[0] > 230 && layer_px[1] > 230 && layer_px[2] > 230, "hidden OCG layer leaked after rewrite: {layer_px:?}");
+        // Bottom-left (PDF y=45 -> image y=0.775): hidden Watermark annot must remain omitted!
+        let wm_px = px(0.225, 0.775);
+        assert!(wm_px[0] > 230 && wm_px[1] > 230 && wm_px[2] > 230, "hidden Watermark annot leaked: {wm_px:?}");
+        // Right (PDF y=100 -> image y=0.5): Fill & Sign mark must stay visible!
+        let fs_px = px(0.725, 0.5);
+        assert!(fs_px[2] > 200 && fs_px[0] < 60 && fs_px[1] < 60, "Fill & Sign mark missing: {fs_px:?}");
+    }
+
+    #[test]
+    fn estimate_flate_bytes_skips_flate_for_noisy_scan_with_white_margins() {
+        // Synthetic 400x400 scan: white margins around a noisy textured centre (mimics real
+        // office scans where margins previously fooled the 50% sample ratio threshold).
+        let (w, h) = (400usize, 400usize);
+        let mut rgba = vec![255u8; w * h * 4];
+        let mut state: u32 = 0x1234_5678;
+        for y in 60..340 {
+            for x in 60..340 {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let v = (state >> 24) as u8;
+                let idx = (y * w + x) * 4;
+                rgba[idx] = v;
+                rgba[idx + 1] = v.wrapping_add(17);
+                rgba[idx + 2] = v.wrapping_sub(23);
+                rgba[idx + 3] = 255;
+            }
+        }
+        let encoded = encode_page_image(w as u32, h as u32, rgba, 85, 300.0, &|| false).unwrap();
+        assert!(matches!(encoded, PageImage::RgbJpeg(_)), "noisy scan with white margins must pick JPEG");
+
+        // Sparse periodic 1-row stripes on white paper must NOT alias the strip sampler into
+        // rejecting lossless Flate when Flate is much smaller than JPEG.
+        let (sw, sh) = (600usize, 800usize);
+        let mut striped = vec![255u8; sw * sh * 4];
+        for y in (1..sh).step_by(50) {
+            for x in 0..sw {
+                let idx = (y * sw + x) * 4;
+                striped[idx] = ((x * 37) & 0xff) as u8;
+                striped[idx + 1] = ((x * 53) & 0xff) as u8;
+                striped[idx + 2] = ((x * 71) & 0xff) as u8;
+            }
+        }
+        let striped_encoded = encode_page_image(sw as u32, sh as u32, striped, 85, 300.0, &|| false).unwrap();
+        assert!(matches!(striped_encoded, PageImage::RgbFlateUp(_)), "sparse striped digital page must still pick lossless Flate");
+
+        // A single textured band landing on a sampled strip on a mostly white page must not skew
+        // the trimmed-mean estimate into rejecting lossless Flate.
+        let (bw, bh) = (800usize, 1000usize);
+        let mut single_band = vec![255u8; bw * bh * 4];
+        let mut rng: u32 = 0xDEAD_BEEF;
+        for x in 0..bw {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let idx = (bw + x) * 4; // row y = 1 (always sampled in strip 0)
+            single_band[idx] = (rng >> 24) as u8;
+            single_band[idx + 1] = (rng >> 16) as u8;
+            single_band[idx + 2] = (rng >> 8) as u8;
+        }
+        let band_encoded = encode_page_image(bw as u32, bh as u32, single_band, 85, 300.0, &|| false).unwrap();
+        assert!(matches!(band_encoded, PageImage::RgbFlateUp(_)), "mostly white page with one textured row must pick lossless Flate");
+
+        // Wide page (>7282 px RGB) with noisy top header rows and white body must still sample
+        // rows across the full height rather than only rows 1..6.
+        let (ww, wh) = (7500usize, 1500usize);
+        let mut wide = vec![255u8; ww * wh * 4];
+        let mut rng2: u32 = 0xCAFE_BABE;
+        for y in 0..4 {
+            for x in 0..ww {
+                rng2 = rng2.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let idx = (y * ww + x) * 4;
+                wide[idx] = (rng2 >> 24) as u8;
+                wide[idx + 1] = (rng2 >> 16) as u8;
+                wide[idx + 2] = (rng2 >> 8) as u8;
+            }
+        }
+        let wide_encoded = encode_page_image(ww as u32, wh as u32, wide, 88, 300.0, &|| false).unwrap();
+        assert!(matches!(wide_encoded, PageImage::RgbFlateUp(_)), "wide page with noisy top header only must still pick Flate");
+    }
+
+    #[test]
+    fn build_fixed_pdf_handles_direct_page_dict_in_kids_with_hide_comments() {
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Count 1 /Kids [<< /Type /Page /MediaBox [0 0 200 200] /Parent 2 0 R >>] >>".to_vec(),
+        ];
+        let pdf = build_raw_pdf(&objects, "1.4");
+        let mut s = Session::new();
+        let id = s.open("inline-page.pdf", None, Arc::new(pdf), None).unwrap();
+        let mut src = s.get(id).unwrap().export_source();
+        src.config.hide_comments = true;
+        let res = build_fixed_pdf(src, &FixedPdfOptions { dpi: 100.0, ..Default::default() }, None, |_, _| {}).unwrap();
+        assert_eq!(res.pages, 1);
     }
 
     #[test]

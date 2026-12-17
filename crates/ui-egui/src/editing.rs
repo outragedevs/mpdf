@@ -448,10 +448,15 @@ impl PdfCraftApp {
                     }
                 }
                 let label = crate::i18n::edit_label(&label);
-                if undo {
-                    self.notify_fmt("Undid {label}", &[("label", &label)]);
+                let step = if undo {
+                    crate::i18n::fmt(tl!("Undid {label}"), &[("label", &label)])
                 } else {
-                    self.notify_fmt("Redid {label}", &[("label", &label)]);
+                    crate::i18n::fmt(tl!("Redid {label}"), &[("label", &label)])
+                };
+                if let Some(n) = self.session.get(id).and_then(|d| d.edit_notices.first()).cloned() {
+                    self.notify(format!("{step} — {}", notice_message(&n)));
+                } else {
+                    self.notify(step);
                 }
             }
             Err(e) => self.notify_error(e),
@@ -1941,6 +1946,7 @@ pub(crate) fn notice_message(n: &pdfcraft_engine::EditNotice) -> String {
         pdfcraft_engine::EditNotice::RedactionElsewhere(e) => crate::dialogs::still_holding_note(e).unwrap_or_else(|| n.to_string()),
         pdfcraft_engine::EditNotice::RedactionIdentification(id) => crate::dialogs::identification_note(id).unwrap_or_else(|| n.to_string()),
         pdfcraft_engine::EditNotice::FieldsNotFlattened { count, fields } => fields_not_flattened_message(*count, fields),
+        pdfcraft_engine::EditNotice::HistoryTrimmed => tl!("Older edit history steps were discarded to save memory.").to_string(),
     }
 }
 

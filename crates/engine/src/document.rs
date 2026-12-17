@@ -123,6 +123,8 @@ pub enum EditNotice {
     /// fields can't be baked from the look the file stores, the first [`FIELDS_LISTED`] named
     /// with why. A form's fields are flattened all together or not at all.
     FieldsNotFlattened { count: usize, fields: Vec<(FieldLabel, FieldBlock)> },
+    /// Older undo or redo snapshots were discarded to stay within the history memory budget.
+    HistoryTrimmed,
 }
 
 /// Which field [`EditNotice::FieldsNotFlattened`] names: its name as the file writes it, or, for
@@ -276,6 +278,7 @@ impl std::fmt::Display for EditNotice {
                     None => Ok(()),
                 }
             }
+            EditNotice::HistoryTrimmed => f.write_str("older edit history steps were discarded to save memory"),
         }
     }
 }
