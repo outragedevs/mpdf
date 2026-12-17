@@ -26,7 +26,9 @@ The Windows installer (MSI) and the portable zip are built by
 `packaging/windows/package.ps1`. Each build of `main` is published as a pre-release. The files
 are not signed.
 
-For a local build and the tests, see the commands in [`AGENTS.md`](AGENTS.md).
+For a local build and the tests, see the commands in [`AGENTS.md`](AGENTS.md). For Windows Server
+RDS deployment (silent `ALLUSERS=1` MSI install, data/log paths, diagnostics switch), see
+[`docs/admin-rds-de.md`](docs/admin-rds-de.md).
 
 ## Licence
 

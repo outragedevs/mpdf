@@ -112,10 +112,10 @@ neither the MSI nor the portable zip needs the Visual C++ redistributable.
   `pdfcraft.exe` must be a GUI-subsystem program (no console window, #57) while `pdfcraft-cli.exe`
   stays a console program.
 - `pdfcraft.wxs` (WiX v5) is a dual-scope package (per-user by default into
-  `%LOCALAPPDATA%\Programs\ArtCraft\PdfCraft`, per-machine into `Program Files\ArtCraft\PdfCraft` (`Program Files (x86)` for the 32-bit build),
-  see `packaging/windows/INSTALLATION.md`) with a Start Menu shortcut, a
+  `%LOCALAPPDATA%\Programs\Merkel\mPDF`, per-machine with `ALLUSERS=1` into `Program Files\Merkel\mPDF` (`Program Files (x86)` for the 32-bit build),
+  see `packaging/windows/INSTALLATION.md` and `docs/admin-rds-de.md`) with a Start Menu shortcut, a
   desktop shortcut (on by default) and an App Paths entry. Both shortcuts are plain links to
-  `pdfcraft.exe`, not advertised MSI shortcuts (#107, #143). The MSI version is the numeric `X.Y.Z`
+  `mpdf.exe`, not advertised MSI shortcuts (#107, #143). The MSI version is the numeric `X.Y.Z`
   (MSI has no pre-release field), and same-version upgrades are allowed so release candidates replace
   each other. Icon ids end in `.ico` or `.exe` (Windows Installer requires it); packaging-lint checks
   this.
@@ -158,9 +158,9 @@ neither the MSI nor the portable zip needs the Visual C++ redistributable.
   smoke test checks that both all-users shortcuts point at the installed `pdfcraft.exe` and are
   removed on uninstall, and that `INSTALLDESKTOPSHORTCUT=0` skips the desktop one.
 - The portable zip holds both executables, the README, the licences, the OFL licence of each
-  embedded craft-fonts family, and `portable.txt`. That marker beside `pdfcraft.exe` keeps the
-  settings, logs, crash recovery and new digital IDs in `PdfCraftData\` next to the exe instead of
-  `%APPDATA%` and `%LOCALAPPDATA%` (`crates/ui-egui/src/platform/portable.rs`). The MSI carries the same
+  embedded craft-fonts family, and `portable.txt`. That marker beside `mpdf.exe` keeps the
+  settings, logs, crash recovery and new digital IDs in `mPDFData\` next to the exe instead of
+  `%APPDATA%\mPDF` and `%LOCALAPPDATA%\mPDF` (`crates/ui-egui/src/platform/portable.rs`). The MSI carries the same
   OFL notices; `-SkipBuild` requires `CRAFT_FONTS_DIR` so they can be staged, or
   `-BuiltWithoutCraftFonts` for binaries built without that input, and `test-msi.ps1` checks that
   the compiled MSI has OFL notice rows when expected (and none for a no-font build).
