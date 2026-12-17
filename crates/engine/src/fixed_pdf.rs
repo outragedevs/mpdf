@@ -411,16 +411,18 @@ fn estimate_flate_bytes(raw: &[u8], row_bytes: usize, height: usize) -> Option<u
     if raw.len() > MAX_FLATE_TRY_BYTES || row_bytes == 0 {
         return None;
     }
-    if height < 7 {
+    if height < 2 {
         return Some(raw.len());
     }
-    const STRIP_ROWS: usize = 6;
-    let max_sample_rows = (256 * 1024 / row_bytes).clamp(STRIP_ROWS, 36);
-    let max_strips = (max_sample_rows / STRIP_ROWS).max(1);
+    // Scale strip thickness down on very wide pages so the 256 KiB sample budget still spreads
+    // across at least 6 vertical positions instead of sampling only the top header rows.
+    let max_sample_rows = (256 * 1024 / row_bytes).clamp(4, 36);
+    let strip_rows = (max_sample_rows / 6).clamp(1, 6);
+    let max_strips = (max_sample_rows / strip_rows).max(1);
     let usable = height - 1;
-    let strips = max_strips.min((usable / STRIP_ROWS).max(1));
-    let span = usable.saturating_sub(STRIP_ROWS);
-    let total_cap = (strips * STRIP_ROWS).checked_mul(row_bytes)?;
+    let strips = max_strips.min((usable / strip_rows).max(1));
+    let span = usable.saturating_sub(strip_rows);
+    let total_cap = (strips * strip_rows).checked_mul(row_bytes)?;
     let mut all_strips = Vec::new();
     all_strips.try_reserve_exact(total_cap).ok()?;
     let mut per_strip: Vec<(usize, usize)> = Vec::with_capacity(strips);
@@ -428,7 +430,7 @@ fn estimate_flate_bytes(raw: &[u8], row_bytes: usize, height: usize) -> Option<u
     for s in 0..strips {
         let base_y = if strips == 1 { 1 } else { 1 + (s * span) / (strips - 1) };
         let start = all_strips.len();
-        for offset in 0..STRIP_ROWS {
+        for offset in 0..strip_rows {
             let y = base_y + offset;
             if y >= height || y <= last_y {
                 continue;
@@ -798,6 +800,73 @@ struct FilteredFixedSource {
 /// ordinary comments while keeping Fill & Sign entries, bounding peak RAM on shared RDS hosts.
 const MAX_FILTER_COPY_BYTES: usize = 512 << 20;
 
+struct PageAnnotsEntry {
+    page_ref: Option<pdfcraft_cos::ObjRef>,
+    annots: Option<Object>,
+}
+
+/// Walk `/Root /Pages`, visiting both indirect page references and direct page dictionaries in
+/// `/Kids` (matching `hayro`), without copying inherited `/Resources`. Returns each page's
+/// optional indirect reference and `/Annots` value.
+fn collect_page_annots(cos: &Document, max_pages: usize, is_cancelled: &(dyn Fn() -> bool + Sync)) -> Result<Vec<PageAnnotsEntry>, FixedPdfError> {
+    const MAX_TREE_DEPTH: usize = 64;
+    let Some(root) = cos.root() else {
+        return Err(FixedPdfError::HiddenCommentsFilterFailed);
+    };
+    let Some(pages_obj) = cos.get(root).as_dict().and_then(|d| d.get(b"Pages").cloned()) else {
+        return Err(FixedPdfError::HiddenCommentsFilterFailed);
+    };
+    let mut visited = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut stack: Vec<(Option<pdfcraft_cos::ObjRef>, Object, usize)> = vec![(pages_obj.as_ref(), pages_obj, 0)];
+    while let Some((obj_ref, obj, depth)) = stack.pop() {
+        if is_cancelled() {
+            return Err(FixedPdfError::Cancelled);
+        }
+        if depth > MAX_TREE_DEPTH {
+            return Err(FixedPdfError::HiddenCommentsFilterFailed);
+        }
+        if let Some(r) = obj_ref
+            && !visited.insert(r)
+        {
+            continue;
+        }
+        let resolved = cos.resolve(&obj);
+        let Some(dict) = resolved.as_dict() else {
+            continue;
+        };
+        let node_type = dict.get(b"Type").map(|t| cos.resolve(t));
+        match node_type.as_deref().and_then(Object::as_name) {
+            Some(b"Pages") => {
+                if let Some(kids) = dict.get(b"Kids").and_then(|k| cos.resolve(k).as_array().cloned()) {
+                    for kid in kids.into_iter().rev() {
+                        stack.push((kid.as_ref(), kid, depth + 1));
+                    }
+                }
+            }
+            Some(b"Page") => {
+                if out.len() >= max_pages {
+                    return Err(FixedPdfError::HiddenCommentsFilterFailed);
+                }
+                out.push(PageAnnotsEntry { page_ref: obj_ref, annots: dict.get(b"Annots").cloned() });
+            }
+            _ => {
+                if let Some(kids) = dict.get(b"Kids").and_then(|k| cos.resolve(k).as_array().cloned()) {
+                    for kid in kids.into_iter().rev() {
+                        stack.push((kid.as_ref(), kid, depth + 1));
+                    }
+                } else if dict.contains(b"MediaBox") || dict.contains(b"Contents") || dict.contains(b"Annots") {
+                    if out.len() >= max_pages {
+                        return Err(FixedPdfError::HiddenCommentsFilterFailed);
+                    }
+                    out.push(PageAnnotsEntry { page_ref: obj_ref, annots: dict.get(b"Annots").cloned() });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// When `hide_comments` is active in the view, keep Fill & Sign marks (`FreeTextTypeWriter`,
 /// `PCFillSign`, checkmarks, signatures) in the fixed PDF while omitting every other annotation
 /// that the renderer itself hides under `hide_comments: true` (matching `hayro-interpret`: only
@@ -825,27 +894,24 @@ fn keep_fill_sign_when_hiding_comments(
         if is_cancelled() {
             return Err(FixedPdfError::Cancelled);
         }
-        // Verify we can inspect every page the renderer will draw before deciding whether any
-        // Fill & Sign marks exist (so direct `/Kids` page dicts can neither silently omit Fill &
-        // Sign marks nor leak hidden comments).
-        let pages = pdfcraft_annot::page_refs(&cos).map_err(|_| FixedPdfError::HiddenCommentsFilterFailed)?;
+        // Walk all pages (including direct `/Kids` page dicts) in one bounded pass before
+        // deciding whether Fill & Sign marks exist.
+        let pages = collect_page_annots(&cos, expected_pages, is_cancelled)?;
         if pages.len() != expected_pages {
             return Err(FixedPdfError::HiddenCommentsFilterFailed);
         }
-        if !pdfcraft_annot::has_visible_fill_sign(&cos) {
-            return Ok(None);
-        }
-        let mut changed = false;
-        // Track already-filtered indirect `/Annots` arrays so pages sharing one indirect array
-        // stay shared instead of multiplying entries across every page.
+        const FLAG_HIDDEN: i64 = 1 << 1;
+        const FLAG_NO_VIEW: i64 = 1 << 5;
+        const MAX_SCANNED_ANNOT_ENTRIES: usize = 1_000_000;
         let mut seen_annots_refs = std::collections::HashSet::new();
-        let mut rewritten_entries: usize = 0;
-        const MAX_REWRITTEN_ANNOT_ENTRIES: usize = 1_000_000;
-        for page_ref in pages {
+        let mut scanned_entries: usize = 0;
+        let mut has_visible_fill_sign = false;
+        let mut updates: Vec<(Option<pdfcraft_cos::ObjRef>, Option<pdfcraft_cos::ObjRef>, Vec<Object>)> = Vec::new();
+        for PageAnnotsEntry { page_ref, annots: annots_opt } in pages {
             if is_cancelled() {
                 return Err(FixedPdfError::Cancelled);
             }
-            let Some(annots_entry) = cos.get(page_ref).as_dict().and_then(|d| d.get(b"Annots").cloned()) else {
+            let Some(annots_entry) = annots_opt else {
                 continue;
             };
             let indirect_ref = annots_entry.as_ref();
@@ -857,38 +923,43 @@ fn keep_fill_sign_when_hiding_comments(
             let Some(annots) = cos.resolve(&annots_entry).as_array().cloned() else {
                 continue;
             };
+            scanned_entries = scanned_entries.saturating_add(annots.len());
+            if scanned_entries > MAX_SCANNED_ANNOT_ENTRIES {
+                return Err(FixedPdfError::OutOfMemory);
+            }
             let before = annots.len();
-            let kept: Vec<Object> = annots
-                .into_iter()
-                .filter(|entry| {
-                    let resolved = cos.resolve(entry);
-                    let Some(d) = resolved.as_dict() else { return false };
-                    if pdfcraft_annot::is_fill_sign(&cos, d) {
-                        return true;
-                    }
-                    // Match `hayro-interpret`'s `hide_comments` rule: only Widget and Link
-                    // annotations remain drawn when comments are hidden.
-                    let subtype = d.get(b"Subtype").map(|s| cos.resolve(s));
-                    matches!(subtype.as_deref().and_then(Object::as_name), Some(b"Widget" | b"Link"))
-                })
-                .collect();
-            if kept.len() != before {
-                rewritten_entries = rewritten_entries.saturating_add(kept.len());
-                if rewritten_entries > MAX_REWRITTEN_ANNOT_ENTRIES {
-                    return Err(FixedPdfError::OutOfMemory);
+            let mut kept = Vec::with_capacity(before);
+            for entry in annots {
+                if is_cancelled() {
+                    return Err(FixedPdfError::Cancelled);
                 }
-                changed = true;
-                if let Some(r) = indirect_ref {
-                    cos.set(r, Object::Array(kept));
-                } else {
-                    cos.update_dict(page_ref, |d| {
-                        d.set(b"Annots".to_vec(), Object::Array(kept));
-                    })
-                    .map_err(|_| FixedPdfError::HiddenCommentsFilterFailed)?;
+                let resolved = cos.resolve(&entry);
+                let Some(d) = resolved.as_dict() else {
+                    continue;
+                };
+                if pdfcraft_annot::is_fill_sign(&cos, d) {
+                    let flags = d.get(b"F").and_then(|f| cos.resolve(f).as_int()).unwrap_or(0);
+                    if flags & (FLAG_HIDDEN | FLAG_NO_VIEW) == 0 {
+                        has_visible_fill_sign = true;
+                    }
+                    kept.push(entry);
+                    continue;
+                }
+                // Match `hayro-interpret`'s `hide_comments` rule: only Widget and Link
+                // annotations remain drawn when comments are hidden.
+                let subtype = d.get(b"Subtype").map(|s| cos.resolve(s));
+                if matches!(subtype.as_deref().and_then(Object::as_name), Some(b"Widget" | b"Link")) {
+                    kept.push(entry);
                 }
             }
+            if kept.len() != before {
+                updates.push((page_ref, indirect_ref, kept));
+            }
         }
-        if !changed {
+        if !has_visible_fill_sign {
+            return Ok(None);
+        }
+        if updates.is_empty() {
             return Ok(Some(FilteredFixedSource { bytes: bytes.clone(), layers: Arc::new(layers.to_vec()) }));
         }
         if is_cancelled() {
@@ -896,6 +967,19 @@ fn keep_fill_sign_when_hiding_comments(
         }
         if bytes.len() > MAX_FILTER_COPY_BYTES {
             return Err(FixedPdfError::OutOfMemory);
+        }
+        for (page_ref, indirect_ref, kept) in updates {
+            if let Some(r) = indirect_ref {
+                cos.set(r, Object::Array(kept));
+            } else if let Some(pr) = page_ref {
+                cos.update_dict(pr, |d| {
+                    d.set(b"Annots".to_vec(), Object::Array(kept));
+                })
+                .map_err(|_| FixedPdfError::HiddenCommentsFilterFailed)?;
+            } else {
+                // Direct page dict in `/Kids` with a direct `/Annots` array that holds removable comments.
+                return Err(FixedPdfError::HiddenCommentsFilterFailed);
+            }
         }
         let old_ocgs = if layers.is_empty() { Vec::new() } else { ocg_entries(&cos) };
         let filtered = Arc::new(write_incremental(&cos, &SaveOptions::default()).map_err(|_| FixedPdfError::HiddenCommentsFilterFailed)?);
@@ -1683,6 +1767,38 @@ mod tests {
         }
         let band_encoded = encode_page_image(bw as u32, bh as u32, single_band, 85, 300.0, &|| false).unwrap();
         assert!(matches!(band_encoded, PageImage::RgbFlateUp(_)), "mostly white page with one textured row must pick lossless Flate");
+
+        // Wide page (>7282 px RGB) with noisy top header rows and white body must still sample
+        // rows across the full height rather than only rows 1..6.
+        let (ww, wh) = (7500usize, 1500usize);
+        let mut wide = vec![255u8; ww * wh * 4];
+        let mut rng2: u32 = 0xCAFE_BABE;
+        for y in 0..4 {
+            for x in 0..ww {
+                rng2 = rng2.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let idx = (y * ww + x) * 4;
+                wide[idx] = (rng2 >> 24) as u8;
+                wide[idx + 1] = (rng2 >> 16) as u8;
+                wide[idx + 2] = (rng2 >> 8) as u8;
+            }
+        }
+        let wide_encoded = encode_page_image(ww as u32, wh as u32, wide, 88, 300.0, &|| false).unwrap();
+        assert!(matches!(wide_encoded, PageImage::RgbFlateUp(_)), "wide page with noisy top header only must still pick Flate");
+    }
+
+    #[test]
+    fn build_fixed_pdf_handles_direct_page_dict_in_kids_with_hide_comments() {
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Count 1 /Kids [<< /Type /Page /MediaBox [0 0 200 200] /Parent 2 0 R >>] >>".to_vec(),
+        ];
+        let pdf = build_raw_pdf(&objects, "1.4");
+        let mut s = Session::new();
+        let id = s.open("inline-page.pdf", None, Arc::new(pdf), None).unwrap();
+        let mut src = s.get(id).unwrap().export_source();
+        src.config.hide_comments = true;
+        let res = build_fixed_pdf(src, &FixedPdfOptions { dpi: 100.0, ..Default::default() }, None, |_, _| {}).unwrap();
+        assert_eq!(res.pages, 1);
     }
 
     #[test]
