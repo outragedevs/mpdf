@@ -397,10 +397,12 @@ fn encode_bilevel_flate(gray: &[u8], width: usize, height: usize) -> Result<Vec<
 /// Fast lossless Flate size estimate before allocating full-page PNG-Up / Flate buffers.
 ///
 /// Applies PNG-Up prediction to contiguous 3-row strips distributed across the page (up to ~256
-/// KiB of raw bytes total), Flate-compresses each strip (~1 ms), and scales to the full raster.
-/// When at least 4 strips are sampled, the single heaviest strip is dropped (trimmed mean) so a
-/// narrow textured band on a mostly white digital page cannot skew the estimate into rejecting
-/// lossless Flate, while scans with widespread noise still stay well above JPEG size.
+/// KiB of raw bytes total) and takes the smaller of:
+/// 1. Compressing all strips together (capturing cross-strip LZ77 repetition on repeating
+///    horizontal textures), and
+/// 2. Compressing each strip individually and dropping the single heaviest outlier strip when
+///    at least 4 strips are sampled (preventing one textured band on a white digital page from
+///    skewing the estimate).
 fn estimate_flate_bytes(raw: &[u8], row_bytes: usize, height: usize) -> Option<usize> {
     if raw.len() > MAX_FLATE_TRY_BYTES || row_bytes == 0 {
         return None;
@@ -414,14 +416,14 @@ fn estimate_flate_bytes(raw: &[u8], row_bytes: usize, height: usize) -> Option<u
     let usable = height - 1;
     let strips = max_strips.min((usable / STRIP_ROWS).max(1));
     let span = usable.saturating_sub(STRIP_ROWS);
-    let strip_cap = STRIP_ROWS.checked_mul(row_bytes)?;
-    let mut strip_buf = Vec::new();
-    strip_buf.try_reserve_exact(strip_cap).ok()?;
+    let total_cap = (strips * STRIP_ROWS).checked_mul(row_bytes)?;
+    let mut all_strips = Vec::new();
+    all_strips.try_reserve_exact(total_cap).ok()?;
     let mut per_strip: Vec<(usize, usize)> = Vec::with_capacity(strips);
     let mut last_y = 0usize;
     for s in 0..strips {
         let base_y = if strips == 1 { 1 } else { 1 + (s * span) / (strips - 1) };
-        strip_buf.clear();
+        let start = all_strips.len();
         for offset in 0..STRIP_ROWS {
             let y = base_y + offset;
             if y >= height || y <= last_y {
@@ -431,27 +433,30 @@ fn estimate_flate_bytes(raw: &[u8], row_bytes: usize, height: usize) -> Option<u
             let Some(cur) = raw.get(y * row_bytes..(y + 1) * row_bytes) else { break };
             let Some(up) = raw.get((y - 1) * row_bytes..y * row_bytes) else { break };
             for (&a, &b) in cur.iter().zip(up.iter()) {
-                strip_buf.push(a.wrapping_sub(b));
+                all_strips.push(a.wrapping_sub(b));
             }
         }
-        if !strip_buf.is_empty() {
-            let compressed = Stream::flate(Dict::new(), &strip_buf);
-            per_strip.push((compressed.raw.len(), strip_buf.len()));
+        if let Some(strip_slice) = all_strips.get(start..)
+            && !strip_slice.is_empty()
+        {
+            let compressed = Stream::flate(Dict::new(), strip_slice);
+            per_strip.push((compressed.raw.len(), strip_slice.len()));
         }
     }
-    if per_strip.is_empty() {
+    if all_strips.is_empty() || per_strip.is_empty() {
         return None;
     }
+    let raw_len = u128::try_from(raw.len()).ok()?;
+    let combined_comp = u128::try_from(Stream::flate(Dict::new(), &all_strips).raw.len()).ok()?;
+    let combined_est = combined_comp.checked_mul(raw_len)? / u128::try_from(all_strips.len()).ok()?;
+
     if per_strip.len() >= 4 {
         per_strip.sort_unstable_by_key(|&(comp, _)| comp);
         per_strip.pop();
     }
-    let total_comp: u128 = per_strip.iter().map(|&(c, _)| u128::try_from(c).unwrap_or(0)).sum();
-    let total_raw: u128 = per_strip.iter().map(|&(_, r)| u128::try_from(r).unwrap_or(0)).sum();
-    if total_raw == 0 {
-        return None;
-    }
-    let est = total_comp.checked_mul(u128::try_from(raw.len()).ok()?)? / total_raw;
+    let trimmed_comp: u128 = per_strip.iter().map(|&(c, _)| u128::try_from(c).unwrap_or(0)).sum();
+    let trimmed_raw: u128 = per_strip.iter().map(|&(_, r)| u128::try_from(r).unwrap_or(0)).sum();
+    let est = trimmed_comp.checked_mul(raw_len)?.checked_div(trimmed_raw).map_or(combined_est, |trimmed_est| combined_est.min(trimmed_est));
     usize::try_from(est).ok()
 }
 
@@ -802,15 +807,17 @@ fn keep_fill_sign_when_hiding_comments(
         if !pdfcraft_annot::has_visible_fill_sign(&cos) {
             return Ok(None);
         }
-        let pages = pdfcraft_model::pages(&cos);
+        let pages =
+            pdfcraft_annot::page_refs(&cos).map_err(|e| FixedPdfError::Pdf(format!("could not read pages while filtering hidden comments: {e}")))?;
         if pages.len() != expected_pages {
             return Err(FixedPdfError::Pdf(
                 "could not filter hidden comments on every page while preserving Fill & Sign entries; show comments before exporting".into(),
             ));
         }
         let mut changed = false;
-        for page in pages {
-            let Some(annots) = page.dict.get(b"Annots").and_then(|a| cos.resolve(a).as_array().cloned()) else {
+        for page_ref in pages {
+            let annots = cos.get(page_ref).as_dict().and_then(|d| d.get(b"Annots")).and_then(|a| cos.resolve(a).as_array().cloned());
+            let Some(annots) = annots else {
                 continue;
             };
             let before = annots.len();
@@ -830,7 +837,7 @@ fn keep_fill_sign_when_hiding_comments(
                 .collect();
             if kept.len() != before {
                 changed = true;
-                cos.update_dict(page.obj, |d| {
+                cos.update_dict(page_ref, |d| {
                     d.set(b"Annots".to_vec(), Object::Array(kept));
                 })
                 .map_err(|e| FixedPdfError::Pdf(format!("could not filter hidden comments: {e}")))?;
