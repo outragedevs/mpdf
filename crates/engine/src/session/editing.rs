@@ -481,8 +481,10 @@ impl Session {
             }
             return Err(e);
         }
-        if let Some(ed) = doc.editor.as_mut() {
-            ed.trim_history_to_budget(MAX_UNDO_EXTRA_BYTES);
+        if let Some(ed) = doc.editor.as_mut()
+            && ed.trim_history_to_budget(MAX_UNDO_EXTRA_BYTES)
+        {
+            doc.edit_notices.push(EditNotice::HistoryTrimmed);
         }
         doc.dirty = true;
         if let Ok(mut runtime) = doc.js_runtime.lock() {
@@ -530,8 +532,10 @@ impl Session {
         {
             sync_script_history(doc, previous, &editor.cos);
         }
-        if let Some(ed) = doc.editor.as_mut() {
-            ed.trim_history_to_budget(MAX_UNDO_EXTRA_BYTES);
+        if let Some(ed) = doc.editor.as_mut()
+            && ed.trim_history_to_budget(MAX_UNDO_EXTRA_BYTES)
+        {
+            doc.edit_notices.push(EditNotice::HistoryTrimmed);
         }
         // The change whose exit ran is undone (or redone without its scripts): skip no exit.
         doc.xfa_exited.clear();
@@ -577,8 +581,10 @@ impl Session {
         {
             sync_script_history(doc, previous, &editor.cos);
         }
-        if let Some(ed) = doc.editor.as_mut() {
-            ed.trim_history_to_budget(MAX_UNDO_EXTRA_BYTES);
+        if let Some(ed) = doc.editor.as_mut()
+            && ed.trim_history_to_budget(MAX_UNDO_EXTRA_BYTES)
+        {
+            doc.edit_notices.push(EditNotice::HistoryTrimmed);
         }
         // The change whose exit ran is undone (or redone without its scripts): skip no exit.
         doc.xfa_exited.clear();
