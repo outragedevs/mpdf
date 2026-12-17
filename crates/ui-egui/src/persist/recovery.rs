@@ -1505,13 +1505,20 @@ impl PdfCraftApp {
         if let Some(old) = &self.recovery {
             old.release_prompt_lock();
         }
+        self.recovery_scan_pending = false;
+        self.last_recovery_scan_poll = None;
         store.claim();
-        if offer_existing && store.try_claim_prompt_lock() {
-            self.recoverable = store.list();
-            if !self.recoverable.is_empty() {
-                self.dialog = Some(crate::Dialog::Recovery);
+        if offer_existing {
+            if store.try_claim_prompt_lock() {
+                self.recoverable = store.list();
+                if !self.recoverable.is_empty() {
+                    self.dialog = Some(crate::Dialog::Recovery);
+                } else {
+                    store.release_prompt_lock();
+                }
             } else {
-                store.release_prompt_lock();
+                self.recoverable.clear();
+                self.recovery_scan_pending = true;
             }
         } else {
             self.recoverable.clear();
@@ -1520,8 +1527,37 @@ impl PdfCraftApp {
     }
 
     /// Release the folder-wide `.recovery-prompt.lock` once `Dialog::Recovery` is closed and no
-    /// recovery opens or recovery password prompts remain in flight.
+    /// recovery opens or recovery password prompts remain in flight, and retry a deferred recovery
+    /// scan once another window's prompt lock is released.
     pub(crate) fn sync_recovery_prompt_lock(&mut self) {
+        if self.recovery_scan_pending
+            && self.dialog.is_none()
+            && let Some(store) = self.recovery.clone()
+        {
+            const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+            let now = std::time::Instant::now();
+            let due = self.run_inline
+                || self.ctx.is_none()
+                || self.last_recovery_scan_poll.is_none_or(|t| now.saturating_duration_since(t) >= RETRY_INTERVAL);
+            if due {
+                self.last_recovery_scan_poll = Some(now);
+                if store.try_claim_prompt_lock() {
+                    self.recovery_scan_pending = false;
+                    self.recoverable = store.list();
+                    if !self.recoverable.is_empty() {
+                        self.dialog = Some(crate::Dialog::Recovery);
+                        return;
+                    }
+                    store.release_prompt_lock();
+                } else if let Some(ctx) = self.ctx.as_ref() {
+                    ctx.request_repaint_after(RETRY_INTERVAL);
+                }
+            } else if let Some(ctx) = self.ctx.as_ref()
+                && let Some(last) = self.last_recovery_scan_poll
+            {
+                ctx.request_repaint_after(RETRY_INTERVAL.saturating_sub(now.saturating_duration_since(last)));
+            }
+        }
         if let Some(store) = &self.recovery
             && !matches!(self.dialog, Some(crate::Dialog::Recovery))
             && !self.pending_opens.iter().any(|p| p.recovered.is_some())
@@ -1744,6 +1780,9 @@ impl PdfCraftApp {
     /// Keeps `recovered_paths` intact so a sidecar-suggested path still requires Save As (#3923).
     pub(crate) fn renew_recovery(&mut self, doc: pdfcraft_engine::DocId) {
         self.cancel_pending_handoffs_for_doc(doc);
+        // Ensure any earlier non-blocking handoff cancellation / removal queued by
+        // `forget_recovery_on_clean` has synced to disk before replacing the snapshot.
+        self.flush_autosave();
         self.drop_recovery_snapshot(doc);
         self.autosave_now();
     }
@@ -2012,12 +2051,16 @@ fn migrate_legacy_recovery_files(legacy: &Path, target: &Path, prepare_target: i
         let Some(data_name) = data_src.file_name().and_then(std::ffi::OsStr::to_str) else { continue };
         let data_dst = target.join(data_name);
         let sidecar_dst = target.join(format!("{stem}.{sidecar_ext}"));
-        if data_dst.exists() || (migrate_sidecar && sidecar_dst.exists()) {
+        if data_dst.exists() {
             continue;
         }
+        // Publish sidecar metadata FIRST and the data file SECOND so an interrupted migration never
+        // leaves a visible data file without its metadata; if a previous run died after publishing
+        // `sidecar_dst` but before `data_dst`, reuse `sidecar_dst` and finish publishing `data_dst`.
+        let need_sidecar_publish = migrate_sidecar && !sidecar_dst.exists();
         seq = seq.saturating_add(1);
         let Ok(data_tmp) = stage_migrated_file(&data_src, target, data_name, seq) else { continue };
-        let sidecar_tmp = if migrate_sidecar {
+        let sidecar_tmp = if need_sidecar_publish {
             seq = seq.saturating_add(1);
             let sidecar_name = format!("{stem}.{sidecar_ext}");
             match stage_migrated_file(&sidecar_src, target, &sidecar_name, seq) {
@@ -2030,18 +2073,18 @@ fn migrate_legacy_recovery_files(legacy: &Path, target: &Path, prepare_target: i
         } else {
             None
         };
-        if std::fs::rename(&data_tmp, &data_dst).is_err() {
-            let _ = std::fs::remove_file(&data_tmp);
-            if let Some(tmp) = sidecar_tmp {
-                let _ = std::fs::remove_file(&tmp);
-            }
-            continue;
-        }
         if let Some(tmp) = sidecar_tmp
             && std::fs::rename(&tmp, &sidecar_dst).is_err()
         {
             let _ = std::fs::remove_file(&tmp);
-            let _ = std::fs::remove_file(&data_dst);
+            let _ = std::fs::remove_file(&data_tmp);
+            continue;
+        }
+        if std::fs::rename(&data_tmp, &data_dst).is_err() {
+            let _ = std::fs::remove_file(&data_tmp);
+            if need_sidecar_publish {
+                let _ = std::fs::remove_file(&sidecar_dst);
+            }
             continue;
         }
         if migrate_sidecar {
@@ -3174,17 +3217,25 @@ mod async_autosave_tests {
         assert_eq!(win_a.dialog, Some(crate::Dialog::Recovery));
         assert_eq!(win_a.recoverable.len(), 1);
 
-        // Window B starts while Window A's Recovery dialog is still unanswered: must NOT duplicate.
+        // Window B starts while Window A's Recovery dialog is still unanswered: must NOT duplicate,
+        // and records a deferred scan so it still discovers new leftovers once Window A finishes.
         let store_b = RecoveryStore::new(dir.path());
         let mut win_b = crate::PdfCraftApp::new();
         win_b.enable_recovery(store_b.clone());
         assert_eq!(win_b.dialog, None, "concurrent window must not duplicate active Recovery dialog");
         assert!(win_b.recoverable.is_empty());
+        assert!(win_b.recovery_scan_pending, "deferred recovery scan queued while prompt lock is busy");
 
         // Window A recovers Doc 1 -> sidecar adopted and prompt lock released.
         let key1 = win_a.recoverable[0].key.clone();
         win_a.recover(&[key1]);
         assert_eq!(win_a.dialog, None);
+
+        // Window B retries its deferred scan now that the prompt lock is free: Window A's live doc
+        // is hidden, so no duplicate dialog opens and the deferred flag clears.
+        win_b.sync_recovery_prompt_lock();
+        assert_eq!(win_b.dialog, None);
+        assert!(!win_b.recovery_scan_pending);
 
         // Later, Window B edits Doc 2 and crashes while Window A is still alive.
         win_b.open_bytes("second.pdf", Some("/tmp/second.pdf".into()), pdf.to_vec()).unwrap();

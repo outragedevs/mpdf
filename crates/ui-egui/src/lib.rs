@@ -839,6 +839,11 @@ pub struct PdfCraftApp {
     autosave_writer: recovery::AutosaveWriter,
     /// Where autosaves go (`None`: autosave off, e.g. in tests).
     pub recovery: Option<RecoveryStore>,
+    /// Deferred recovery scan when another window held `.recovery-prompt.lock` during startup,
+    /// retried once that lock is released so a concurrently restarted window never misses its
+    /// snapshots.
+    recovery_scan_pending: bool,
+    last_recovery_scan_poll: Option<std::time::Instant>,
     /// Entries left by a previous session, offered in the Recovery dialog.
     pub recoverable: Vec<RecoveryMeta>,
     recovery_keys: std::collections::HashMap<DocId, String>,

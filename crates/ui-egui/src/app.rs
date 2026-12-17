@@ -311,6 +311,8 @@ impl PdfCraftApp {
             page_title: String::new(),
             autosave_writer: Default::default(),
             recovery: None,
+            recovery_scan_pending: false,
+            last_recovery_scan_poll: None,
             recoverable: Vec::new(),
             recovery_keys: Default::default(),
             orphaned_handoff_keys: Default::default(),

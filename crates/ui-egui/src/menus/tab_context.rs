@@ -615,17 +615,30 @@ impl crate::PdfCraftApp {
 
     /// Cancel unlaunched handoff staging workers and remove plain-path confirmation markers when
     /// this window exits. Launched, unconfirmed `--handoff` bundles (and their markers) are kept
-    /// intact so the already-spawned child window can finish opening them—or Recovery can offer
-    /// them if the child fails—instead of dropping edits when the parent quits early.
+    /// intact only while they still match the document's current unsaved state so an already-spawned
+    /// child window can finish opening them—or Recovery can offer them if the child fails—instead
+    /// of dropping edits when the parent quits early; bundles made stale by later edits or saves
+    /// are cancelled and removed.
     pub(crate) fn cleanup_pending_window_moves(&mut self) {
         for stage in self.pending_handoff_stages.drain(..) {
             stage.cancelled.store(true, std::sync::atomic::Ordering::Release);
         }
         for pending in self.pending_window_moves.drain(..) {
-            if pending.confirmed.is_none()
-                && pending.handoff_name.is_none()
-                && let Some(ack) = &pending.ack_name
-            {
+            if pending.confirmed.is_some() {
+                continue;
+            }
+            if let Some(handoff) = &pending.handoff_name {
+                let still_current = self
+                    .session
+                    .get(pending.doc_id)
+                    .is_some_and(|d| d.edit_generation() == pending.expected_generation && (d.dirty || d.path.is_none()));
+                if !still_current {
+                    if let Some(ack) = &pending.ack_name {
+                        pending.store.cancel_open_ack(ack);
+                    }
+                    pending.store.remove_handoff(handoff);
+                }
+            } else if let Some(ack) = &pending.ack_name {
                 pending.store.remove_open_ack(ack);
             }
         }
