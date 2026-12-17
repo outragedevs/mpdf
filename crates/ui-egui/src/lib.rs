@@ -635,6 +635,12 @@ pub struct PdfCraftApp {
     pub settings_promoter: Option<SettingsPromoter>,
     /// Last time this read-only window checked whether `settings.lock` became free.
     last_settings_probe: Option<std::time::Instant>,
+    /// In-flight background probe for `settings.lock` so secondary windows never stall the UI
+    /// thread on redirected network AppData folders.
+    pending_settings_probe: Option<std::sync::mpsc::Receiver<Option<PromotedSettings>>>,
+    /// Settings ownership already acquired by a background probe while a modal or signing draft
+    /// temporarily deferred applying `restore`.
+    deferred_promoted_settings: Option<PromotedSettings>,
     /// Last document opened earlier in this startup's CLI file list, used as fallback target for
     /// view options (`--page`, `--zoom`, …) when the final CLI file fails to open.
     pub launch_fallback_doc: Option<DocId>,

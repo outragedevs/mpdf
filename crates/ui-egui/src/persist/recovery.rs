@@ -79,6 +79,9 @@ pub struct RecoveryStore {
     /// one instance). Unset until [`claim`](Self::claim); `Some(None)` when claiming failed
     /// (the folder can't be written, or the platform has no file locks).
     lock: Arc<OnceLock<Option<InstanceLock>>>,
+    /// Whether this store has already checked/tightened its folder ACL on Windows.
+    #[cfg(windows)]
+    acl_checked: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// An open, exclusively locked `instance-<pid>-<n>.lock` in the folder, released and removed
@@ -118,14 +121,19 @@ static CLAIMS: AtomicU64 = AtomicU64::new(0);
 
 impl RecoveryStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into(), lock: Arc::default() }
+        Self {
+            dir: dir.into(),
+            lock: Arc::default(),
+            #[cfg(windows)]
+            acl_checked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
     }
 
-    /// Create the folder if it is missing. On Unix only the owner may open it: snapshots are
-    /// unsaved copies of open documents, and with the default mode other accounts on the
-    /// machine could read them. A folder an earlier version made is tightened too. A volume
-    /// that can't change modes (FAT, some network shares) works as before, with one warning in
-    /// the log.
+    /// Create the folder if it is missing. On Unix and Windows only the owner (and SYSTEM on
+    /// Windows) may open it: snapshots are unsaved copies of open documents, and in a shared
+    /// portable folder other accounts on the machine could otherwise read them. A folder an
+    /// earlier version made is tightened too. A volume that can't change modes or ACLs (FAT,
+    /// some network shares) works as before, with one warning in the log.
     fn create_dir(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         #[cfg(unix)]
@@ -135,6 +143,17 @@ impl RecoveryStore {
             if open_to_others && let Err(e) = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700)) {
                 static WARNED: std::sync::Once = std::sync::Once::new();
                 WARNED.call_once(|| log::warn!("recovery folder {} can't be made owner-only: {e}", self.dir.display()));
+            }
+        }
+        #[cfg(windows)]
+        {
+            if !self.acl_checked.swap(true, Ordering::AcqRel) {
+                let restricted = pdfcraft_platform::owner_only::current_user_sid()
+                    .and_then(|me| pdfcraft_platform::owner_only::restrict_dir_to_owner(&self.dir, &me));
+                if let Err(e) = restricted {
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| log::warn!("recovery folder {} can't be made owner-only: {e}", self.dir.display()));
+                }
             }
         }
         Ok(())
@@ -165,6 +184,54 @@ impl RecoveryStore {
                 }
             }
         });
+        self.sweep_stale();
+    }
+
+    /// Remove stale leftovers left behind by killed processes or RDS logoffs:
+    /// - `open-ack-*.txt` markers older than 1 hour,
+    /// - dead `instance-*.lock` files whose exclusive lock is no longer held,
+    /// - atomic-save staging temp files (`.*.pdfcraft-*.tmp` / `.*.pdfcraft-tmp`) older than 1 hour.
+    pub fn sweep_stale(&self) {
+        self.sweep_stale_older_than(std::time::Duration::from_secs(3600));
+    }
+
+    fn sweep_stale_older_than(&self, max_age: std::time::Duration) {
+        let Ok(dir) = std::fs::read_dir(&self.dir) else { return };
+        let now = std::time::SystemTime::now();
+        let own_name = self.own_lock().map(|l| l.name.as_str());
+        for entry in dir.flatten() {
+            let path = entry.path();
+            if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) else { continue };
+            if name.starts_with("instance-") && name.ends_with(".lock") {
+                if own_name == Some(name) {
+                    continue;
+                }
+                if let Ok(file) = File::options().read(true).write(true).open(&path)
+                    && file.try_lock().is_ok()
+                {
+                    let _ = file.unlock();
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                }
+                continue;
+            }
+            let is_open_ack = Self::is_open_ack_name(name);
+            let is_staging_tmp =
+                name.starts_with('.') && (name.ends_with(".pdfcraft-tmp") || (name.contains(".pdfcraft-") && name.ends_with(".tmp")));
+            if (is_open_ack || is_staging_tmp)
+                && entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|mtime| now.duration_since(mtime).ok())
+                    .is_some_and(|age| age >= max_age)
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
     }
 
     /// Let the folder go while this instance still runs, keeping every snapshot: a second
@@ -339,6 +406,22 @@ impl RecoveryStore {
         out
     }
 
+    /// Always rewrite `meta`'s sidecar atomically (for instance when this instance adopts a
+    /// crashed session's snapshot so newly opened windows see our live lock and don't offer the
+    /// same document again). The PDF is untouched.
+    pub fn adopt_meta(&self, meta: &RecoveryMeta) {
+        if Self::is_handoff_name(&meta.key) {
+            return;
+        }
+        let path = self.dir.join(format!("{}.json", meta.key));
+        let written = serde_json::to_vec_pretty(meta)
+            .map_err(std::io::Error::other)
+            .and_then(|json| crate::editing::write_atomically(&path.to_string_lossy(), &json));
+        if let Err(e) = written {
+            log::warn!("couldn't update recovery metadata {}: {e}", path.display());
+        }
+    }
+
     /// Rewrite `meta`'s sidecar when it is missing, unreadable or names another key (a snapshot
     /// recovered without metadata), so damaged metadata doesn't stay behind. The PDF is untouched.
     pub fn repair_meta(&self, meta: &RecoveryMeta) {
@@ -350,12 +433,7 @@ impl RecoveryStore {
         if readable {
             return;
         }
-        let written = serde_json::to_vec_pretty(meta)
-            .map_err(std::io::Error::other)
-            .and_then(|json| crate::editing::write_atomically(&path.to_string_lossy(), &json));
-        if let Err(e) = written {
-            log::warn!("couldn't replace recovery metadata {}: {e}", path.display());
-        }
+        self.adopt_meta(meta);
     }
 
     ///
@@ -1262,11 +1340,22 @@ fn autosave_worker(shared: Arc<WriterShared>) {
 impl PdfCraftApp {
     /// Turn on autosave into `store`, and look for documents a previous session left behind.
     pub fn enable_recovery(&mut self, store: RecoveryStore) {
+        self.enable_recovery_with_prompt(store, true);
+    }
+
+    /// Turn on autosave into `store`; when `offer_existing` is `false` (used by secondary
+    /// `--new-window` / `--handoff` children), claims this instance's lock and sweeps stale files
+    /// without raising a duplicate Recovery dialog on top of the transferred document.
+    pub fn enable_recovery_with_prompt(&mut self, store: RecoveryStore, offer_existing: bool) {
         self.flush_autosave();
         store.claim();
-        self.recoverable = store.list();
-        if !self.recoverable.is_empty() {
-            self.dialog = Some(crate::Dialog::Recovery);
+        if offer_existing {
+            self.recoverable = store.list();
+            if !self.recoverable.is_empty() {
+                self.dialog = Some(crate::Dialog::Recovery);
+            }
+        } else {
+            self.recoverable.clear();
         }
         self.recovery = Some(store);
     }
@@ -1562,10 +1651,12 @@ impl PdfCraftApp {
             return;
         }
         self.recovery_keys.insert(id, meta.key.clone());
-        // A snapshot recovered without readable metadata gets a fresh sidecar now, so the
-        // damaged one doesn't linger until the next autosave (or forever, if none comes).
+        // Always rewrite the sidecar naming *this* live instance so newly opened windows see our
+        // live lock and never re-offer the already-recovered snapshot, and so any damaged metadata
+        // is repaired immediately.
         if let Some(store) = &self.recovery {
             let mut meta = meta.clone();
+            meta.instance = store.instance();
             if let Some(doc) = self.session.get(id) {
                 meta.encrypted = doc.info.encrypted;
                 meta.xfa_initialized = doc.info.xfa.is_some();
@@ -1574,7 +1665,7 @@ impl PdfCraftApp {
             }
             meta.placed_signature = self.placed_signatures.contains(&id);
             meta.redactions = self.redactions.get(&id).copied().unwrap_or_default();
-            store.repair_meta(&meta);
+            store.adopt_meta(&meta);
         }
     }
 
@@ -2461,5 +2552,83 @@ mod async_autosave_tests {
         assert_eq!(next.read(&crashed).unwrap(), payload);
         next.clear();
         assert!(!next.has_handoff(&crashed), "Discard all / clear sweeps orphaned handoff bundles");
+    }
+
+    #[test]
+    fn recovered_document_is_adopted_by_live_instance_and_not_offered_again() {
+        let dir = TestDir::new();
+        let pdf = include_bytes!("../../tests/data/form.pdf");
+
+        // Simulate a crashed first instance leaving an autosave snapshot behind.
+        let crashed_store = RecoveryStore::new(dir.path());
+        let mut crashed = crate::PdfCraftApp::new();
+        crashed.enable_recovery(crashed_store.clone());
+        crashed.open_bytes("Bescheid.pdf", Some("/tmp/Bescheid.pdf".into()), pdf.to_vec()).unwrap();
+        let id = crashed.views[0].id;
+        crashed.session.apply(id, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
+        crashed.autosave_now();
+        crashed_store.release();
+        drop(crashed);
+
+        // Window A starts and recovers the snapshot; its sidecar must now name Window A's live lock.
+        let store_a = RecoveryStore::new(dir.path());
+        let mut win_a = crate::PdfCraftApp::new();
+        win_a.enable_recovery(store_a.clone());
+        assert_eq!(win_a.recoverable.len(), 1);
+        let key = win_a.recoverable[0].key.clone();
+        win_a.recover(&[key]);
+        assert_eq!(win_a.views.len(), 1);
+
+        // Window B opens while Window A is still alive: the recovered snapshot must NOT be offered again.
+        let store_b = RecoveryStore::new(dir.path());
+        store_b.claim();
+        assert!(store_b.list().is_empty(), "already-recovered snapshot must be hidden from new windows");
+    }
+
+    #[test]
+    fn undoing_back_to_clean_drops_stale_autosave_snapshot() {
+        let dir = TestDir::new();
+        let pdf = include_bytes!("../../tests/data/form.pdf");
+
+        let store = RecoveryStore::new(dir.path());
+        let mut app = crate::PdfCraftApp::new();
+        app.enable_recovery(store.clone());
+        app.open_bytes("clean.pdf", Some("/tmp/clean.pdf".into()), pdf.to_vec()).unwrap();
+        let id = app.views[0].id;
+        app.session.apply(id, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
+        app.autosave_now();
+        assert!(app.recovery_keys.contains_key(&id), "snapshot exists while dirty");
+
+        // Undo returns the document to clean: the stale autosave snapshot must be removed at once.
+        app.undo();
+        assert!(!app.session.get(id).unwrap().dirty);
+        assert!(!app.recovery_keys.contains_key(&id), "snapshot key cleared on clean undo");
+        store.release();
+        drop(app);
+
+        let next = RecoveryStore::new(dir.path());
+        next.claim();
+        assert!(next.list().is_empty(), "undone changes must not be offered after a subsequent crash");
+    }
+
+    #[test]
+    fn sweep_stale_removes_old_open_acks_staging_temps_and_dead_locks() {
+        let dir = TestDir::new();
+        let store = RecoveryStore::new(dir.path());
+        store.claim();
+
+        let ack = store.create_open_ack().unwrap();
+        let dead_lock = dir.path().join("instance-999999-0.lock");
+        std::fs::write(&dead_lock, b"").unwrap();
+        let staging_tmp = dir.path().join(".1.json.pdfcraft-0000000000000001.tmp");
+        std::fs::write(&staging_tmp, b"partial").unwrap();
+
+        // Sweep with zero max_age removes the ack, staging temp, and dead lock while keeping our own lock.
+        store.sweep_stale_older_than(std::time::Duration::ZERO);
+        assert!(!dir.path().join(&ack).exists(), "stale open-ack swept");
+        assert!(!dead_lock.exists(), "dead instance lock swept");
+        assert!(!staging_tmp.exists(), "stale staging temp swept");
+        let own = store.instance().unwrap();
+        assert!(dir.path().join(own).exists(), "live instance lock kept");
     }
 }

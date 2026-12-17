@@ -150,6 +150,8 @@ impl PdfCraftApp {
             settings_writer: None,
             settings_promoter: None,
             last_settings_probe: None,
+            pending_settings_probe: None,
+            deferred_promoted_settings: None,
             launch_fallback_doc: None,
             launch_fallback_pending: false,
             javascript_override: None,

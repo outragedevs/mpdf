@@ -113,11 +113,50 @@ fn try_claim_settings_owner(dir: &std::path::Path) -> std::io::Result<Option<Set
     }
 }
 
+/// Remove stale atomic-save staging temp files (> 1 h old) left behind in `dir` after a crash or
+/// forced RDS logoff. Only called once this process owns `settings.lock`.
+fn sweep_stale_settings_temps(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let now = std::time::SystemTime::now();
+    let max_age = std::time::Duration::from_secs(3600);
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) else { continue };
+        let is_staging = name.starts_with('.') && (name.ends_with(".pdfcraft-tmp") || (name.contains(".pdfcraft-") && name.ends_with(".tmp")));
+        if is_staging
+            && entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .is_some_and(|age| age >= max_age)
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 /// The preferences folder (`app.ron`, docs/development.md). In portable mode
-/// it is `mPDFData` beside the executable (#157); otherwise eframe's mPDF folder. Logs and
-/// recovery stay in the data folder.
+/// it is `mPDFData` beside the executable (#157); otherwise eframe's mPDF folder.
 fn settings_dir() -> Option<std::path::PathBuf> {
     pdfcraft_ui_egui::portable::data_dir().map(std::path::Path::to_path_buf).or_else(|| eframe::storage_dir("mPDF"))
+}
+
+/// The ordinary log folder (`mpdf.log`). In portable mode it lives in `mPDFData\logs`; on Windows
+/// installed copies use `%LOCALAPPDATA%\mPDF\logs` so up to 3 × 16 MiB logs never roam across RDS
+/// profiles in `%APPDATA%`.
+fn log_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = pdfcraft_ui_egui::portable::data_dir() {
+        return Some(dir.join("logs"));
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return Some(std::path::PathBuf::from(local).join("mPDF").join("logs"));
+    }
+    eframe::storage_dir("mPDF").map(|d| d.join("logs"))
 }
 
 /// Some launchers hand the app URIs rather than paths. Decode a local `file://` argument (`file:///path` or `file://localhost/path`) to a plain path here so the rest
@@ -220,11 +259,11 @@ fn main() -> eframe::Result {
         return print_and_exit(USAGE);
     }
     startup.files = rejoin_split_paths(startup.files, |p| std::path::Path::new(p).is_file());
-    // The log file stays in the data folder; opened after `--version` / `--help` (so those leave
-    // no file behind) and before argument validation so GUI-subsystem Windows launches without
-    // stderr still record why they exited.
-    let logs =
-        pdfcraft_ui_egui::portable::data_dir().map(std::path::Path::to_path_buf).or_else(|| eframe::storage_dir("mPDF")).map(|d| d.join("logs"));
+    // The log file stays in the local log folder (`%LOCALAPPDATA%\mPDF\logs` on Windows so logs
+    // never roam across RDS profiles); opened after `--version` / `--help` (so those leave no file
+    // behind) and before argument validation so GUI-subsystem Windows launches without stderr
+    // still record why they exited.
+    let logs = log_dir();
     if let (Some(logger), Some(dir)) = (logger, &logs) {
         match logger.attach_dir(dir) {
             Ok(path) => {
@@ -281,7 +320,10 @@ fn main() -> eframe::Result {
     let mut read_only_settings = false;
     let mut settings_lock_error = None;
     let settings_owner = std::sync::Arc::new(std::sync::Mutex::new(settings_dir().and_then(|dir| match try_claim_settings_owner(&dir) {
-        Ok(Some(owner)) => Some(owner),
+        Ok(Some(owner)) => {
+            sweep_stale_settings_temps(&dir);
+            Some(owner)
+        }
         Ok(None) => {
             read_only_settings = true;
             None
@@ -1263,13 +1305,15 @@ fn app_creator<'a>(
             let client = app.attach_control(&cc.egui_ctx);
             open_control_channel(file, pdfcraft_ui_egui::control::serve(client))?;
         }
-        // Autosave unsaved changes; offer to recover documents a crashed session left behind.
+        // Autosave unsaved changes; offer to recover documents a crashed session left behind
+        // in primary launches (secondary `--new-window` / `--handoff` windows claim their own
+        // lock and sweep stale files without raising a duplicate Recovery dialog).
         if let Some(dir) = pdfcraft_ui_egui::RecoveryStore::default_dir() {
             let store = pdfcraft_ui_egui::RecoveryStore::new(dir);
             if let Some(ack) = open_ack {
                 app.set_open_ack(store.clone(), ack);
             }
-            app.enable_recovery(store);
+            app.enable_recovery_with_prompt(store, !(secondary_window || handoff.is_some()));
         }
         if let Some(state) = &cc.wgpu_render_state {
             let adapter = state.adapter.get_info();

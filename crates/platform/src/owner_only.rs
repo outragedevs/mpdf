@@ -222,6 +222,20 @@ pub fn create_private_dir(dir: &std::path::Path, me: &str) -> std::io::Result<()
     restricted
 }
 
+/// Tighten an existing folder `dir` to user `me` and SYSTEM only (inherited by files created in
+/// it), skipping modification when `sddl_of` already shows no foreign access.
+#[cfg(windows)]
+pub fn restrict_dir_to_owner(dir: &std::path::Path, me: &str) -> std::io::Result<()> {
+    if let Ok(sddl) = sddl_of(dir)
+        && foreign_access(&sddl, me).is_none()
+    {
+        return Ok(());
+    }
+    set_access_list(dir, me, Kind::Folder)?;
+    icacls(dir, &["/setowner".into(), format!("*{me}")])?;
+    still_foreign(&sddl_of(dir)?, me)
+}
+
 /// `Err` naming the problem when the descriptor read back after restricting still isn't `me`'s
 /// alone, so a file that only looks restricted is never used as one.
 #[cfg(any(test, windows))]

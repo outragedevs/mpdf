@@ -447,6 +447,11 @@ impl PdfCraftApp {
                         (false, _, _) => redactions.undone_after_save = undone.saturating_sub(1),
                     }
                 }
+                // When Undo (or Redo) returns the document to its exact saved baseline, drop any
+                // autosave snapshot so a subsequent crash won't offer already-undone edits.
+                if self.session.get(id).is_some_and(|d| !d.dirty) {
+                    self.forget_recovery(id);
+                }
                 let label = crate::i18n::edit_label(&label);
                 let step = if undo {
                     crate::i18n::fmt(tl!("Undid {label}"), &[("label", &label)])

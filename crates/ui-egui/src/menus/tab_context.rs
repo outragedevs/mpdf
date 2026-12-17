@@ -1,11 +1,20 @@
 //! PDF-tab actions. Closed history contains paths only, never bytes or passwords.
 use pdfcraft_engine::DocId;
 
-/// How long the parent waits for a newly spawned child window to confirm it opened the moved file
-/// before abandoning the close and keeping the source tab open.
+/// Minimum timeout the parent waits for a newly spawned child window to confirm it opened the
+/// moved file before abandoning the close and keeping the source tab open.
 const PENDING_WINDOW_MOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Upper bound on the scaled window-move confirmation timeout for large documents on busy hosts.
+const MAX_PENDING_WINDOW_MOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 /// Gentle poll cadence while waiting for a child window's open confirmation.
 const PENDING_WINDOW_MOVE_POLL: std::time::Duration = std::time::Duration::from_millis(120);
+
+/// Scale the child-open confirmation timeout with document size: 30 s base plus 1 s per 2 MiB,
+/// capped at 3 minutes so large PDFs on a loaded RDS host don't time out prematurely.
+fn pending_window_move_timeout(payload_bytes: usize) -> std::time::Duration {
+    let extra_secs = u64::try_from(payload_bytes / (2 * 1024 * 1024)).unwrap_or(u64::MAX);
+    PENDING_WINDOW_MOVE_TIMEOUT.saturating_add(std::time::Duration::from_secs(extra_secs)).min(MAX_PENDING_WINDOW_MOVE_TIMEOUT)
+}
 
 /// A staged `--handoff` bundle prepared on a background worker thread and ready for the UI thread
 /// to launch a new window and register its [`PendingWindowMove`].
@@ -17,6 +26,7 @@ struct StagedHandoff {
     expected_path: Option<String>,
     expected_generation: u64,
     expected_fingerprint: String,
+    payload_bytes: usize,
     close_source_tab: bool,
     handoff_name: String,
     ack_name: Option<String>,
@@ -70,6 +80,7 @@ pub(crate) struct PendingWindowMove {
     ack_name: Option<String>,
     store: crate::RecoveryStore,
     started: std::time::Instant,
+    timeout: std::time::Duration,
     /// Once the child confirms opening, holds the reported fingerprint while waiting for any
     /// active picker/modal (such as Save As) to finish before re-checking and closing.
     confirmed: Option<Option<String>>,
@@ -212,30 +223,17 @@ impl crate::PdfCraftApp {
         }
     }
 
-    /// If this window started with read-only settings because another mPDF window held
-    /// `settings.lock`, check whether that lock is now free, reload the latest `app.ron`, and
-    /// promote this window to settings owner so preferences/stamps/pinned folders/recent files
-    /// can be saved. Returns `true` when this window owns settings.
-    pub fn try_promote_settings(&mut self) -> bool {
-        if !self.read_only_settings {
-            return true;
-        }
+    fn settings_promotion_deferred(&self) -> bool {
         // Defer promotion while signing, picking a file, showing a non-Preferences modal, or
         // actively placing a locally created signature/initials so `restore` never invalidates a
         // live `SignDraft` index or replaces a pending signature before use.
-        if self.sign_draft.is_some()
+        self.sign_draft.is_some()
             || self.pickers.pending()
             || (self.dialog.is_some() && !matches!(self.dialog, Some(crate::Dialog::Preferences)))
             || matches!(self.quick_tool, crate::QuickTool::Fill(crate::fill_sign::FillTool::Signature | crate::fill_sign::FillTool::Initials))
-        {
-            return false;
-        }
-        let Some(promoter) = self.settings_promoter.as_ref() else {
-            return false;
-        };
-        let Some(promoted) = promoter() else {
-            return false;
-        };
+    }
+
+    fn apply_promoted_settings(&mut self, promoted: crate::PromotedSettings) {
         let selected_stamp = match self.quick_tool {
             crate::QuickTool::CustomStamp(i) => self.custom_stamps.get(i).cloned(),
             _ => None,
@@ -270,22 +268,101 @@ impl crate::PdfCraftApp {
         self.settings_writer = Some(promoted.writer);
         self.settings_promoter = None;
         self.last_settings_probe = None;
+        self.pending_settings_probe = None;
+        self.deferred_promoted_settings = None;
+    }
+
+    /// If this window started with read-only settings because another mPDF window held
+    /// `settings.lock`, check whether that lock is now free, reload the latest `app.ron`, and
+    /// promote this window to settings owner so preferences/stamps/pinned folders/recent files
+    /// can be saved. Returns `true` when this window owns settings.
+    pub fn try_promote_settings(&mut self) -> bool {
+        if !self.read_only_settings {
+            return true;
+        }
+        if self.settings_promotion_deferred() {
+            return false;
+        }
+        if let Some(promoted) = self.deferred_promoted_settings.take() {
+            self.apply_promoted_settings(promoted);
+            return true;
+        }
+        let Some(promoter) = self.settings_promoter.as_ref() else {
+            return false;
+        };
+        let Some(promoted) = promoter() else {
+            return false;
+        };
+        self.apply_promoted_settings(promoted);
         true
     }
 
-    /// Periodically probe `settings.lock` (every 2 s, or immediately while Preferences is open)
-    /// so the remaining secondary window automatically becomes writable once the primary closes.
+    /// Periodically probe `settings.lock` (every 10 s on a background thread so redirected network
+    /// AppData shares never stall the UI thread, or every 2 s while Preferences is open) so the
+    /// remaining secondary window automatically becomes writable once the primary closes.
     pub(crate) fn poll_settings_promotion(&mut self) {
-        if !self.read_only_settings || self.settings_promoter.is_none() {
+        if !self.read_only_settings {
             return;
         }
-        const PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+        if let Some(rx) = self.pending_settings_probe.take() {
+            match rx.try_recv() {
+                Ok(Some(promoted)) => {
+                    if self.settings_promotion_deferred() {
+                        self.deferred_promoted_settings = Some(promoted);
+                    } else {
+                        self.apply_promoted_settings(promoted);
+                    }
+                    return;
+                }
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.pending_settings_probe = Some(rx);
+                    return;
+                }
+            }
+        }
+        if self.deferred_promoted_settings.is_some() {
+            if !self.settings_promotion_deferred()
+                && let Some(promoted) = self.deferred_promoted_settings.take()
+            {
+                self.apply_promoted_settings(promoted);
+            }
+            return;
+        }
+        let Some(promoter) = self.settings_promoter.clone() else {
+            return;
+        };
+        if self.settings_promotion_deferred() {
+            return;
+        }
+        const IDLE_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+        const PREFS_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+        let interval = if matches!(self.dialog, Some(crate::Dialog::Preferences)) { PREFS_PROBE_INTERVAL } else { IDLE_PROBE_INTERVAL };
         let now = std::time::Instant::now();
-        let due = matches!(self.dialog, Some(crate::Dialog::Preferences))
-            || self.last_settings_probe.is_none_or(|last| now.duration_since(last) >= PROBE_INTERVAL);
-        if due {
-            self.last_settings_probe = Some(now);
+        let due = self.last_settings_probe.is_none_or(|last| now.duration_since(last) >= interval);
+        if !due {
+            return;
+        }
+        self.last_settings_probe = Some(now);
+        if self.run_inline || self.ctx.is_none() {
             self.try_promote_settings();
+            return;
+        }
+        let Some(ctx) = self.ctx.clone() else {
+            self.try_promote_settings();
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        if std::thread::Builder::new()
+            .name("pdfcraft-settings-probe".into())
+            .spawn(move || {
+                let res = promoter();
+                let _ = tx.send(res);
+                ctx.request_repaint();
+            })
+            .is_ok()
+        {
+            self.pending_settings_probe = Some(rx);
         }
     }
 
@@ -358,7 +435,7 @@ impl crate::PdfCraftApp {
                             return false;
                         }
                         crate::OpenAckState::Pending => {
-                            if pending.started.elapsed() >= PENDING_WINDOW_MOVE_TIMEOUT {
+                            if pending.started.elapsed() >= pending.timeout {
                                 pending.store.remove_open_ack(ack);
                                 if let Some(handoff) = &pending.handoff_name {
                                     pending.store.remove_handoff(handoff);
@@ -373,7 +450,7 @@ impl crate::PdfCraftApp {
                     if !pending.store.has_handoff(handoff) {
                         return false;
                     }
-                    if pending.started.elapsed() >= PENDING_WINDOW_MOVE_TIMEOUT {
+                    if pending.started.elapsed() >= pending.timeout {
                         pending.store.remove_handoff(handoff);
                         return false;
                     }
@@ -458,6 +535,7 @@ impl crate::PdfCraftApp {
             ack_name: staged.ack_name.take(),
             store: staged.store.clone(),
             started: std::time::Instant::now(),
+            timeout: pending_window_move_timeout(staged.payload_bytes),
             confirmed: None,
         });
         if let Some(ctx) = &self.ctx {
@@ -517,19 +595,20 @@ impl crate::PdfCraftApp {
         });
     }
 
-    /// Remove any unconsumed open-confirmation markers and handoff bundles when this window exits.
+    /// Cancel unlaunched handoff staging workers and remove plain-path confirmation markers when
+    /// this window exits. Launched, unconfirmed `--handoff` bundles (and their markers) are kept
+    /// intact so the already-spawned child window can finish opening them—or Recovery can offer
+    /// them if the child fails—instead of dropping edits when the parent quits early.
     pub(crate) fn cleanup_pending_window_moves(&mut self) {
         for stage in self.pending_handoff_stages.drain(..) {
             stage.cancelled.store(true, std::sync::atomic::Ordering::Release);
         }
         for pending in self.pending_window_moves.drain(..) {
-            if pending.confirmed.is_none() {
-                if let Some(ack) = &pending.ack_name {
-                    pending.store.remove_open_ack(ack);
-                }
-                if let Some(handoff) = &pending.handoff_name {
-                    pending.store.remove_handoff(handoff);
-                }
+            if pending.confirmed.is_none()
+                && pending.handoff_name.is_none()
+                && let Some(ack) = &pending.ack_name
+            {
+                pending.store.remove_open_ack(ack);
             }
         }
     }
@@ -674,6 +753,7 @@ impl crate::PdfCraftApp {
                     ack_name: Some(name),
                     store,
                     started: std::time::Instant::now(),
+                    timeout: pending_window_move_timeout(doc.bytes.len()),
                     confirmed: None,
                 });
                 if let Some(ctx) = &self.ctx {
@@ -711,6 +791,7 @@ impl crate::PdfCraftApp {
         // the handed-off baseline while keeping signed PDFs incremental.
         let max_bytes = usize::try_from(crate::recovery::MAX_HANDOFF_BYTES).unwrap_or(usize::MAX);
         let bytes = self.session.handoff_bytes(id, max_bytes).map_err(|e| format!("couldn't prepare document handoff: {e}"))?;
+        let payload_bytes = bytes.len();
         let close_source_tab = self.views.len() > 1;
         let position_physical = position.is_some() && !cfg!(target_os = "macos");
         let build_staged = move || -> Result<StagedHandoff, String> {
@@ -743,6 +824,7 @@ impl crate::PdfCraftApp {
                 expected_path: clean_path,
                 expected_generation,
                 expected_fingerprint,
+                payload_bytes,
                 close_source_tab,
                 handoff_name,
                 ack_name,
@@ -1541,8 +1623,8 @@ mod tests {
         assert!(!parent.open_tab_in_new_window(1, None));
         assert!(launched.lock().unwrap().is_empty(), "password-filled form does not stage handoff");
 
-        // 4. Single-tab handoff is still tracked for cleanup on failure and on window exit while
-        //    keeping the sole tab open.
+        // 4. Launched, unconfirmed single-tab handoff is preserved on parent exit so the spawned
+        //    child window can still open it (or Recovery can offer it if the child failed).
         let mut solo = crate::PdfCraftApp::new();
         solo.enable_recovery(store.clone());
         let solo_launched = std::sync::Arc::new(std::sync::Mutex::new(Vec::<crate::new_window::NewWindowRequest>::new()));
@@ -1557,7 +1639,7 @@ mod tests {
         let solo_handoff = solo_req.handoff.unwrap();
         assert!(store.has_handoff(&solo_handoff));
         solo.cleanup_pending_window_moves();
-        assert!(!store.has_handoff(&solo_handoff), "single-tab handoff cleaned up on parent exit");
+        assert!(store.has_handoff(&solo_handoff), "launched unconfirmed handoff stays available for child/recovery on parent exit");
         assert_eq!(solo.views.len(), 1, "single tab stays open");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1773,6 +1855,7 @@ mod tests {
             expected_path: None,
             expected_generation: 0,
             expected_fingerprint: crate::RecoveryStore::content_fingerprint(base_pdf),
+            payload_bytes: base_pdf.len(),
             close_source_tab: false,
             handoff_name: staged_handoff.clone(),
             ack_name: Some(staged_ack.clone()),
@@ -1821,6 +1904,7 @@ mod tests {
             expected_path: None,
             expected_generation: gen_before,
             expected_fingerprint: crate::RecoveryStore::content_fingerprint(base_pdf),
+            payload_bytes: base_pdf.len(),
             close_source_tab: false,
             handoff_name: stale_handoff.clone(),
             ack_name: Some(stale_ack),
@@ -1864,6 +1948,7 @@ mod tests {
             expected_path: None,
             expected_generation: gen_now,
             expected_fingerprint: crate::RecoveryStore::content_fingerprint(base_pdf),
+            payload_bytes: base_pdf.len(),
             close_source_tab: false,
             handoff_name: held_handoff.clone(),
             ack_name: Some(held_ack),
