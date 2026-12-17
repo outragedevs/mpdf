@@ -362,19 +362,16 @@ impl RecoveryStore {
         }
     }
 
-    /// `Recovery` (or `Recovery-<SID>` per Windows account so two accounts sharing a writable
-    /// portable folder never lock each other out) in the portable data folder in portable mode
-    /// ([`crate::portable`]), otherwise the platform's per-user data folder:
-    /// `~/Library/Application Support/mPDF/Recovery` (macOS) or `%LOCALAPPDATA%\mPDF\Recovery`
-    /// (Windows).
+    /// `Recovery` in the portable data folder in portable mode ([`crate::portable`]), otherwise
+    /// the platform's per-user data folder: `~/Library/Application Support/mPDF/Recovery`
+    /// (macOS) or `%LOCALAPPDATA%\mPDF\Recovery` (Windows).
+    ///
+    /// Portable mode is single-user by design (`mPDFData` holds settings, logs and digital IDs);
+    /// [`create_dir`](Self::create_dir) restricts the folder to the current user (mode 0700 on
+    /// Unix, owner + SYSTEM ACL on Windows) so other accounts cannot read snapshots. Multi-user
+    /// RDS hosts should use the installed layout (`%LOCALAPPDATA%\mPDF\Recovery`).
     pub fn default_dir() -> Option<PathBuf> {
         if let Some(dir) = crate::portable::data_dir() {
-            #[cfg(windows)]
-            if let Some(sid) = cached_user_sid() {
-                let target = dir.join(format!("Recovery-{sid}"));
-                migrate_legacy_portable_recovery(dir, &target, sid);
-                return Some(target);
-            }
             return Some(dir.join("Recovery"));
         }
         let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
@@ -1083,7 +1080,7 @@ struct PendingWrite {
 
 enum WorkerJob {
     Write(PendingWrite),
-    Remove { store: RecoveryStore, key: Option<String>, handoff: Option<String>, cancel_ack: Option<String> },
+    Remove { store: RecoveryStore, key: Option<String>, handoff: Option<String> },
 }
 
 #[derive(Default)]
@@ -1211,17 +1208,13 @@ impl AutosaveWriter {
     }
 
     /// Non-blocking cancel and removal for Undo/Redo returning a document to clean: invalidates
-    /// any queued or in-flight write for `key` immediately and schedules on-disk removal (plus
-    /// optional handoff ack cancellation) on the background worker so the UI thread never blocks
-    /// on storage.
-    fn cancel_and_remove_async(&mut self, store: RecoveryStore, key: Option<String>, handoff: Option<String>, cancel_ack: Option<String>) {
-        if key.is_none() && handoff.is_none() && cancel_ack.is_none() {
+    /// any queued or in-flight write for `key` immediately and schedules on-disk removal on the
+    /// background worker so the UI thread never blocks on storage.
+    fn cancel_and_remove_async(&mut self, store: RecoveryStore, key: Option<String>, handoff: Option<String>) {
+        if key.is_none() && handoff.is_none() {
             return;
         }
         if !self.ensure_thread() {
-            if let Some(ack) = &cancel_ack {
-                store.cancel_open_ack(ack);
-            }
             if let Some(k) = &key
                 && self.cancel_and_wait_key(k)
             {
@@ -1239,7 +1232,7 @@ impl AutosaveWriter {
             state.failed.retain(|(_, fk)| fk != k);
             self.shared.has_failures.store(!state.failed.is_empty(), Ordering::Release);
         }
-        state.pending.push_back(WorkerJob::Remove { store, key, handoff, cancel_ack });
+        state.pending.push_back(WorkerJob::Remove { store, key, handoff });
         drop(state);
         self.shared.changed.notify_all();
     }
@@ -1426,10 +1419,7 @@ fn autosave_worker(shared: Arc<WriterShared>) {
         };
         let job = match job {
             WorkerJob::Write(job) => job,
-            WorkerJob::Remove { store, key, handoff, cancel_ack } => {
-                if let Some(ack) = cancel_ack {
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.cancel_open_ack(&ack)));
-                }
+            WorkerJob::Remove { store, key, handoff } => {
                 if let Some(key) = key {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.remove(&key)));
                 }
@@ -1530,6 +1520,7 @@ impl PdfCraftApp {
     /// recovery opens or recovery password prompts remain in flight, and retry a deferred recovery
     /// scan once another window's prompt lock is released.
     pub(crate) fn sync_recovery_prompt_lock(&mut self) {
+        self.pending_handoff_cancels.retain(|h| !h.is_finished());
         if self.recovery_scan_pending
             && self.dialog.is_none()
             && let Some(store) = self.recovery.clone()
@@ -1737,31 +1728,54 @@ impl PdfCraftApp {
         self.drop_recovery_snapshot(doc);
     }
 
+    /// Wait for any detached handoff-cancel threads started by `forget_recovery_on_clean` to finish.
+    fn join_pending_handoff_cancels(&mut self) {
+        for handle in self.pending_handoff_cancels.drain(..) {
+            let _ = handle.join();
+        }
+    }
+
     /// Drop a document's recovery snapshot after Undo/Redo returns it to clean, without blocking
     /// the UI thread if a background autosave is currently in flight or storage is slow. Also
-    /// cancels any unconfirmed `--handoff` transfer for the document off the UI thread so undone
-    /// edits are neither opened by a delayed child nor preserved on exit.
+    /// cancels any unconfirmed `--handoff` transfer immediately on its own thread (independent of
+    /// `autosave_writer`, so a stalled autosave write cannot delay cancellation before a child
+    /// commits the pre-Undo handoff).
     pub(crate) fn forget_recovery_on_clean(&mut self, doc: pdfcraft_engine::DocId) {
         let pending_handoffs = self.take_pending_handoffs_for_doc(doc);
         self.recovered_paths.remove(&doc);
         let key = self.recovery_keys.remove(&doc);
         let handoff = self.orphaned_handoff_keys.remove(&doc);
         let async_io = self.ctx.is_some() && !self.run_inline;
-        for (h_store, ack, h_name) in pending_handoffs {
+        if !pending_handoffs.is_empty() {
             if async_io {
-                self.autosave_writer.cancel_and_remove_async(h_store, None, h_name, ack);
-            } else {
-                if let Some(ack) = &ack {
-                    h_store.cancel_open_ack(ack);
+                let spawn = std::thread::Builder::new().name("pdfcraft-cancel-handoff".into()).spawn(move || {
+                    for (h_store, ack, h_name) in pending_handoffs {
+                        if let Some(ack) = &ack {
+                            h_store.cancel_open_ack(ack);
+                        }
+                        if let Some(h_name) = &h_name {
+                            h_store.remove_handoff(h_name);
+                        }
+                    }
+                });
+                match spawn {
+                    Ok(handle) => self.pending_handoff_cancels.push(handle),
+                    Err(e) => log::warn!("could not start handoff cancel thread: {e}"),
                 }
-                if let Some(h_name) = &h_name {
-                    h_store.remove_handoff(h_name);
+            } else {
+                for (h_store, ack, h_name) in pending_handoffs {
+                    if let Some(ack) = &ack {
+                        h_store.cancel_open_ack(ack);
+                    }
+                    if let Some(h_name) = &h_name {
+                        h_store.remove_handoff(h_name);
+                    }
                 }
             }
         }
         let Some(store) = self.recovery.clone() else { return };
         if async_io {
-            self.autosave_writer.cancel_and_remove_async(store, key, handoff, None);
+            self.autosave_writer.cancel_and_remove_async(store, key, handoff);
         } else {
             if let Some(key) = key
                 && self.autosave_writer.cancel_and_wait_key(&key)
@@ -1780,8 +1794,9 @@ impl PdfCraftApp {
     /// Keeps `recovered_paths` intact so a sidecar-suggested path still requires Save As (#3923).
     pub(crate) fn renew_recovery(&mut self, doc: pdfcraft_engine::DocId) {
         self.cancel_pending_handoffs_for_doc(doc);
-        // Ensure any earlier non-blocking handoff cancellation / removal queued by
-        // `forget_recovery_on_clean` has synced to disk before replacing the snapshot.
+        // Ensure any detached handoff cancellation started by `forget_recovery_on_clean` has
+        // finished syncing to disk before replacing the snapshot.
+        self.join_pending_handoff_cancels();
         self.flush_autosave();
         self.drop_recovery_snapshot(doc);
         self.autosave_now();
@@ -1936,6 +1951,7 @@ impl PdfCraftApp {
 
     /// Clean shutdown: documents were saved or discarded, so nothing needs recovering.
     pub fn shutdown_recovery(&mut self) {
+        self.join_pending_handoff_cancels();
         if self.first_dirty().is_none()
             && let Some(store) = &self.recovery
         {
@@ -1950,166 +1966,6 @@ impl PdfCraftApp {
             self.flush_autosave();
         }
     }
-}
-
-/// Copy `src` to a fresh temporary file inside `target`, sync it to disk, and return its path so
-/// callers can publish complete files atomically via `rename`. Because the temp file is created
-/// inside `target`, it inherits `target`'s owner-only ACL on Windows (unlike renaming directly
-/// from `legacy`, which preserves the source file's ACL).
-#[cfg(any(windows, test))]
-fn stage_migrated_file(src: &Path, target: &Path, dst_name: &str, seq: u64) -> std::io::Result<PathBuf> {
-    let tmp = target.join(format!(".{dst_name}.pdfcraft-migrate-{}-{seq}.tmp", std::process::id()));
-    let mut reader = File::open(src)?;
-    let write_res = (|| -> std::io::Result<()> {
-        let mut writer = File::options().write(true).create_new(true).open(&tmp)?;
-        std::io::copy(&mut reader, &mut writer)?;
-        writer.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(tmp)
-}
-
-/// Migrate orphaned crash-recovery snapshots (`.pdf` + optional `.json`) and handoff bundles
-/// (`handoff-*.bin` + optional `.meta`) from a legacy shared `mPDFData/Recovery` directory into
-/// the per-user `target` directory.
-///
-/// - Calls `prepare_target` first (on Windows: creates `target` and verifies its owner-only ACL);
-///   if that fails, aborts without copying or removing any source files.
-/// - Serializes concurrent startups of the same user with `target/.migrate.lock`.
-/// - Checks `allow_file` BEFORE reading any bytes from a file (on Windows: checks file owner SID).
-/// - Reads sidecar metadata via bounded `read_meta` / `read_handoff_meta` (64 KiB cap) and still
-///   migrates metadata-less or corrupt-metadata `.pdf` / `handoff-*.bin` files owned by the user.
-/// - Stages complete copies into temp files inside `target` and publishes atomically, never
-///   overwriting or deleting an existing file in `target`, and removes source files only after
-///   the destination files are published.
-#[cfg(any(windows, test))]
-fn migrate_legacy_recovery_files(legacy: &Path, target: &Path, prepare_target: impl FnOnce() -> bool, mut allow_file: impl FnMut(&Path) -> bool) {
-    if !std::fs::symlink_metadata(legacy).is_ok_and(|m| m.is_dir()) {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(legacy) else { return };
-    let candidates: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    if candidates.is_empty() {
-        let _ = std::fs::remove_dir(legacy);
-        return;
-    }
-    if !prepare_target() {
-        return;
-    }
-    let lock_path = target.join(".migrate.lock");
-    let Ok(lock_file) = File::options().read(true).write(true).create(true).truncate(false).open(&lock_path) else {
-        return;
-    };
-    if lock_file.try_lock().is_err() {
-        return;
-    }
-    let legacy_store = RecoveryStore::new(legacy);
-    let mut seq = 0u64;
-    for data_src in candidates {
-        if !std::fs::symlink_metadata(&data_src).is_ok_and(|m| m.is_file()) {
-            continue;
-        }
-        let ext = data_src.extension().and_then(std::ffi::OsStr::to_str);
-        let Some(stem) = data_src.file_stem().and_then(std::ffi::OsStr::to_str) else { continue };
-        let (sidecar_ext, is_handoff) = if ext == Some("pdf") {
-            ("json", false)
-        } else if ext == Some("bin") && RecoveryStore::is_handoff_name(stem) {
-            ("meta", true)
-        } else {
-            continue;
-        };
-        // Verify ownership BEFORE reading any bytes from either data or metadata.
-        if !allow_file(&data_src) {
-            continue;
-        }
-        let sidecar_src = data_src.with_extension(sidecar_ext);
-        let has_sidecar = std::fs::symlink_metadata(&sidecar_src).is_ok_and(|m| m.is_file());
-        let migrate_sidecar = if has_sidecar {
-            if !allow_file(&sidecar_src) {
-                continue;
-            }
-            if is_handoff {
-                match read_handoff_meta(&sidecar_src) {
-                    Ok(meta) if legacy_store.instance_lock_is_live(meta.instance.as_deref(), false) => continue,
-                    Ok(_) => true,
-                    Err(_) => false,
-                }
-            } else {
-                match read_meta(&sidecar_src) {
-                    Ok(meta) if meta.key == stem && legacy_store.instance_lock_is_live(meta.instance.as_deref(), false) => continue,
-                    Ok(meta) if meta.key == stem => true,
-                    Ok(_) | Err(_) => false,
-                }
-            }
-        } else {
-            false
-        };
-        let Some(data_name) = data_src.file_name().and_then(std::ffi::OsStr::to_str) else { continue };
-        let data_dst = target.join(data_name);
-        let sidecar_dst = target.join(format!("{stem}.{sidecar_ext}"));
-        if data_dst.exists() {
-            continue;
-        }
-        // Publish sidecar metadata FIRST and the data file SECOND so an interrupted migration never
-        // leaves a visible data file without its metadata; if a previous run died after publishing
-        // `sidecar_dst` but before `data_dst`, reuse `sidecar_dst` and finish publishing `data_dst`.
-        let need_sidecar_publish = migrate_sidecar && !sidecar_dst.exists();
-        seq = seq.saturating_add(1);
-        let Ok(data_tmp) = stage_migrated_file(&data_src, target, data_name, seq) else { continue };
-        let sidecar_tmp = if need_sidecar_publish {
-            seq = seq.saturating_add(1);
-            let sidecar_name = format!("{stem}.{sidecar_ext}");
-            match stage_migrated_file(&sidecar_src, target, &sidecar_name, seq) {
-                Ok(tmp) => Some(tmp),
-                Err(_) => {
-                    let _ = std::fs::remove_file(&data_tmp);
-                    continue;
-                }
-            }
-        } else {
-            None
-        };
-        if let Some(tmp) = sidecar_tmp
-            && std::fs::rename(&tmp, &sidecar_dst).is_err()
-        {
-            let _ = std::fs::remove_file(&tmp);
-            let _ = std::fs::remove_file(&data_tmp);
-            continue;
-        }
-        if std::fs::rename(&data_tmp, &data_dst).is_err() {
-            let _ = std::fs::remove_file(&data_tmp);
-            if need_sidecar_publish {
-                let _ = std::fs::remove_file(&sidecar_dst);
-            }
-            continue;
-        }
-        if migrate_sidecar {
-            let _ = std::fs::remove_file(&sidecar_src);
-        }
-        let _ = std::fs::remove_file(&data_src);
-    }
-    let _ = lock_file.unlock();
-    let _ = std::fs::remove_dir(legacy);
-}
-
-/// One-time Windows portable upgrade migration from `mPDFData/Recovery` to `mPDFData/Recovery-<SID>`,
-/// transferring only snapshots owned by `me` after confirming `target`'s owner-only ACL.
-#[cfg(windows)]
-fn migrate_legacy_portable_recovery(portable_data: &Path, target: &Path, me: &str) {
-    static MIGRATED: std::sync::Once = std::sync::Once::new();
-    MIGRATED.call_once(|| {
-        let legacy = portable_data.join("Recovery");
-        migrate_legacy_recovery_files(
-            &legacy,
-            target,
-            || std::fs::create_dir_all(target).is_ok() && pdfcraft_platform::owner_only::restrict_dir_to_owner(target, me).is_ok(),
-            |path| pdfcraft_platform::owner_only::sddl_of(path).is_ok_and(|sddl| pdfcraft_platform::owner_only::is_owned_by(&sddl, me)),
-        );
-    });
 }
 
 #[cfg(test)]
@@ -3116,82 +2972,73 @@ mod async_autosave_tests {
     }
 
     #[test]
-    fn migrate_legacy_recovery_moves_only_owned_orphaned_entries_and_leaves_others_untouched() {
+    fn undoing_back_to_clean_cancels_pending_handoff_even_while_autosave_writer_is_stalled() {
         let dir = TestDir::new();
-        let legacy = dir.path().join("Recovery");
-        let target = dir.path().join("Recovery-S-1-5-21-1-2-3-1001");
+        let pdf = include_bytes!("../../tests/data/form.pdf");
 
-        // Create entries in the legacy folder:
-        // 1. Owned orphaned snapshot + handoff -> must migrate.
-        // 2. Another user's orphaned snapshot -> must stay in legacy.
-        // 3. Owned snapshot from a still-live instance -> must stay in legacy.
-        let crashed_mine = RecoveryStore::new(&legacy);
-        crashed_mine.claim();
-        let mine_meta = RecoveryMeta {
-            key: "mine-snap".into(),
-            name: "Mine.pdf".into(),
-            path: None,
-            saved_at: 100,
-            encrypted: false,
-            instance: crashed_mine.instance(),
-            xfa_initialized: false,
-            placed_signature: false,
-            redactions: Default::default(),
-            no_revert_base: false,
-            xfa_scripts_off: false,
-        };
-        crashed_mine.write(&mine_meta, b"%PDF-1.4 mine").unwrap();
-        let other_meta = RecoveryMeta { key: "other-snap".into(), name: "Other.pdf".into(), ..mine_meta.clone() };
-        crashed_mine.write(&other_meta, b"%PDF-1.4 other").unwrap();
-        let mine_handoff = crashed_mine
-            .write_handoff(
-                &HandoffMeta {
-                    name: "Draft.pdf".into(),
-                    path: None,
-                    dirty: true,
-                    placed_signature: false,
-                    redactions: Default::default(),
-                    instance: crashed_mine.instance(),
-                    xfa_scripts_off: false,
-                },
-                b"%PDF-1.4 handoff",
-            )
-            .unwrap();
-        crashed_mine.release();
+        let store = RecoveryStore::new(dir.path());
+        let mut app = crate::PdfCraftApp::new();
+        let ctx = egui::Context::default();
+        app.ctx = Some(ctx.clone());
+        app.run_inline = false;
+        let launched = Arc::new(Mutex::new(Vec::<crate::new_window::NewWindowRequest>::new()));
+        let sink = Arc::clone(&launched);
+        app.new_window_launcher = Some(Arc::new(move |req| {
+            sink.lock().unwrap().push(req.clone());
+            Ok(())
+        }));
+        app.enable_recovery(store.clone());
+        app.open_bytes("stalled-handoff.pdf", Some("/tmp/stalled-handoff.pdf".into()), pdf.to_vec()).unwrap();
+        let id = app.views[0].id;
+        app.session.apply(id, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
 
-        let live_store = RecoveryStore::new(&legacy);
-        live_store.claim();
-        let live_meta = RecoveryMeta { key: "live-snap".into(), name: "Live.pdf".into(), instance: live_store.instance(), ..mine_meta.clone() };
-        live_store.write(&live_meta, b"%PDF-1.4 live").unwrap();
+        // Stage and launch a handoff synchronously via `open_tab_in_new_window_sync`.
+        app.open_tab_in_new_window_sync(0, None).unwrap();
+        let req = launched.lock().unwrap().remove(0);
+        let handoff = req.handoff.unwrap();
+        let ack = req.open_ack.unwrap();
+        assert!(store.has_handoff(&handoff));
 
-        // 4. Owned metadata-less `.pdf` (interrupted write) -> must still migrate.
-        std::fs::write(legacy.join("orphan-no-meta.pdf"), b"%PDF-1.4 orphan").unwrap();
+        // Stall `autosave_writer` on an in-flight write.
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_hook = entered.clone();
+        let release_hook = release.clone();
+        app.autosave_writer.set_write_hook(Some(Arc::new(move |_| {
+            {
+                let mut g = entered_hook.0.lock().unwrap();
+                *g = true;
+                entered_hook.1.notify_all();
+            }
+            let mut g = release_hook.0.lock().unwrap();
+            while !*g {
+                g = release_hook.1.wait(g).unwrap();
+            }
+        })));
+        app.autosave_async(&ctx);
+        {
+            let mut g = entered.0.lock().unwrap();
+            while !*g {
+                g = entered.1.wait(g).unwrap();
+            }
+        }
 
-        // If target ACL cannot be confirmed (`prepare_target` returns false), nothing moves.
-        migrate_legacy_recovery_files(&legacy, &target, || false, |_| true);
-        assert!(legacy.join("mine-snap.pdf").exists(), "failed ACL verification keeps source untouched");
-        assert!(!target.exists(), "failed ACL verification does not copy files");
+        // Undo back to clean while `autosave_writer` is STILL stalled: UI returns immediately AND
+        // the pending handoff is cancelled independently of the stalled autosave queue.
+        let t0 = std::time::Instant::now();
+        app.undo();
+        assert!(t0.elapsed() < std::time::Duration::from_millis(500), "undo must not block");
+        app.join_pending_handoff_cancels();
+        assert!(!store.has_handoff(&handoff), "handoff removed while autosave writer is still stalled");
+        assert_eq!(store.poll_open_ack(&ack), OpenAckState::Failed, "open-ack cancelled while autosave writer is still stalled");
 
-        migrate_legacy_recovery_files(
-            &legacy,
-            &target,
-            || std::fs::create_dir_all(&target).is_ok(),
-            |path| path.file_name().and_then(std::ffi::OsStr::to_str).is_some_and(|n| !n.starts_with("other-snap")),
-        );
-
-        let migrated = RecoveryStore::new(&target);
-        migrated.claim();
-        let keys: Vec<String> = migrated.list().into_iter().map(|m| m.key).collect();
-        assert!(keys.contains(&"mine-snap".to_string()), "owned orphaned snapshot migrated: {keys:?}");
-        assert!(keys.contains(&mine_handoff), "owned orphaned handoff migrated: {keys:?}");
-        assert!(keys.contains(&"orphan-no-meta".to_string()), "owned metadata-less pdf migrated: {keys:?}");
-        assert!(!keys.contains(&"other-snap".to_string()), "other user's snapshot must not migrate");
-        assert!(!keys.contains(&"live-snap".to_string()), "live instance snapshot must not migrate");
-        assert!(legacy.join("other-snap.json").exists(), "other user's snapshot stays in legacy");
-        assert!(legacy.join("live-snap.json").exists(), "live snapshot stays in legacy");
-        assert!(!legacy.join("mine-snap.json").exists(), "migrated snapshot removed from legacy");
-        assert!(!legacy.join("orphan-no-meta.pdf").exists(), "migrated orphan pdf removed from legacy");
-        drop(live_store);
+        // Unblock the stalled writer so cleanup finishes cleanly.
+        {
+            let mut g = release.0.lock().unwrap();
+            *g = true;
+            release.1.notify_all();
+        }
+        assert!(app.flush_autosave());
     }
 
     #[test]

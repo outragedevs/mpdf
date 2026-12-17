@@ -313,6 +313,7 @@ impl PdfCraftApp {
             recovery: None,
             recovery_scan_pending: false,
             last_recovery_scan_poll: None,
+            pending_handoff_cancels: Vec::new(),
             recoverable: Vec::new(),
             recovery_keys: Default::default(),
             orphaned_handoff_keys: Default::default(),
