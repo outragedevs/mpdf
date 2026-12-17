@@ -1946,7 +1946,7 @@ pub(crate) fn notice_message(n: &pdfcraft_engine::EditNotice) -> String {
         pdfcraft_engine::EditNotice::RedactionElsewhere(e) => crate::dialogs::still_holding_note(e).unwrap_or_else(|| n.to_string()),
         pdfcraft_engine::EditNotice::RedactionIdentification(id) => crate::dialogs::identification_note(id).unwrap_or_else(|| n.to_string()),
         pdfcraft_engine::EditNotice::FieldsNotFlattened { count, fields } => fields_not_flattened_message(*count, fields),
-        pdfcraft_engine::EditNotice::HistoryTrimmed => tl!("Older undo steps were discarded to save memory.").to_string(),
+        pdfcraft_engine::EditNotice::HistoryTrimmed => tl!("Older edit history steps were discarded to save memory.").to_string(),
     }
 }
 

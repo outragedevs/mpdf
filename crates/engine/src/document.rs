@@ -278,7 +278,7 @@ impl std::fmt::Display for EditNotice {
                     None => Ok(()),
                 }
             }
-            EditNotice::HistoryTrimmed => f.write_str("older undo steps were discarded to save memory"),
+            EditNotice::HistoryTrimmed => f.write_str("older edit history steps were discarded to save memory"),
         }
     }
 }

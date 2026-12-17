@@ -1314,7 +1314,7 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Die Scan-Bereinigung hat das Speicherlimit von {limit} MiB auf Seite {page} überschritten. Wähle einen kleineren Seitenbereich.",
     ),
     ("not enough memory to straighten this image", "nicht genug Speicher, um dieses Bild zu begradigen"),
-    ("Older undo steps were discarded to save memory.", "Ältere Rückgängig-Schritte wurden verworfen, um Speicher zu sparen."),
+    ("Older edit history steps were discarded to save memory.", "Ältere Schritte im Bearbeitungsverlauf wurden verworfen, um Speicher zu sparen."),
     (
         "Could not filter hidden comments on every page while preserving Fill & Sign entries. Show comments before exporting.",
         "Ausgeblendete Kommentare konnten nicht auf allen Seiten gefiltert werden. Blende Kommentare vor dem Export ein.",

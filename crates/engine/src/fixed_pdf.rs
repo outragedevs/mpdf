@@ -400,22 +400,22 @@ fn encode_bilevel_flate(gray: &[u8], width: usize, height: usize) -> Result<Vec<
 
 /// Fast lossless Flate size estimate before allocating full-page PNG-Up / Flate buffers.
 ///
-/// Applies PNG-Up prediction to contiguous 3-row strips distributed across the page (up to ~256
+/// Applies PNG-Up prediction to contiguous 6-row strips distributed across the page (up to ~256
 /// KiB of raw bytes total) and takes the smaller of:
 /// 1. Compressing all strips together (capturing cross-strip LZ77 repetition on repeating
 ///    horizontal textures), and
-/// 2. Compressing each strip individually and dropping the single heaviest outlier strip when
-///    at least 4 strips are sampled (preventing one textured band on a white digital page from
-///    skewing the estimate).
+/// 2. The median per-strip compressed size scaled to the full raster (robust against multiple
+///    narrow textured bands landing on sampled strips of an otherwise white digital page, while
+///    scans with widespread noise stay well above JPEG size).
 fn estimate_flate_bytes(raw: &[u8], row_bytes: usize, height: usize) -> Option<usize> {
     if raw.len() > MAX_FLATE_TRY_BYTES || row_bytes == 0 {
         return None;
     }
-    if height < 9 {
+    if height < 7 {
         return Some(raw.len());
     }
-    const STRIP_ROWS: usize = 8;
-    let max_sample_rows = (256 * 1024 / row_bytes).clamp(STRIP_ROWS, 32);
+    const STRIP_ROWS: usize = 6;
+    let max_sample_rows = (256 * 1024 / row_bytes).clamp(STRIP_ROWS, 36);
     let max_strips = (max_sample_rows / STRIP_ROWS).max(1);
     let usable = height - 1;
     let strips = max_strips.min((usable / STRIP_ROWS).max(1));
@@ -454,13 +454,13 @@ fn estimate_flate_bytes(raw: &[u8], row_bytes: usize, height: usize) -> Option<u
     let combined_comp = u128::try_from(Stream::flate(Dict::new(), &all_strips).raw.len()).ok()?;
     let combined_est = combined_comp.checked_mul(raw_len)? / u128::try_from(all_strips.len()).ok()?;
 
-    if per_strip.len() >= 4 {
-        per_strip.sort_unstable_by_key(|&(comp, _)| comp);
-        per_strip.pop();
-    }
-    let trimmed_comp: u128 = per_strip.iter().map(|&(c, _)| u128::try_from(c).unwrap_or(0)).sum();
-    let trimmed_raw: u128 = per_strip.iter().map(|&(_, r)| u128::try_from(r).unwrap_or(0)).sum();
-    let est = trimmed_comp.checked_mul(raw_len)?.checked_div(trimmed_raw).map_or(combined_est, |trimmed_est| combined_est.min(trimmed_est));
+    per_strip.sort_unstable_by_key(|&(comp, raw_s)| {
+        u128::try_from(comp).unwrap_or(0).saturating_mul(raw_len).checked_div(u128::try_from(raw_s).unwrap_or(1)).unwrap_or(u128::MAX)
+    });
+    let est = per_strip
+        .get((per_strip.len() - 1) / 2)
+        .and_then(|&(med_comp, med_raw)| u128::try_from(med_comp).ok()?.checked_mul(raw_len)?.checked_div(u128::try_from(med_raw).ok()?))
+        .map_or(combined_est, |med_est| combined_est.min(med_est));
     usize::try_from(est).ok()
 }
 
@@ -825,20 +825,36 @@ fn keep_fill_sign_when_hiding_comments(
         if is_cancelled() {
             return Err(FixedPdfError::Cancelled);
         }
-        if !pdfcraft_annot::has_visible_fill_sign(&cos) {
-            return Ok(None);
-        }
+        // Verify we can inspect every page the renderer will draw before deciding whether any
+        // Fill & Sign marks exist (so direct `/Kids` page dicts can neither silently omit Fill &
+        // Sign marks nor leak hidden comments).
         let pages = pdfcraft_annot::page_refs(&cos).map_err(|_| FixedPdfError::HiddenCommentsFilterFailed)?;
         if pages.len() != expected_pages {
             return Err(FixedPdfError::HiddenCommentsFilterFailed);
         }
+        if !pdfcraft_annot::has_visible_fill_sign(&cos) {
+            return Ok(None);
+        }
         let mut changed = false;
+        // Track already-filtered indirect `/Annots` arrays so pages sharing one indirect array
+        // stay shared instead of multiplying entries across every page.
+        let mut seen_annots_refs = std::collections::HashSet::new();
+        let mut rewritten_entries: usize = 0;
+        const MAX_REWRITTEN_ANNOT_ENTRIES: usize = 1_000_000;
         for page_ref in pages {
             if is_cancelled() {
                 return Err(FixedPdfError::Cancelled);
             }
-            let annots = cos.get(page_ref).as_dict().and_then(|d| d.get(b"Annots")).and_then(|a| cos.resolve(a).as_array().cloned());
-            let Some(annots) = annots else {
+            let Some(annots_entry) = cos.get(page_ref).as_dict().and_then(|d| d.get(b"Annots").cloned()) else {
+                continue;
+            };
+            let indirect_ref = annots_entry.as_ref();
+            if let Some(r) = indirect_ref
+                && !seen_annots_refs.insert(r)
+            {
+                continue;
+            }
+            let Some(annots) = cos.resolve(&annots_entry).as_array().cloned() else {
                 continue;
             };
             let before = annots.len();
@@ -857,11 +873,19 @@ fn keep_fill_sign_when_hiding_comments(
                 })
                 .collect();
             if kept.len() != before {
+                rewritten_entries = rewritten_entries.saturating_add(kept.len());
+                if rewritten_entries > MAX_REWRITTEN_ANNOT_ENTRIES {
+                    return Err(FixedPdfError::OutOfMemory);
+                }
                 changed = true;
-                cos.update_dict(page_ref, |d| {
-                    d.set(b"Annots".to_vec(), Object::Array(kept));
-                })
-                .map_err(|_| FixedPdfError::HiddenCommentsFilterFailed)?;
+                if let Some(r) = indirect_ref {
+                    cos.set(r, Object::Array(kept));
+                } else {
+                    cos.update_dict(page_ref, |d| {
+                        d.set(b"Annots".to_vec(), Object::Array(kept));
+                    })
+                    .map_err(|_| FixedPdfError::HiddenCommentsFilterFailed)?;
+                }
             }
         }
         if !changed {
