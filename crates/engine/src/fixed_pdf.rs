@@ -809,7 +809,7 @@ struct PageAnnotsEntry {
 /// `/Kids` (matching `hayro`), without copying inherited `/Resources`. Returns each page's
 /// optional indirect reference and `/Annots` value.
 fn collect_page_annots(cos: &Document, max_pages: usize, is_cancelled: &(dyn Fn() -> bool + Sync)) -> Result<Vec<PageAnnotsEntry>, FixedPdfError> {
-    const MAX_TREE_DEPTH: usize = 64;
+    const MAX_TREE_NODES: usize = 1_000_000;
     let Some(root) = cos.root() else {
         return Err(FixedPdfError::HiddenCommentsFilterFailed);
     };
@@ -818,13 +818,11 @@ fn collect_page_annots(cos: &Document, max_pages: usize, is_cancelled: &(dyn Fn(
     };
     let mut visited = std::collections::HashSet::new();
     let mut out = Vec::new();
-    let mut stack: Vec<(Option<pdfcraft_cos::ObjRef>, Object, usize)> = vec![(pages_obj.as_ref(), pages_obj, 0)];
-    while let Some((obj_ref, obj, depth)) = stack.pop() {
+    let mut queued: usize = 1;
+    let mut stack: Vec<(Option<pdfcraft_cos::ObjRef>, Object, bool)> = vec![(pages_obj.as_ref(), pages_obj, true)];
+    while let Some((obj_ref, obj, is_root)) = stack.pop() {
         if is_cancelled() {
             return Err(FixedPdfError::Cancelled);
-        }
-        if depth > MAX_TREE_DEPTH {
-            return Err(FixedPdfError::HiddenCommentsFilterFailed);
         }
         if let Some(r) = obj_ref
             && !visited.insert(r)
@@ -836,12 +834,19 @@ fn collect_page_annots(cos: &Document, max_pages: usize, is_cancelled: &(dyn Fn(
             continue;
         };
         let node_type = dict.get(b"Type").map(|t| cos.resolve(t));
-        // Match `hayro-syntax`'s page-tree walk: only `/Type /Pages` nodes descend into `/Kids`;
-        // any other dictionary node is treated as a leaf page.
-        if node_type.as_deref().and_then(Object::as_name) == Some(b"Pages") {
-            if let Some(kids) = dict.get(b"Kids").and_then(|k| cos.resolve(k).as_array().cloned()) {
-                for kid in kids.into_iter().rev() {
-                    stack.push((kid.as_ref(), kid, depth + 1));
+        // Match `hayro-syntax`'s page-tree walk: the catalog `/Pages` root and any `/Type /Pages`
+        // node descend into `/Kids`; any other dictionary node is treated as a leaf page.
+        if is_root || node_type.as_deref().and_then(Object::as_name) == Some(b"Pages") {
+            if let Some(kids_obj) = dict.get(b"Kids") {
+                let kids_resolved = cos.resolve(kids_obj);
+                if let Some(kids) = kids_resolved.as_array() {
+                    queued = queued.saturating_add(kids.len());
+                    if queued > MAX_TREE_NODES {
+                        return Err(FixedPdfError::OutOfMemory);
+                    }
+                    for kid in kids.iter().rev() {
+                        stack.push((kid.as_ref(), kid.clone(), false));
+                    }
                 }
             }
         } else {
