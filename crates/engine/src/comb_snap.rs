@@ -86,9 +86,17 @@ pub struct CombSnapJob {
     info: PageInfo,
     page: usize,
     at_user: [f64; 2],
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl CombSnapJob {
+    /// Attach a cooperative cancellation flag checked before, during, and after rendering so
+    /// superseded clicks abort immediately without finishing a slow page render.
+    pub fn with_cancel(mut self, cancel: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
     /// Render the local strip and detect a character-box row, propagating any page rendering error.
     pub fn run_checked(self) -> Result<Option<CombSnap>, String> {
         guard(move || detect_comb_job(self)).map_err(|m| format!("box detection failed unexpectedly ({m})"))?
@@ -144,7 +152,7 @@ impl Document {
         // Render with neutral reading colours so dark/sepia viewing modes don't invert box ink,
         // while keeping document password and OCG visibility from `self.config`.
         let config = RenderConfig { reading_colors: ReadingColors::default(), ..self.config.clone() };
-        Some(CombSnapJob { bytes: self.bytes.clone(), config, info, page, at_user })
+        Some(CombSnapJob { bytes: self.bytes.clone(), config, info, page, at_user, cancel: None })
     }
 
     /// Detect a regular character-box row around `at_user` (PDF user space) on `page` (0-based)
@@ -155,7 +163,11 @@ impl Document {
 }
 
 fn detect_comb_job(job: CombSnapJob) -> Result<Option<CombSnap>, String> {
-    let CombSnapJob { bytes, config, info, page, at_user } = job;
+    let CombSnapJob { bytes, config, info, page, at_user, cancel } = job;
+    let is_cancelled = || cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+    if is_cancelled() {
+        return Ok(None);
+    }
     let [vx, vy] = info.user_to_view(at_user[0] as f32, at_user[1] as f32);
 
     let x0 = (vx - HALF_WIDTH_PT).max(0.0);
@@ -183,7 +195,11 @@ fn detect_comb_job(job: CombSnapJob) -> Result<Option<CombSnap>, String> {
         return Ok(None);
     }
 
-    let shot = PageRenderer::new(bytes, config).render(RenderRequest { page, scale, tile: Some(tile), ..Default::default() });
+    let shot =
+        PageRenderer::new(bytes, config).render_cancelable(RenderRequest { page, scale, tile: Some(tile), ..Default::default() }, cancel.clone());
+    if is_cancelled() {
+        return Ok(None);
+    }
     if let Some(err) = shot.error {
         return Err(err);
     }

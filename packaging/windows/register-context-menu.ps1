@@ -222,8 +222,9 @@ function Set-ShellVerb {
 }
 
 function Notify-ShellChange {
-  if (-not ('MpdfShellNotify' -as [type])) {
-    Add-Type -TypeDefinition @'
+  try {
+    if (-not ('MpdfShellNotify' -as [type])) {
+      Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class MpdfShellNotify {
@@ -231,9 +232,13 @@ public static class MpdfShellNotify {
     public static extern void SHChangeNotify(uint wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
 }
 '@
+    }
+    # SHCNE_ASSOCCHANGED (0x08000000), SHCNF_IDLIST (0x0000).
+    [MpdfShellNotify]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
+  } catch {
+    # PowerShell Constrained Language Mode blocks Add-Type; registry keys are already written.
+    Write-Warning "Could not notify Windows Explorer immediately ($($_.Exception.Message)). Registry entries were updated; sign out and back in or restart Explorer if the menu does not refresh at once."
   }
-  # SHCNE_ASSOCCHANGED (0x08000000), SHCNF_IDLIST (0x0000).
-  [MpdfShellNotify]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
 }
 
 $msiKeys = @()

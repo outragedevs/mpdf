@@ -244,8 +244,12 @@ fn current_font_policy_platform() -> FontPolicyPlatform {
 
 fn primary_font_tweak(platform: FontPolicyPlatform, name: &str) -> FontTweak {
     let mut tweak = FontTweak::default();
-    if platform == FontPolicyPlatform::Windows && name == "JetBrainsMono" {
-        tweak.hinting_target = HintingTarget::Smooth(SmoothHinting { symmetric_rendering: false, ..SmoothHinting::default() });
+    if platform == FontPolicyPlatform::Windows && matches!(name, "Inter" | "Inter-Medium" | "Inter-SemiBold" | "JetBrainsMono") {
+        // All four primary faces ship TrueType hinting tables (`fpgm`/`prep`/`cvt`). Disabling
+        // symmetric rendering and linear-metric preservation lets the TrueType hinter snap both
+        // horizontal and vertical stems to whole pixel columns at 100–150% DPI on Windows/RDP
+        // instead of softening vertical strokes across adjacent pixels.
+        tweak.hinting_target = HintingTarget::Smooth(SmoothHinting { light: false, symmetric_rendering: false, preserve_linear_metrics: false });
     }
     tweak
 }

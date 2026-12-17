@@ -87,8 +87,23 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> (boo
             .on_hover_text(tl!("Lightens shadows along the edges of the scan, such as a book's gutter or a copier's dark border"));
         ui.add(widgets::checkbox(&mut d.settings.despeckle, tl!("Despeckle")))
             .on_hover_text(tl!("Removes isolated dark specks such as dust and scanner noise. The only filter black and white scans take."));
-        ui.add(widgets::checkbox(&mut d.settings.deskew, tl!("Straighten skewed pages")))
-            .on_hover_text(tl!("Automatically straightens slightly tilted scanned pages (±8°) in place."));
+        ui.add(widgets::checkbox(&mut d.settings.deskew, tl!("Straighten skewed pages"))).on_hover_text(tl!(
+            "Automatically straightens slightly tilted scanned pages (±8°) in place. Pages with an OCR text layer, annotations or links, and CCITT G4 / JBIG2 / JPEG 2000 scans are skipped automatically."
+        ));
+        if d.settings.deskew {
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new(tl!(
+                    "Note: pages with OCR text, annotations or links, and CCITT G4 / JBIG2 / JPEG 2000 scans are skipped automatically."
+                ))
+                .small()
+                .color(t.text_muted),
+            );
+        }
+        if d.settings.changes_something() {
+            ui.add_space(2.0);
+            ui.label(egui::RichText::new(tl!("Modified JPEG scans are re-encoded at quality 90.")).small().color(t.text_muted));
+        }
     });
     ui.add_space(6.0);
     let (mut go, mut cancel) = (false, false);

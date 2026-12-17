@@ -117,7 +117,8 @@ fn localize_error(err: &FixedPdfError, preset: FixedPdfPreset) -> String {
         FixedPdfError::HiddenCommentsFilterFailed => {
             tl!("Could not filter hidden comments on every page while preserving Fill & Sign entries. Show comments before exporting.").to_string()
         }
-        FixedPdfError::Encode(detail) | FixedPdfError::Pdf(detail) => detail.clone(),
+        FixedPdfError::Encode(detail) => crate::i18n::fmt(tl!("Could not encode the page image: {e}"), &[("e", detail)]),
+        FixedPdfError::Pdf(detail) => crate::i18n::fmt(tl!("Could not write the non-editable PDF: {e}"), &[("e", detail)]),
     }
 }
 

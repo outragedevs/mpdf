@@ -324,4 +324,9 @@ fn rejects_irregular_interior_wall_handles_underline_above_open_comb_and_out_of_
     let rect = crate::comb_box_at(0, anchor, "A", 14.0, 15.0, 2.0).unwrap();
     let mid_y = (rect[1] + rect[3]) * 0.5;
     assert!((mid_y - 510.0).abs() < 1e-6, "box should stay vertically centred around 510, got {mid_y} ({rect:?})");
+
+    // 5. A pre-cancelled CombSnapJob exits immediately with Ok(None).
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let cancelled = s.get(iid).unwrap().comb_snap_job(0, [47.0, 509.0]).unwrap().with_cancel(cancel).run_checked().unwrap();
+    assert_eq!(cancelled, None, "pre-cancelled comb snap job must return None");
 }

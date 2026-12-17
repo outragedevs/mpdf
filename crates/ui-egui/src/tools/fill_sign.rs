@@ -241,12 +241,15 @@ pub(crate) enum CombSnapState {
 struct CombSnapMailbox {
     latest_token: u64,
     pending: Option<(u64, pdfcraft_engine::CombSnapJob, egui::Context)>,
+    /// Cooperative cancel flag for whichever render job is currently executing on the worker.
+    active_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     done: Option<(u64, Option<pdfcraft_engine::CombSnap>)>,
     shutdown: bool,
 }
 
 /// Single reusable background worker for click-to-snap box detection. Rapid clicks replace the
-/// single pending slot so at most one local render strip is ever in flight.
+/// single pending slot and cancel any in-flight render cooperatively so at most one local render
+/// strip is ever in flight.
 pub(crate) struct CombSnapWorker {
     shared: std::sync::Arc<(std::sync::Mutex<CombSnapMailbox>, std::sync::Condvar)>,
 }
@@ -254,7 +257,7 @@ pub(crate) struct CombSnapWorker {
 impl CombSnapWorker {
     pub(crate) fn spawn() -> Option<Self> {
         let shared = std::sync::Arc::new((
-            std::sync::Mutex::new(CombSnapMailbox { latest_token: 0, pending: None, done: None, shutdown: false }),
+            std::sync::Mutex::new(CombSnapMailbox { latest_token: 0, pending: None, active_cancel: None, done: None, shutdown: false }),
             std::sync::Condvar::new(),
         ));
         let worker_shared = shared.clone();
@@ -264,6 +267,7 @@ impl CombSnapWorker {
                 loop {
                     let next = {
                         let Ok(mut mb) = worker_shared.0.lock() else { return };
+                        mb.active_cancel = None;
                         while !mb.shutdown && mb.pending.is_none() {
                             let Ok(guard) = worker_shared.1.wait(mb) else { return };
                             mb = guard;
@@ -271,12 +275,17 @@ impl CombSnapWorker {
                         if mb.shutdown {
                             return;
                         }
-                        mb.pending.take()
+                        mb.pending.take().map(|(token, job, wake)| {
+                            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            mb.active_cancel = Some(cancel.clone());
+                            (token, job.with_cancel(cancel), wake)
+                        })
                     };
                     let Some((token, job, wake)) = next else { continue };
                     let detected = job.run();
                     let should_wake = {
                         let Ok(mut mb) = worker_shared.0.lock() else { return };
+                        mb.active_cancel = None;
                         if mb.latest_token == token && !mb.shutdown {
                             mb.done = Some((token, detected));
                             true
@@ -296,6 +305,9 @@ impl CombSnapWorker {
     pub(crate) fn submit(&self, token: u64, job: pdfcraft_engine::CombSnapJob, wake: egui::Context) {
         if let Ok(mut mb) = self.shared.0.lock() {
             mb.latest_token = token;
+            if let Some(cancel) = &mb.active_cancel {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             mb.pending = Some((token, job, wake));
             mb.done = None;
             self.shared.1.notify_one();
@@ -313,6 +325,9 @@ impl Drop for CombSnapWorker {
         if let Ok(mut mb) = self.shared.0.lock() {
             mb.shutdown = true;
             mb.pending = None;
+            if let Some(cancel) = &mb.active_cancel {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             self.shared.1.notify_one();
         }
     }
