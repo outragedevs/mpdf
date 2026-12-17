@@ -115,6 +115,7 @@ mod tests {
             ("\"PdfCraft Shaped Text\"", "the name of a font written into the file"),
             ("job_option_value(value, \"PdfCraft\")", "a print job option handed to the spooler"),
             ("Object::name(\"PdfCraft\")", "the signature handler's name, written into the file"),
+            ("format!(\"PdfCraft {upstream}\")", "the upstream project name shown in About and diagnostics (build_info::upstream_name)"),
         ];
         let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut found = Vec::new();

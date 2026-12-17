@@ -22,6 +22,9 @@ image = { version = "0.25", default-features = false }
 # JPEG decoding and encoding via craft-libs.
 craft-jpeg = { workspace = true }
 craft-image-codecs = { workspace = true }
+# Pin zune-jpeg to 0.5.15: 0.5.17 misreads RGB JPEGs carrying an Adobe APP14 transform=0 marker,
+# shifting colours during re-encoding and breaking JPEG export parity tests.
+zune-jpeg = { version = "=0.5.15", default-features = false }
 # Lets other programs go first while a copy is being made.
 thread-priority = "3.1"
 
