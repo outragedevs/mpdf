@@ -114,6 +114,9 @@ fn localize_error(err: &FixedPdfError, preset: FixedPdfPreset) -> String {
         }
         FixedPdfError::OutOfMemory => tl!("Not enough memory to create the non-editable PDF.").to_string(),
         FixedPdfError::NoRandomness => tl!("Could not generate a secure random password.").to_string(),
+        FixedPdfError::HiddenCommentsFilterFailed => {
+            tl!("Could not filter hidden comments on every page while preserving Fill & Sign entries. Show comments before exporting.").to_string()
+        }
         FixedPdfError::Encode(detail) | FixedPdfError::Pdf(detail) => detail.clone(),
     }
 }

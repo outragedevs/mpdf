@@ -94,6 +94,7 @@ pub enum FixedPdfError {
     SizeLimitExceeded { limit_mib: usize, page: usize },
     OutOfMemory,
     NoRandomness,
+    HiddenCommentsFilterFailed,
     Encode(String),
     Pdf(String),
 }
@@ -124,6 +125,9 @@ impl fmt::Display for FixedPdfError {
             }
             Self::OutOfMemory => write!(f, "not enough memory to encode page image"),
             Self::NoRandomness => write!(f, "no secure randomness available"),
+            Self::HiddenCommentsFilterFailed => {
+                write!(f, "could not filter hidden comments on every page while preserving Fill & Sign entries; show comments before exporting")
+            }
             Self::Encode(detail) | Self::Pdf(detail) => write!(f, "{detail}"),
         }
     }
@@ -407,11 +411,11 @@ fn estimate_flate_bytes(raw: &[u8], row_bytes: usize, height: usize) -> Option<u
     if raw.len() > MAX_FLATE_TRY_BYTES || row_bytes == 0 {
         return None;
     }
-    if height < 4 {
+    if height < 9 {
         return Some(raw.len());
     }
-    const STRIP_ROWS: usize = 3;
-    let max_sample_rows = (256 * 1024 / row_bytes).clamp(STRIP_ROWS, 24);
+    const STRIP_ROWS: usize = 8;
+    let max_sample_rows = (256 * 1024 / row_bytes).clamp(STRIP_ROWS, 32);
     let max_strips = (max_sample_rows / STRIP_ROWS).max(1);
     let usable = height - 1;
     let strips = max_strips.min((usable / STRIP_ROWS).max(1));
@@ -757,21 +761,27 @@ fn remap_layer_overrides(
     }
     let mut remapped = Vec::with_capacity(layers.len());
     if old_ocgs.len() == new_ocgs.len() {
+        let old_index: std::collections::HashMap<(i32, i32), usize> = old_ocgs.iter().enumerate().map(|(i, &(n, g, _))| ((n, g), i)).collect();
         for &(old_num, old_gen, vis) in layers {
-            if let Some(idx) = old_ocgs.iter().position(|(n, g, _)| *n == old_num && *g == old_gen)
+            if let Some(&idx) = old_index.get(&(old_num, old_gen))
                 && let Some(&(new_num, new_gen, _)) = new_ocgs.get(idx)
             {
                 remapped.push((new_num, new_gen, vis));
             }
         }
     } else {
+        let vis_by_id: std::collections::HashMap<(i32, i32), bool> = layers.iter().map(|&(n, g, vis)| ((n, g), vis)).collect();
+        let mut old_by_name: std::collections::HashMap<Option<&str>, Vec<bool>> = std::collections::HashMap::new();
+        for (old_num, old_gen, old_name) in old_ocgs {
+            if let Some(&vis) = vis_by_id.get(&(*old_num, *old_gen)) {
+                old_by_name.entry(old_name.as_deref()).or_default().push(vis);
+            }
+        }
         let mut seen: std::collections::HashMap<Option<&str>, usize> = std::collections::HashMap::new();
         for (new_num, new_gen, new_name) in new_ocgs {
             let nth = seen.entry(new_name.as_deref()).or_insert(0);
-            if let Some((old_num, old_gen, _)) = old_ocgs.iter().filter(|(_, _, name)| name == new_name).nth(*nth)
-                && let Some(&(_, _, vis)) = layers.iter().find(|(n, g, _)| n == old_num && g == old_gen)
-            {
-                remapped.push((*new_num, *new_gen, vis));
+            if let Some(vis) = old_by_name.get(&new_name.as_deref()).and_then(|v| v.get(*nth)) {
+                remapped.push((*new_num, *new_gen, *vis));
             }
             *nth += 1;
         }
@@ -783,6 +793,10 @@ struct FilteredFixedSource {
     bytes: Arc<Vec<u8>>,
     layers: LayerOverrides,
 }
+
+/// Maximum source PDF size (512 MiB) allowed for creating an in-memory filtered copy when hiding
+/// ordinary comments while keeping Fill & Sign entries, bounding peak RAM on shared RDS hosts.
+const MAX_FILTER_COPY_BYTES: usize = 512 << 20;
 
 /// When `hide_comments` is active in the view, keep Fill & Sign marks (`FreeTextTypeWriter`,
 /// `PCFillSign`, checkmarks, signatures) in the fixed PDF while omitting every other annotation
@@ -799,23 +813,30 @@ fn keep_fill_sign_when_hiding_comments(
     password: Option<&str>,
     layers: &[(i32, i32, bool)],
     expected_pages: usize,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<FilteredFixedSource>, FixedPdfError> {
+    if is_cancelled() {
+        return Err(FixedPdfError::Cancelled);
+    }
     crate::guard(|| -> Result<Option<FilteredFixedSource>, FixedPdfError> {
         let Ok(mut cos) = Document::open_with_password(bytes.clone(), password) else {
             return Ok(None);
         };
+        if is_cancelled() {
+            return Err(FixedPdfError::Cancelled);
+        }
         if !pdfcraft_annot::has_visible_fill_sign(&cos) {
             return Ok(None);
         }
-        let pages =
-            pdfcraft_annot::page_refs(&cos).map_err(|e| FixedPdfError::Pdf(format!("could not read pages while filtering hidden comments: {e}")))?;
+        let pages = pdfcraft_annot::page_refs(&cos).map_err(|_| FixedPdfError::HiddenCommentsFilterFailed)?;
         if pages.len() != expected_pages {
-            return Err(FixedPdfError::Pdf(
-                "could not filter hidden comments on every page while preserving Fill & Sign entries; show comments before exporting".into(),
-            ));
+            return Err(FixedPdfError::HiddenCommentsFilterFailed);
         }
         let mut changed = false;
         for page_ref in pages {
+            if is_cancelled() {
+                return Err(FixedPdfError::Cancelled);
+            }
             let annots = cos.get(page_ref).as_dict().and_then(|d| d.get(b"Annots")).and_then(|a| cos.resolve(a).as_array().cloned());
             let Some(annots) = annots else {
                 continue;
@@ -840,27 +861,33 @@ fn keep_fill_sign_when_hiding_comments(
                 cos.update_dict(page_ref, |d| {
                     d.set(b"Annots".to_vec(), Object::Array(kept));
                 })
-                .map_err(|e| FixedPdfError::Pdf(format!("could not filter hidden comments: {e}")))?;
+                .map_err(|_| FixedPdfError::HiddenCommentsFilterFailed)?;
             }
         }
         if !changed {
             return Ok(Some(FilteredFixedSource { bytes: bytes.clone(), layers: Arc::new(layers.to_vec()) }));
         }
+        if is_cancelled() {
+            return Err(FixedPdfError::Cancelled);
+        }
+        if bytes.len() > MAX_FILTER_COPY_BYTES {
+            return Err(FixedPdfError::OutOfMemory);
+        }
         let old_ocgs = if layers.is_empty() { Vec::new() } else { ocg_entries(&cos) };
-        let filtered = Arc::new(
-            write_incremental(&cos, &SaveOptions::default()).map_err(|e| FixedPdfError::Pdf(format!("could not filter hidden comments: {e}")))?,
-        );
+        let filtered = Arc::new(write_incremental(&cos, &SaveOptions::default()).map_err(|_| FixedPdfError::HiddenCommentsFilterFailed)?);
+        if is_cancelled() {
+            return Err(FixedPdfError::Cancelled);
+        }
         let mapped_layers = if layers.is_empty() {
             Arc::new(Vec::new())
         } else {
-            let reopened = Document::open_with_password(filtered.clone(), password)
-                .map_err(|e| FixedPdfError::Pdf(format!("could not reopen filtered document: {e}")))?;
+            let reopened = Document::open_with_password(filtered.clone(), password).map_err(|_| FixedPdfError::HiddenCommentsFilterFailed)?;
             let new_ocgs = ocg_entries(&reopened);
             remap_layer_overrides(layers, &old_ocgs, &new_ocgs)
         };
         Ok(Some(FilteredFixedSource { bytes: filtered, layers: mapped_layers }))
     })
-    .map_err(|m| FixedPdfError::Pdf(format!("could not filter hidden comments: {m}")))?
+    .map_err(|_| FixedPdfError::HiddenCommentsFilterFailed)?
 }
 
 fn build_fixed_pdf_with_limit(
@@ -906,24 +933,26 @@ fn build_fixed_pdf_with_limit(
         Ok(())
     };
 
+    let workers = choose_workers(&src, opts.dpi);
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+
+    // Destructure `src` so replacing `render_bytes` with a filtered copy releases the original
+    // handle immediately rather than retaining two source buffers across the whole render loop.
+    let ExportSource { bytes: mut render_bytes, sizes, config: mut render_config, .. } = src;
     // Display-only view settings (accessibility reading colours, transparent overlay mode) must
     // not alter the exported page. Ordinary comments hidden in the view stay omitted, while Fill
     // & Sign marks (typed/boxed text, checkmarks, signatures) are treated as document content so
     // filled forms are never exported blank when comments are hidden.
-    let mut render_config = src.config.clone();
     render_config.reading_colors = pdfcraft_render::ReadingColors::default();
     render_config.transparent = false;
-    let mut render_bytes = src.bytes.clone();
     if render_config.hide_comments
-        && let Some(filtered) = keep_fill_sign_when_hiding_comments(&src.bytes, render_config.password.as_deref(), &render_config.layers, total)?
+        && let Some(filtered) =
+            keep_fill_sign_when_hiding_comments(&render_bytes, render_config.password.as_deref(), &render_config.layers, total, &is_cancelled)?
     {
         render_bytes = filtered.bytes;
         render_config.layers = filtered.layers;
         render_config.hide_comments = false;
     }
-
-    let workers = choose_workers(&src, opts.dpi);
-    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
 
     let mut ran_parallel = false;
     if workers > 1 {
@@ -935,7 +964,7 @@ fn build_fixed_pdf_with_limit(
             let mut handles = Vec::with_capacity(workers);
             for idx in 0..workers {
                 let tx = tx.clone();
-                let (bytes, config, sizes, used_dpis) = (&render_bytes, &render_config, &src.sizes, &used_dpis);
+                let (bytes, config, sizes, used_dpis) = (&render_bytes, &render_config, &sizes, &used_dpis);
                 let (next, stop, handed_over) = (&next, &stop, &handed_over);
                 let spawned = std::thread::Builder::new().name(format!("pdfcraft-fixed-{idx}")).spawn_scoped(s, move || {
                     let mut renderer = PageRenderer::new(bytes.clone(), config.clone());
@@ -1032,7 +1061,7 @@ fn build_fixed_pdf_with_limit(
                 return Err(FixedPdfError::Cancelled);
             }
             let mut encoded =
-                catch_unwind(AssertUnwindSafe(|| render_and_encode(&mut renderer, page, src.sizes.get(page), used_dpi, opts, cancel, None)))
+                catch_unwind(AssertUnwindSafe(|| render_and_encode(&mut renderer, page, sizes.get(page), used_dpi, opts, cancel, None)))
                     .unwrap_or_else(|_| Err(FixedPdfError::RenderPage { page: page + 1, detail: "rendering failed unexpectedly".into() }))?;
             check_budget(&mut accumulated_bytes, encoded.image.encoded_len(), page)?;
             for w in encoded.warnings.drain(..) {
@@ -1046,7 +1075,7 @@ fn build_fixed_pdf_with_limit(
     // Release source PDF bytes and page list before encryption and full serialization so peak RAM
     // does not hold both the input PDF and the serialized output concurrently.
     drop(render_bytes);
-    drop(src);
+    drop(sizes);
     drop(used_dpis);
 
     let count = i64::try_from(kids.len()).map_err(|_| FixedPdfError::Pdf("too many pages".into()))?;

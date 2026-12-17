@@ -262,10 +262,11 @@ impl PdfCraftApp {
                     v.invalidate_content();
                 }
                 let mut msg = summary(&report, deskew_only);
-                if let Some(notice) = self
-                    .session
-                    .get(doc)
-                    .and_then(|d| d.edit_notices.iter().find(|n| matches!(n, pdfcraft_engine::EditNotice::HistoryTrimmed)).cloned())
+                if report.images > 0
+                    && let Some(notice) = self
+                        .session
+                        .get(doc)
+                        .and_then(|d| d.edit_notices.iter().find(|n| matches!(n, pdfcraft_engine::EditNotice::HistoryTrimmed)).cloned())
                 {
                     msg = format!("{msg} — {}", crate::editing::notice_message(&notice));
                 }

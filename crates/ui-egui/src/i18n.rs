@@ -1315,6 +1315,10 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ),
     ("not enough memory to straighten this image", "nicht genug Speicher, um dieses Bild zu begradigen"),
     ("Older undo steps were discarded to save memory.", "Ältere Rückgängig-Schritte wurden verworfen, um Speicher zu sparen."),
+    (
+        "Could not filter hidden comments on every page while preserving Fill & Sign entries. Show comments before exporting.",
+        "Ausgeblendete Kommentare konnten nicht auf allen Seiten gefiltert werden. Blende Kommentare vor dem Export ein.",
+    ),
 ];
 
 /// This fork's German for plural wordings ([`trn`]) no catalog has as a plural: the English
