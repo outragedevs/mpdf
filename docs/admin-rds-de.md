@@ -11,7 +11,9 @@ Da `/qn` keine UAC-Abfrage anzeigt, muss der Befehl in einer **als Administrator
 ```powershell
 $msi = ".\mpdf-1.0.0-windows-x64.msi"  # Produktivpaket; Test-/CI-Pakete (*-test.<sha>-* / *-notemplates-*) nicht auf Produktivservern!
 $p = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" ALLUSERS=1 /qn /norestart" -Wait -PassThru
-$p.ExitCode
+Write-Host "msiexec ExitCode: $($p.ExitCode)"   # interaktive Prüfung
+# In einem Deployment-Skript stattdessen den Exit-Code zurückgeben:
+# exit $p.ExitCode
 ```
 
 > **Achtung bei Test- und Vorab-Paketen (`-test.<sha>` / `-notemplates`):** Windows Installer verwendet nur die numerische Version (`1.0.0`) und erlaubt Same-Version-Upgrades. Sowohl CI-Vorab-Pakete (z. B. `mpdf-1.0.0-test.abc12345-windows-x64.msi`) als auch lokale Builds ohne Vorlagen (z. B. `mpdf-1.0.0-notemplates-windows-x64.msi`) überschreiben eine bestehende Produktivinstallation derselben Version `1.0.0` stillschweigend und entfernen damit Kanzlei-Vorlagen (Deckblatt/Stempel). Keines dieser Pakete ist für Produktivserver bestimmt.
@@ -32,7 +34,7 @@ Bei Updates übernimmt das MSI für Desktop-Symbol und Kontextmenüs standardmä
 
 **Updates und Ablösung von PdfCraft:** Ein neueres MSI ersetzt eine bestehende Installation (auch eine ältere PdfCraft-Installation) im selben Kontext automatisch; bei stillen RDS-Updates erneut `ALLUSERS=1 /qn /norestart` übergeben. Ein Wechsel zwischen Benutzer- und Maschinen-Installation erfordert zuerst die Deinstallation der alten Kopie. **Hinweis:** Beim Umstieg von PdfCraft auf mPDF werden Einstellungen, angeheftete Werkzeuge und die Liste *Zuletzt geöffnet* nicht übernommen – mPDF startet pro Benutzer mit einer eigenen, frischen Konfiguration unter `mPDF`.
 
-**Wichtig zum Portable-ZIP auf RDS:** Der Portable-Modus (`portable.txt` bzw. `mPDF.portable` neben `mpdf.exe`) speichert Einstellungen, Wiederherstellungsdateien, Logs und lokale digitale IDs im gemeinsamen Ordner `mPDFData\` neben der Programmdatei und ist ausschließlich für Einzelbenutzer gedacht. Auf Mehrbenutzer-RDS-Hosts muss die MSI-Installation verwendet werden. Falls ausnahmsweise ein entpacktes ZIP maschinenweit bereitgestellt wird, muss eine **frisch entpackte** Kopie (ohne vorhandenen `mPDFData`-Ordner) in einem lokalen, für normale Benutzer schreibgeschützten Programmordner liegen (kein Download-Ordner und kein Netzlaufwerk), `portable.txt` / `mPDF.portable` gelöscht werden und anschließend das im ZIP neben `mpdf.exe` liegende Skript mit Administratorrechten ausgeführt werden (`.\register-context-menu.ps1 -AllUsers`).
+**Wichtig zum Portable-ZIP auf RDS:** Der Portable-Modus (`portable.txt` bzw. `mPDF.portable` neben `mpdf.exe`) speichert Einstellungen, Wiederherstellungsdateien, Logs und lokale digitale IDs im gemeinsamen Ordner `mPDFData\` neben der Programmdatei und ist ausschließlich für Einzelbenutzer gedacht. Auf Mehrbenutzer-RDS-Hosts muss die MSI-Installation verwendet werden. Falls ausnahmsweise ein entpacktes ZIP maschinenweit bereitgestellt wird, muss eine **frisch entpackte** Kopie (ohne vorhandenen `mPDFData`-Ordner) in einem lokalen, für normale Benutzer schreibgeschützten Programmordner liegen (kein Download-Ordner und kein Netzlaufwerk), `portable.txt` / `mPDF.portable` gelöscht werden und anschließend das im ZIP neben `mpdf.exe` liegende Skript `register-context-menu.ps1` mit `-AllUsers` als Administrator gemäß der geltenden PowerShell-Execution-Policy ausgeführt werden (siehe [Anleitung im ZIP](../packaging/windows/portable.txt)).
 
 ## 2. Dateipfade und Profil-Verhalten (Roaming vs. Lokal)
 
@@ -56,7 +58,7 @@ Im Normalbetrieb erzeugt mPDF **keine** Diagnose-Datei auf dem Desktop. Zur gezi
 setx PDFCRAFT_DIAGNOSTICS 1
 ```
 
-Nach einmaligem Ab- und Wiederanmelden dieser Benutzersitzung schreibt mPDF die Messwerte (ohne Dokumentnamen oder Inhalte) als `mpdf.log` auf den **tatsächlichen Desktop des Benutzers** (über den Windows-Known-Folder-Pfad, also auch bei aktivierter Ordnerumleitung; sonst `%USERPROFILE%\Desktop\mpdf.log`; Fallback bei nicht beschreibbarem Desktop: `%LOCALAPPDATA%\mPDF\logs\mpdf-diagnostics.log`, maximal **8 MiB**). Der tatsächlich gewählte Pfad wird zusätzlich im normalen Anwendungs-Log (`%LOCALAPPDATA%\mPDF\logs\mpdf.log`) vermerkt. Zum Abschalten im selben Benutzerkonto:
+Nach einmaligem Ab- und Wiederanmelden dieser Benutzersitzung schreibt mPDF die Messwerte (ohne Dokumentnamen oder Inhalte) als `mpdf.log` auf den **tatsächlichen Desktop des Benutzers** (über den Windows-Known-Folder-Pfad, also auch bei aktivierter Ordnerumleitung; sonst `%USERPROFILE%\Desktop\mpdf.log`; Fallback bei nicht beschreibbarem Desktop: `%LOCALAPPDATA%\mPDF\logs\mpdf-diagnostics.log`, maximal **8 MiB**). Der tatsächlich gewählte Pfad wird zusätzlich im normalen Anwendungs-Log (`%LOCALAPPDATA%\mPDF\logs\mpdf.log`) vermerkt. Zum Abschalten im selben Benutzerkonto (ebenfalls erst nach erneutem Ab- und Anmelden bzw. Neustart der Sitzung wirksam):
 
 ```powershell
 setx PDFCRAFT_DIAGNOSTICS 0
