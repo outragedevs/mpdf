@@ -1326,14 +1326,17 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("Could not encode the page image: {e}", "Seitenbild konnte nicht kodiert werden: {e}"),
     ("Could not write the non-editable PDF: {e}", "Nicht bearbeitbares PDF konnte nicht geschrieben werden: {e}"),
     (
-        "Automatically straightens slightly tilted scanned pages (±8°) in place. Pages with an OCR text layer, annotations or links, and CCITT G4 / JBIG2 / JPEG 2000 scans are skipped automatically.",
-        "Richtet leicht schiefe gescannte Seiten (±8°) direkt aus. Seiten mit OCR-Textebene, Kommentaren oder Links sowie CCITT-G4-, JBIG2- und JPEG-2000-Scans werden automatisch übersprungen.",
+        "Automatically straightens slightly tilted scanned pages (±8°) in place. Pages with an OCR text layer, annotations or links are skipped automatically.",
+        "Richtet leicht schiefe gescannte Seiten (±8°) direkt aus. Seiten mit OCR-Textebene, Kommentaren oder Links werden automatisch übersprungen.",
     ),
     (
-        "Note: pages with OCR text, annotations or links, and CCITT G4 / JBIG2 / JPEG 2000 scans are skipped automatically.",
-        "Hinweis: Seiten mit OCR-Text, Kommentaren oder Links sowie CCITT-G4-, JBIG2- und JPEG-2000-Scans werden automatisch übersprungen.",
+        "Note: straightening skips pages that already have an OCR text layer, annotations or links.",
+        "Hinweis: Beim Begradigen werden Seiten mit OCR-Textebene, Kommentaren oder Links übersprungen.",
     ),
-    ("Modified JPEG scans are re-encoded at quality 90.", "Geänderte JPEG-Scans werden mit Qualität 90 neu gespeichert."),
+    (
+        "CCITT Fax, JBIG2 and JPEG 2000 scans are skipped automatically. Modified JPEG scans are re-encoded at quality 90.",
+        "CCITT-Fax-, JBIG2- und JPEG-2000-Scans werden automatisch übersprungen. Geänderte JPEG-Scans werden mit Qualität 90 neu gespeichert.",
+    ),
 ];
 
 /// This fork's German for plural wordings ([`trn`]) no catalog has as a plural: the English
