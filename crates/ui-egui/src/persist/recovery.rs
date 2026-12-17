@@ -79,6 +79,9 @@ pub struct RecoveryStore {
     /// one instance). Unset until [`claim`](Self::claim); `Some(None)` when claiming failed
     /// (the folder can't be written, or the platform has no file locks).
     lock: Arc<OnceLock<Option<InstanceLock>>>,
+    /// Exclusive lock on `.recovery-prompt.lock` held while this instance is displaying or
+    /// completing `Dialog::Recovery`. Released on prompt completion and on [`Self::release`].
+    prompt_lock: Arc<Mutex<Option<PromptLock>>>,
     /// Whether this store has already checked/tightened its folder ACL on Windows.
     #[cfg(windows)]
     acl_checked: Arc<std::sync::atomic::AtomicBool>,
@@ -116,6 +119,20 @@ impl Drop for InstanceLock {
     }
 }
 
+/// An exclusive lock on `.recovery-prompt.lock` held while a window displays or completes
+/// `Dialog::Recovery`, preventing concurrently opened windows from showing duplicate Recovery
+/// dialogs for the same crash while allowing later windows to discover fresh crash leftovers.
+#[derive(Debug)]
+struct PromptLock {
+    file: File,
+}
+
+impl Drop for PromptLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 /// Tells this process's stores apart: tests make several, and a dropped one's lock is free.
 static CLAIMS: AtomicU64 = AtomicU64::new(0);
 /// Monotonic suffix so recovery keys never collide if a document is edited, undone to clean, and
@@ -139,6 +156,7 @@ impl RecoveryStore {
         Self {
             dir: dir.into(),
             lock: Arc::default(),
+            prompt_lock: Arc::default(),
             #[cfg(windows)]
             acl_checked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -203,6 +221,33 @@ impl RecoveryStore {
         self.sweep_stale();
     }
 
+    /// Try to claim the folder-wide `.recovery-prompt.lock` without blocking so only one window
+    /// presents `Dialog::Recovery` at a time. Never unlinks the lock file, avoiding unlink races
+    /// across concurrent startups.
+    fn try_claim_prompt_lock(&self) -> bool {
+        let mut slot = self.prompt_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.is_some() {
+            return true;
+        }
+        let path = self.dir.join(".recovery-prompt.lock");
+        let Ok(file) = File::options().read(true).write(true).create(true).truncate(false).open(&path) else {
+            return true;
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                *slot = Some(PromptLock { file });
+                true
+            }
+            Err(TryLockError::WouldBlock) => false,
+            Err(TryLockError::Error(_)) => true,
+        }
+    }
+
+    /// Release this store's `.recovery-prompt.lock` if held.
+    fn release_prompt_lock(&self) {
+        let _ = self.prompt_lock.lock().unwrap_or_else(PoisonError::into_inner).take();
+    }
+
     /// Remove stale leftovers left behind by killed processes or RDS logoffs:
     /// - `open-ack-*.txt` markers older than 1 hour,
     /// - dead `instance-*.lock` files whose exclusive lock is no longer held,
@@ -264,6 +309,7 @@ impl RecoveryStore {
     /// recovers what this one leaves unsaved. Snapshots written after this name no instance.
     /// A store never claimed can't claim afterwards.
     pub fn release(&self) {
+        self.release_prompt_lock();
         match self.lock.get() {
             Some(Some(lock)) => lock.release(),
             Some(None) => {}
@@ -1037,7 +1083,7 @@ struct PendingWrite {
 
 enum WorkerJob {
     Write(PendingWrite),
-    Remove { store: RecoveryStore, key: Option<String>, handoff: Option<String> },
+    Remove { store: RecoveryStore, key: Option<String>, handoff: Option<String>, cancel_ack: Option<String> },
 }
 
 #[derive(Default)]
@@ -1165,13 +1211,17 @@ impl AutosaveWriter {
     }
 
     /// Non-blocking cancel and removal for Undo/Redo returning a document to clean: invalidates
-    /// any queued or in-flight write for `key` immediately and schedules on-disk removal on the
-    /// background worker so the UI thread never blocks on storage.
-    fn cancel_and_remove_async(&mut self, store: RecoveryStore, key: Option<String>, handoff: Option<String>) {
-        if key.is_none() && handoff.is_none() {
+    /// any queued or in-flight write for `key` immediately and schedules on-disk removal (plus
+    /// optional handoff ack cancellation) on the background worker so the UI thread never blocks
+    /// on storage.
+    fn cancel_and_remove_async(&mut self, store: RecoveryStore, key: Option<String>, handoff: Option<String>, cancel_ack: Option<String>) {
+        if key.is_none() && handoff.is_none() && cancel_ack.is_none() {
             return;
         }
         if !self.ensure_thread() {
+            if let Some(ack) = &cancel_ack {
+                store.cancel_open_ack(ack);
+            }
             if let Some(k) = &key
                 && self.cancel_and_wait_key(k)
             {
@@ -1189,7 +1239,7 @@ impl AutosaveWriter {
             state.failed.retain(|(_, fk)| fk != k);
             self.shared.has_failures.store(!state.failed.is_empty(), Ordering::Release);
         }
-        state.pending.push_back(WorkerJob::Remove { store, key, handoff });
+        state.pending.push_back(WorkerJob::Remove { store, key, handoff, cancel_ack });
         drop(state);
         self.shared.changed.notify_all();
     }
@@ -1376,7 +1426,10 @@ fn autosave_worker(shared: Arc<WriterShared>) {
         };
         let job = match job {
             WorkerJob::Write(job) => job,
-            WorkerJob::Remove { store, key, handoff } => {
+            WorkerJob::Remove { store, key, handoff, cancel_ack } => {
+                if let Some(ack) = cancel_ack {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.cancel_open_ack(&ack)));
+                }
                 if let Some(key) = key {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.remove(&key)));
                 }
@@ -1442,21 +1495,40 @@ impl PdfCraftApp {
         self.enable_recovery_with_prompt(store, true);
     }
 
-    /// Turn on autosave into `store`; when `offer_existing` is `false` (used by secondary
-    /// `--new-window` / `--handoff` children), claims this instance's lock and sweeps stale files
-    /// without raising a duplicate Recovery dialog on top of the transferred document.
+    /// Turn on autosave into `store`; when `offer_existing` is `false` (used by `--handoff`
+    /// children so the Recovery modal never covers a transferred tab), claims this instance's lock
+    /// and sweeps stale files without offering orphaned snapshots. When `offer_existing` is
+    /// `true`, coordinates via `.recovery-prompt.lock` so concurrently opened windows never raise
+    /// a duplicate Recovery dialog while later windows still see fresh crash leftovers.
     pub fn enable_recovery_with_prompt(&mut self, store: RecoveryStore, offer_existing: bool) {
         self.flush_autosave();
+        if let Some(old) = &self.recovery {
+            old.release_prompt_lock();
+        }
         store.claim();
-        if offer_existing {
+        if offer_existing && store.try_claim_prompt_lock() {
             self.recoverable = store.list();
             if !self.recoverable.is_empty() {
                 self.dialog = Some(crate::Dialog::Recovery);
+            } else {
+                store.release_prompt_lock();
             }
         } else {
             self.recoverable.clear();
         }
         self.recovery = Some(store);
+    }
+
+    /// Release the folder-wide `.recovery-prompt.lock` once `Dialog::Recovery` is closed and no
+    /// recovery opens or recovery password prompts remain in flight.
+    pub(crate) fn sync_recovery_prompt_lock(&mut self) {
+        if let Some(store) = &self.recovery
+            && !matches!(self.dialog, Some(crate::Dialog::Recovery))
+            && !self.pending_opens.iter().any(|p| p.recovered.is_some())
+            && self.password_prompt.as_ref().is_none_or(|p| p.recovered.is_none())
+        {
+            store.release_prompt_lock();
+        }
     }
 
     /// Apply any background autosave failures reported by the writer thread so the affected
@@ -1631,16 +1703,29 @@ impl PdfCraftApp {
 
     /// Drop a document's recovery snapshot after Undo/Redo returns it to clean, without blocking
     /// the UI thread if a background autosave is currently in flight or storage is slow. Also
-    /// cancels any unconfirmed `--handoff` transfer for the document so undone edits are neither
-    /// opened by a delayed child nor preserved on exit.
+    /// cancels any unconfirmed `--handoff` transfer for the document off the UI thread so undone
+    /// edits are neither opened by a delayed child nor preserved on exit.
     pub(crate) fn forget_recovery_on_clean(&mut self, doc: pdfcraft_engine::DocId) {
-        self.cancel_pending_handoffs_for_doc(doc);
+        let pending_handoffs = self.take_pending_handoffs_for_doc(doc);
         self.recovered_paths.remove(&doc);
         let key = self.recovery_keys.remove(&doc);
         let handoff = self.orphaned_handoff_keys.remove(&doc);
+        let async_io = self.ctx.is_some() && !self.run_inline;
+        for (h_store, ack, h_name) in pending_handoffs {
+            if async_io {
+                self.autosave_writer.cancel_and_remove_async(h_store, None, h_name, ack);
+            } else {
+                if let Some(ack) = &ack {
+                    h_store.cancel_open_ack(ack);
+                }
+                if let Some(h_name) = &h_name {
+                    h_store.remove_handoff(h_name);
+                }
+            }
+        }
         let Some(store) = self.recovery.clone() else { return };
-        if self.ctx.is_some() && !self.run_inline {
-            self.autosave_writer.cancel_and_remove_async(store, key, handoff);
+        if async_io {
+            self.autosave_writer.cancel_and_remove_async(store, key, handoff, None);
         } else {
             if let Some(key) = key
                 && self.autosave_writer.cancel_and_wait_key(&key)
@@ -1741,6 +1826,10 @@ impl PdfCraftApp {
             }
         }
         self.recoverable.retain(|m| !keys.contains(&m.key));
+        if self.recoverable.is_empty() && matches!(self.dialog, Some(crate::Dialog::Recovery)) {
+            self.dialog = None;
+        }
+        self.sync_recovery_prompt_lock();
     }
 
     /// The most recently opened tab came from `meta`: keep its recovery entry and path.
@@ -1800,6 +1889,10 @@ impl PdfCraftApp {
             }
         }
         self.recoverable.retain(|m| !keys.contains(&m.key));
+        if self.recoverable.is_empty() && matches!(self.dialog, Some(crate::Dialog::Recovery)) {
+            self.dialog = None;
+        }
+        self.sync_recovery_prompt_lock();
     }
 
     /// Clean shutdown: documents were saved or discarded, so nothing needs recovering.
@@ -1820,98 +1913,159 @@ impl PdfCraftApp {
     }
 }
 
-/// Copy `src` to `dst` without overwriting an existing destination, so the new file inherits
-/// `dst`'s parent directory ACL (unlike `rename` on NTFS, which keeps the source file's ACL).
+/// Copy `src` to a fresh temporary file inside `target`, sync it to disk, and return its path so
+/// callers can publish complete files atomically via `rename`. Because the temp file is created
+/// inside `target`, it inherits `target`'s owner-only ACL on Windows (unlike renaming directly
+/// from `legacy`, which preserves the source file's ACL).
 #[cfg(any(windows, test))]
-fn copy_file_new(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn stage_migrated_file(src: &Path, target: &Path, dst_name: &str, seq: u64) -> std::io::Result<PathBuf> {
+    let tmp = target.join(format!(".{dst_name}.pdfcraft-migrate-{}-{seq}.tmp", std::process::id()));
     let mut reader = File::open(src)?;
-    let mut writer = File::options().write(true).create_new(true).open(dst)?;
-    std::io::copy(&mut reader, &mut writer)?;
-    let _ = writer.sync_all();
-    Ok(())
+    let write_res = (|| -> std::io::Result<()> {
+        let mut writer = File::options().write(true).create_new(true).open(&tmp)?;
+        std::io::copy(&mut reader, &mut writer)?;
+        writer.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(tmp)
 }
 
-/// Migrate orphaned crash-recovery snapshots and handoff bundles from a legacy shared
-/// `mPDFData/Recovery` directory into the per-user `target` directory, migrating only regular
-/// files approved by `allow_file` (on Windows: owned by the current user's SID) whose owning
-/// instance lock is no longer live.
+/// Migrate orphaned crash-recovery snapshots (`.pdf` + optional `.json`) and handoff bundles
+/// (`handoff-*.bin` + optional `.meta`) from a legacy shared `mPDFData/Recovery` directory into
+/// the per-user `target` directory.
+///
+/// - Calls `prepare_target` first (on Windows: creates `target` and verifies its owner-only ACL);
+///   if that fails, aborts without copying or removing any source files.
+/// - Serializes concurrent startups of the same user with `target/.migrate.lock`.
+/// - Checks `allow_file` BEFORE reading any bytes from a file (on Windows: checks file owner SID).
+/// - Reads sidecar metadata via bounded `read_meta` / `read_handoff_meta` (64 KiB cap) and still
+///   migrates metadata-less or corrupt-metadata `.pdf` / `handoff-*.bin` files owned by the user.
+/// - Stages complete copies into temp files inside `target` and publishes atomically, never
+///   overwriting or deleting an existing file in `target`, and removes source files only after
+///   the destination files are published.
 #[cfg(any(windows, test))]
-fn migrate_legacy_recovery_files(legacy: &Path, target: &Path, mut allow_file: impl FnMut(&Path) -> bool) {
+fn migrate_legacy_recovery_files(legacy: &Path, target: &Path, prepare_target: impl FnOnce() -> bool, mut allow_file: impl FnMut(&Path) -> bool) {
     if !std::fs::symlink_metadata(legacy).is_ok_and(|m| m.is_dir()) {
         return;
     }
     let Ok(entries) = std::fs::read_dir(legacy) else { return };
+    let candidates: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    if candidates.is_empty() {
+        let _ = std::fs::remove_dir(legacy);
+        return;
+    }
+    if !prepare_target() {
+        return;
+    }
+    let lock_path = target.join(".migrate.lock");
+    let Ok(lock_file) = File::options().read(true).write(true).create(true).truncate(false).open(&lock_path) else {
+        return;
+    };
+    if lock_file.try_lock().is_err() {
+        return;
+    }
     let legacy_store = RecoveryStore::new(legacy);
-    let target_store = RecoveryStore::new(target);
-    let mut target_ready = false;
-    for entry in entries.flatten() {
-        let sidecar = entry.path();
-        if !std::fs::symlink_metadata(&sidecar).is_ok_and(|m| m.is_file()) {
-            continue;
-        }
-        let Some(file_name) = sidecar.file_name().and_then(std::ffi::OsStr::to_str) else { continue };
-        let pair = if let Some(stem) = file_name.strip_suffix(".json") {
-            let Ok(text) = std::fs::read_to_string(&sidecar) else { continue };
-            let Ok(meta) = serde_json::from_str::<RecoveryMeta>(&text) else { continue };
-            if meta.key != stem || legacy_store.instance_lock_is_live(meta.instance.as_deref(), false) {
-                continue;
-            }
-            (legacy.join(format!("{stem}.pdf")), format!("{stem}.pdf"), file_name.to_owned())
-        } else if let Some(stem) = file_name.strip_suffix(".meta")
-            && RecoveryStore::is_handoff_name(stem)
-        {
-            let Ok(text) = std::fs::read_to_string(&sidecar) else { continue };
-            let Ok(meta) = serde_json::from_str::<HandoffMeta>(&text) else { continue };
-            if legacy_store.instance_lock_is_live(meta.instance.as_deref(), false) {
-                continue;
-            }
-            (legacy.join(format!("{stem}.bin")), format!("{stem}.bin"), file_name.to_owned())
-        } else {
-            continue;
-        };
-        let (data_src, data_name, sidecar_name) = pair;
+    let mut seq = 0u64;
+    for data_src in candidates {
         if !std::fs::symlink_metadata(&data_src).is_ok_and(|m| m.is_file()) {
             continue;
         }
-        if !allow_file(&sidecar) || !allow_file(&data_src) {
+        let ext = data_src.extension().and_then(std::ffi::OsStr::to_str);
+        let Some(stem) = data_src.file_stem().and_then(std::ffi::OsStr::to_str) else { continue };
+        let (sidecar_ext, is_handoff) = if ext == Some("pdf") {
+            ("json", false)
+        } else if ext == Some("bin") && RecoveryStore::is_handoff_name(stem) {
+            ("meta", true)
+        } else {
+            continue;
+        };
+        // Verify ownership BEFORE reading any bytes from either data or metadata.
+        if !allow_file(&data_src) {
             continue;
         }
-        if !target_ready {
-            if target_store.create_dir().is_err() {
-                return;
+        let sidecar_src = data_src.with_extension(sidecar_ext);
+        let has_sidecar = std::fs::symlink_metadata(&sidecar_src).is_ok_and(|m| m.is_file());
+        let migrate_sidecar = if has_sidecar {
+            if !allow_file(&sidecar_src) {
+                continue;
             }
-            target_ready = true;
-        }
-        let data_dst = target.join(&data_name);
-        let sidecar_dst = target.join(&sidecar_name);
-        if data_dst.exists() || sidecar_dst.exists() {
+            if is_handoff {
+                match read_handoff_meta(&sidecar_src) {
+                    Ok(meta) if legacy_store.instance_lock_is_live(meta.instance.as_deref(), false) => continue,
+                    Ok(_) => true,
+                    Err(_) => false,
+                }
+            } else {
+                match read_meta(&sidecar_src) {
+                    Ok(meta) if meta.key == stem && legacy_store.instance_lock_is_live(meta.instance.as_deref(), false) => continue,
+                    Ok(meta) if meta.key == stem => true,
+                    Ok(_) | Err(_) => false,
+                }
+            }
+        } else {
+            false
+        };
+        let Some(data_name) = data_src.file_name().and_then(std::ffi::OsStr::to_str) else { continue };
+        let data_dst = target.join(data_name);
+        let sidecar_dst = target.join(format!("{stem}.{sidecar_ext}"));
+        if data_dst.exists() || (migrate_sidecar && sidecar_dst.exists()) {
             continue;
         }
-        if copy_file_new(&data_src, &data_dst).is_err() {
+        seq = seq.saturating_add(1);
+        let Ok(data_tmp) = stage_migrated_file(&data_src, target, data_name, seq) else { continue };
+        let sidecar_tmp = if migrate_sidecar {
+            seq = seq.saturating_add(1);
+            let sidecar_name = format!("{stem}.{sidecar_ext}");
+            match stage_migrated_file(&sidecar_src, target, &sidecar_name, seq) {
+                Ok(tmp) => Some(tmp),
+                Err(_) => {
+                    let _ = std::fs::remove_file(&data_tmp);
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        if std::fs::rename(&data_tmp, &data_dst).is_err() {
+            let _ = std::fs::remove_file(&data_tmp);
+            if let Some(tmp) = sidecar_tmp {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            continue;
+        }
+        if let Some(tmp) = sidecar_tmp
+            && std::fs::rename(&tmp, &sidecar_dst).is_err()
+        {
+            let _ = std::fs::remove_file(&tmp);
             let _ = std::fs::remove_file(&data_dst);
             continue;
         }
-        if copy_file_new(&sidecar, &sidecar_dst).is_err() {
-            let _ = std::fs::remove_file(&sidecar_dst);
-            let _ = std::fs::remove_file(&data_dst);
-            continue;
+        if migrate_sidecar {
+            let _ = std::fs::remove_file(&sidecar_src);
         }
-        let _ = std::fs::remove_file(&sidecar);
         let _ = std::fs::remove_file(&data_src);
     }
+    let _ = lock_file.unlock();
     let _ = std::fs::remove_dir(legacy);
 }
 
 /// One-time Windows portable upgrade migration from `mPDFData/Recovery` to `mPDFData/Recovery-<SID>`,
-/// transferring only snapshots owned by `me` so other accounts' files are never exposed or touched.
+/// transferring only snapshots owned by `me` after confirming `target`'s owner-only ACL.
 #[cfg(windows)]
 fn migrate_legacy_portable_recovery(portable_data: &Path, target: &Path, me: &str) {
     static MIGRATED: std::sync::Once = std::sync::Once::new();
     MIGRATED.call_once(|| {
         let legacy = portable_data.join("Recovery");
-        migrate_legacy_recovery_files(&legacy, target, |path| {
-            pdfcraft_platform::owner_only::sddl_of(path).is_ok_and(|sddl| pdfcraft_platform::owner_only::is_owned_by(&sddl, me))
-        });
+        migrate_legacy_recovery_files(
+            &legacy,
+            target,
+            || std::fs::create_dir_all(target).is_ok() && pdfcraft_platform::owner_only::restrict_dir_to_owner(target, me).is_ok(),
+            |path| pdfcraft_platform::owner_only::sddl_of(path).is_ok_and(|sddl| pdfcraft_platform::owner_only::is_owned_by(&sddl, me)),
+        );
     });
 }
 
@@ -2967,20 +3121,86 @@ mod async_autosave_tests {
         let live_meta = RecoveryMeta { key: "live-snap".into(), name: "Live.pdf".into(), instance: live_store.instance(), ..mine_meta.clone() };
         live_store.write(&live_meta, b"%PDF-1.4 live").unwrap();
 
-        migrate_legacy_recovery_files(&legacy, &target, |path| {
-            path.file_name().and_then(std::ffi::OsStr::to_str).is_some_and(|n| !n.starts_with("other-snap"))
-        });
+        // 4. Owned metadata-less `.pdf` (interrupted write) -> must still migrate.
+        std::fs::write(legacy.join("orphan-no-meta.pdf"), b"%PDF-1.4 orphan").unwrap();
+
+        // If target ACL cannot be confirmed (`prepare_target` returns false), nothing moves.
+        migrate_legacy_recovery_files(&legacy, &target, || false, |_| true);
+        assert!(legacy.join("mine-snap.pdf").exists(), "failed ACL verification keeps source untouched");
+        assert!(!target.exists(), "failed ACL verification does not copy files");
+
+        migrate_legacy_recovery_files(
+            &legacy,
+            &target,
+            || std::fs::create_dir_all(&target).is_ok(),
+            |path| path.file_name().and_then(std::ffi::OsStr::to_str).is_some_and(|n| !n.starts_with("other-snap")),
+        );
 
         let migrated = RecoveryStore::new(&target);
         migrated.claim();
         let keys: Vec<String> = migrated.list().into_iter().map(|m| m.key).collect();
         assert!(keys.contains(&"mine-snap".to_string()), "owned orphaned snapshot migrated: {keys:?}");
         assert!(keys.contains(&mine_handoff), "owned orphaned handoff migrated: {keys:?}");
+        assert!(keys.contains(&"orphan-no-meta".to_string()), "owned metadata-less pdf migrated: {keys:?}");
         assert!(!keys.contains(&"other-snap".to_string()), "other user's snapshot must not migrate");
         assert!(!keys.contains(&"live-snap".to_string()), "live instance snapshot must not migrate");
         assert!(legacy.join("other-snap.json").exists(), "other user's snapshot stays in legacy");
         assert!(legacy.join("live-snap.json").exists(), "live snapshot stays in legacy");
         assert!(!legacy.join("mine-snap.json").exists(), "migrated snapshot removed from legacy");
+        assert!(!legacy.join("orphan-no-meta.pdf").exists(), "migrated orphan pdf removed from legacy");
         drop(live_store);
+    }
+
+    #[test]
+    fn prompt_lock_blocks_duplicate_recovery_modal_and_allows_later_crash_discovery() {
+        let dir = TestDir::new();
+        let pdf = include_bytes!("../../tests/data/form.pdf");
+
+        // Crash 1 leaves a snapshot behind.
+        let crashed1_store = RecoveryStore::new(dir.path());
+        let mut crashed1 = crate::PdfCraftApp::new();
+        crashed1.enable_recovery(crashed1_store.clone());
+        crashed1.open_bytes("first.pdf", Some("/tmp/first.pdf".into()), pdf.to_vec()).unwrap();
+        let id1 = crashed1.views[0].id;
+        crashed1.session.apply(id1, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
+        crashed1.autosave_now();
+        crashed1_store.release();
+        drop(crashed1);
+
+        // Window A starts and shows Dialog::Recovery (holding `.recovery-prompt.lock`).
+        let store_a = RecoveryStore::new(dir.path());
+        let mut win_a = crate::PdfCraftApp::new();
+        win_a.enable_recovery(store_a.clone());
+        assert_eq!(win_a.dialog, Some(crate::Dialog::Recovery));
+        assert_eq!(win_a.recoverable.len(), 1);
+
+        // Window B starts while Window A's Recovery dialog is still unanswered: must NOT duplicate.
+        let store_b = RecoveryStore::new(dir.path());
+        let mut win_b = crate::PdfCraftApp::new();
+        win_b.enable_recovery(store_b.clone());
+        assert_eq!(win_b.dialog, None, "concurrent window must not duplicate active Recovery dialog");
+        assert!(win_b.recoverable.is_empty());
+
+        // Window A recovers Doc 1 -> sidecar adopted and prompt lock released.
+        let key1 = win_a.recoverable[0].key.clone();
+        win_a.recover(&[key1]);
+        assert_eq!(win_a.dialog, None);
+
+        // Later, Window B edits Doc 2 and crashes while Window A is still alive.
+        win_b.open_bytes("second.pdf", Some("/tmp/second.pdf".into()), pdf.to_vec()).unwrap();
+        let id2 = win_b.views[0].id;
+        win_b.session.apply(id2, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
+        win_b.autosave_now();
+        store_b.release();
+        drop(win_b);
+
+        // Window C starts while Window A is still alive: discovers Window B's new crash leftover
+        // without re-offering Window A's live document!
+        let store_c = RecoveryStore::new(dir.path());
+        let mut win_c = crate::PdfCraftApp::new();
+        win_c.enable_recovery(store_c.clone());
+        assert_eq!(win_c.dialog, Some(crate::Dialog::Recovery));
+        assert_eq!(win_c.recoverable.len(), 1);
+        assert_eq!(win_c.recoverable[0].name, "second.pdf");
     }
 }

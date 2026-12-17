@@ -105,14 +105,12 @@ fn a_relaunch_runs_this_program_with_the_rest_of_its_environment() {
     assert_eq!(args_of(&sec_unsaved), ["--new-window", "--relaunch-secondary"]);
     let parsed_sec_unsaved = super::startup::Arguments::parse(args_of(&sec_unsaved).into_iter().map(str::to_owned));
     assert!(parsed_sec_unsaved.new_window && !parsed_sec_unsaved.relaunch_primary && parsed_sec_unsaved.relaunch_secondary);
-    // Standalone `--new-window` after a crash (no other window running) still offers recovery;
-    // a secondary window alongside an active window or a `--handoff` child skips the duplicate
-    // prompt, while any wgpu restart always offers recovery.
-    assert!(super::should_offer_recovery_on_startup(false, false, false, false));
-    assert!(super::should_offer_recovery_on_startup(true, false, false, false));
-    assert!(!super::should_offer_recovery_on_startup(true, true, false, false));
-    assert!(!super::should_offer_recovery_on_startup(true, false, true, false));
-    assert!(super::should_offer_recovery_on_startup(true, true, false, true));
+    // Normal launches, `--new-window`, and wgpu restarts all check recovery (cross-window
+    // duplicate prompts are coordinated by `RecoveryStore`'s prompt lock); only `--handoff`
+    // children skip the prompt so the modal doesn't cover the transferred tab.
+    assert!(super::should_offer_recovery_on_startup(false, false));
+    assert!(!super::should_offer_recovery_on_startup(true, false));
+    assert!(super::should_offer_recovery_on_startup(false, true));
 }
 
 /// Launched with `--control`, the relaunch keeps the control channel on, at the same file: the

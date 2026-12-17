@@ -579,7 +579,10 @@ impl crate::PdfCraftApp {
     /// Cancel any in-flight background handoff staging AND any unconfirmed launched handoff move
     /// for document `doc_id` (e.g. after Apply Redactions, Sanitize or Remove Hidden Information
     /// invalidates pre-edit copies so an unredacted bundle cannot be committed by a child window).
-    pub(crate) fn cancel_pending_handoffs_for_doc(&mut self, doc_id: DocId) {
+    /// Cancel in-flight handoff staging workers for `doc_id` and detach any launched, unconfirmed
+    /// `--handoff` transfers so callers can cancel their ack markers and delete their bundles
+    /// (either synchronously or on a background worker).
+    pub(crate) fn take_pending_handoffs_for_doc(&mut self, doc_id: DocId) -> Vec<(crate::RecoveryStore, Option<String>, Option<String>)> {
         self.pending_handoff_stages.retain(|stage| {
             if stage.doc_id != doc_id {
                 return true;
@@ -587,18 +590,27 @@ impl crate::PdfCraftApp {
             stage.cancelled.store(true, std::sync::atomic::Ordering::Release);
             false
         });
+        let mut removed = Vec::new();
         self.pending_window_moves.retain(|pending| {
             if pending.doc_id != doc_id || pending.confirmed.is_some() || pending.handoff_name.is_none() {
                 return true;
             }
-            if let Some(ack) = &pending.ack_name {
-                pending.store.cancel_open_ack(ack);
-            }
-            if let Some(handoff) = &pending.handoff_name {
-                pending.store.remove_handoff(handoff);
-            }
+            removed.push((pending.store.clone(), pending.ack_name.clone(), pending.handoff_name.clone()));
             false
         });
+        removed
+    }
+
+    /// Cancel any in-flight or unconfirmed `--handoff` transfers for `doc_id` synchronously.
+    pub(crate) fn cancel_pending_handoffs_for_doc(&mut self, doc_id: DocId) {
+        for (store, ack, handoff) in self.take_pending_handoffs_for_doc(doc_id) {
+            if let Some(ack) = &ack {
+                store.cancel_open_ack(ack);
+            }
+            if let Some(handoff) = &handoff {
+                store.remove_handoff(handoff);
+            }
+        }
     }
 
     /// Cancel unlaunched handoff staging workers and remove plain-path confirmation markers when

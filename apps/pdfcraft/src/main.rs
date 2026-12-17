@@ -319,7 +319,6 @@ fn main() -> eframe::Result {
     // cannot be created or locked, fail safe into read-only mode so two windows never race on
     // `app.ron`, and inform the user.
     let mut read_only_settings = false;
-    let mut another_window_running = false;
     let mut settings_lock_error = None;
     let settings_owner = std::sync::Arc::new(std::sync::Mutex::new(settings_dir().and_then(|dir| match try_claim_settings_owner(&dir) {
         Ok(Some(owner)) => {
@@ -328,7 +327,6 @@ fn main() -> eframe::Result {
         }
         Ok(None) => {
             read_only_settings = true;
-            another_window_running = true;
             None
         }
         Err(e) => {
@@ -373,7 +371,6 @@ fn main() -> eframe::Result {
         relaunch_primary,
         relaunch_secondary,
         read_only_settings,
-        another_window_running,
         settings_lock_error,
         window_pos,
         window_pos_physical,
@@ -986,8 +983,6 @@ struct Launch {
     /// Another mPDF instance currently owns `settings.lock` (or locking failed), so this window
     /// inherits `app.ron` read-only and never overwrites it.
     read_only_settings: bool,
-    /// True when `settings.lock` was actively held by another running mPDF window (`WouldBlock`).
-    another_window_running: bool,
     /// Error encountered while claiming `settings.lock`, surfaced to the user on startup.
     settings_lock_error: Option<String>,
     /// `--window-pos X,Y` or `--window-pos-px X,Y`: explicit starting position.
@@ -1034,22 +1029,17 @@ impl Launch {
         self.new_window && !self.relaunch_primary
     }
 
-    /// Whether this launch should offer orphaned recovery snapshots on startup: primary launches,
-    /// standalone `--new-window` launches when no other window is running, and wgpu restarts all
-    /// offer recovery; only secondary `--new-window` windows launched alongside an active window
-    /// or `--handoff` children skip the duplicate prompt.
+    /// Whether this launch should check for orphaned recovery snapshots on startup: only
+    /// `--handoff` children skip the prompt so the modal never steals focus from a torn-off tab;
+    /// duplicate prompts across concurrent windows are coordinated by `RecoveryStore`'s prompt
+    /// lock, so new windows still discover fresh crash leftovers from later secondary crashes.
     fn offer_recovery_on_startup(&self) -> bool {
-        should_offer_recovery_on_startup(
-            self.secondary_window(),
-            self.another_window_running,
-            self.handoff.is_some(),
-            self.relaunch_primary || self.relaunch_secondary || self.restart_files.is_some(),
-        )
+        should_offer_recovery_on_startup(self.handoff.is_some(), self.relaunch_primary || self.relaunch_secondary || self.restart_files.is_some())
     }
 }
 
-fn should_offer_recovery_on_startup(secondary_window: bool, another_window_running: bool, is_handoff: bool, is_restart: bool) -> bool {
-    is_restart || (!is_handoff && !(secondary_window && another_window_running))
+fn should_offer_recovery_on_startup(is_handoff: bool, is_restart: bool) -> bool {
+    is_restart || !is_handoff
 }
 
 /// Decode `png` as a [`winit::window::Icon`] for the Windows taskbar and Alt+Tab (`ICON_BIG`).
@@ -1258,7 +1248,6 @@ fn app_creator<'a>(
         relaunch_primary: _,
         relaunch_secondary: _,
         read_only_settings,
-        another_window_running: _,
         settings_lock_error,
         window_pos,
         #[cfg(not(target_os = "macos"))]

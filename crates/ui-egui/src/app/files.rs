@@ -1457,6 +1457,7 @@ impl PdfCraftApp {
         if self.recoverable.is_empty() && matches!(self.dialog, Some(crate::Dialog::Recovery)) {
             self.dialog = None;
         }
+        self.sync_recovery_prompt_lock();
         Ok(())
     }
 

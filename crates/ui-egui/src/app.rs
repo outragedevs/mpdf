@@ -905,6 +905,7 @@ impl PdfCraftApp {
         }
         self.poll_pending_destinations();
         self.poll_pending_opens();
+        self.sync_recovery_prompt_lock();
         self.drain_deferred_os_events();
         self.show_reveal_errors();
         self.poll_pending_window_moves(ctx);
