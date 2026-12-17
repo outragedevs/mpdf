@@ -1169,6 +1169,9 @@ struct WriterState {
     latest_seq: HashMap<String, u64>,
     /// Failed writes `(doc, key)` waiting to be polled on the UI thread.
     failed: Vec<(pdfcraft_engine::DocId, String)>,
+    /// Snapshot keys whose background `WorkerJob::Remove` has finished, waiting to be pruned from
+    /// `PdfCraftApp::pending_clean_keys`.
+    removed_keys: Vec<String>,
     next_seq: u64,
     closed: bool,
     exited: bool,
@@ -1185,6 +1188,8 @@ struct WriterShared {
     /// Fast-path flag so per-frame `poll_autosave_failures` avoids taking the mutex when no write
     /// has failed.
     has_failures: AtomicBool,
+    /// Fast-path flag so per-frame pruning avoids taking the mutex when no removal finished.
+    has_removed: AtomicBool,
 }
 
 /// Single ordered background writer for periodic recovery snapshots.
@@ -1404,6 +1409,16 @@ impl AutosaveWriter {
         std::mem::take(&mut state.failed)
     }
 
+    /// Drain snapshot keys whose background removal has finished without blocking.
+    fn take_removed_keys(&self) -> Vec<String> {
+        if !self.shared.has_removed.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut state = lock_writer(&self.shared.state);
+        self.shared.has_removed.store(false, Ordering::Release);
+        std::mem::take(&mut state.removed_keys)
+    }
+
     #[cfg(test)]
     fn set_write_hook(&self, hook: Option<WriteHook>) {
         lock_writer(&self.shared.state).write_hook = hook;
@@ -1493,8 +1508,8 @@ fn autosave_worker(shared: Arc<WriterShared>) {
         let job = match job {
             WorkerJob::Write(job) => job,
             WorkerJob::Remove { store, key, handoff } => {
-                if let Some(key) = key {
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.remove(&key)));
+                if let Some(key) = &key {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.remove(key)));
                 }
                 if let Some(handoff) = handoff {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.remove_handoff(&handoff)));
@@ -1502,6 +1517,10 @@ fn autosave_worker(shared: Arc<WriterShared>) {
                 {
                     let mut state = lock_writer(&shared.state);
                     state.in_flight_remove = false;
+                    if let Some(key) = key {
+                        state.removed_keys.push(key);
+                        shared.has_removed.store(true, Ordering::Release);
+                    }
                     shared.changed.notify_all();
                 }
                 continue;
@@ -1603,6 +1622,13 @@ impl PdfCraftApp {
                 true
             }
         });
+        let removed = self.autosave_writer.take_removed_keys();
+        if !removed.is_empty() {
+            self.pending_clean_keys.retain(|_, keys| {
+                keys.retain(|k| !removed.contains(k));
+                !keys.is_empty()
+            });
+        }
         if self.recovery_scan_pending
             && self.dialog.is_none()
             && let Some(store) = self.recovery.clone()
@@ -1616,7 +1642,14 @@ impl PdfCraftApp {
                 self.last_recovery_scan_poll = Some(now);
                 if store.try_claim_prompt_lock() {
                     self.recovery_scan_pending = false;
-                    self.recoverable = store.list();
+                    let own_keys: std::collections::HashSet<&str> =
+                        self.recovery_keys.values().chain(self.orphaned_handoff_keys.values()).map(String::as_str).collect();
+                    let own_inst = store.instance();
+                    self.recoverable = store
+                        .list()
+                        .into_iter()
+                        .filter(|m| !own_keys.contains(m.key.as_str()) && (own_inst.is_none() || m.instance != own_inst))
+                        .collect();
                     if !self.recoverable.is_empty() {
                         self.dialog = Some(crate::Dialog::Recovery);
                         return;

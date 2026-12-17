@@ -1319,6 +1319,10 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Could not filter hidden comments on every page while preserving Fill & Sign entries. Show comments before exporting.",
         "Ausgeblendete Kommentare konnten nicht auf allen Seiten gefiltert werden. Blende Kommentare vor dem Export ein.",
     ),
+    (
+        "Could not finish moving this document to a new window. Please try again from the original window.",
+        "Das Verschieben dieses Dokuments in ein neues Fenster konnte nicht abgeschlossen werden. Bitte versuche es im ursprünglichen Fenster erneut.",
+    ),
 ];
 
 /// This fork's German for plural wordings ([`trn`]) no catalog has as a plural: the English
