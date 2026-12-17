@@ -2202,9 +2202,9 @@ mod tests {
         // and cancel_open_ack cannot overwrite an already-committed ack.
         let lock_ack = cancel_proto_store.create_open_ack().unwrap();
         cancel_proto_store.cancel_open_ack(&lock_ack);
-        assert!(!cancel_proto_store.commit_open_ack_if_pending(&lock_ack, Some("abc")));
+        assert_eq!(cancel_proto_store.commit_open_ack_if_pending(&lock_ack, Some("abc")), crate::persist::recovery::OpenAckCommit::Cancelled);
         let lock_ack2 = cancel_proto_store.create_open_ack().unwrap();
-        assert!(cancel_proto_store.commit_open_ack_if_pending(&lock_ack2, Some("def")));
+        assert_eq!(cancel_proto_store.commit_open_ack_if_pending(&lock_ack2, Some("def")), crate::persist::recovery::OpenAckCommit::Committed);
         cancel_proto_store.cancel_open_ack(&lock_ack2);
         assert_eq!(cancel_proto_store.poll_open_ack(&lock_ack2), crate::OpenAckState::Opened(Some("def".into())));
 

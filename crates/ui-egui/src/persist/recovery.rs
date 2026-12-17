@@ -693,6 +693,20 @@ pub enum OpenAckState {
     Failed,
 }
 
+/// Outcome of [`RecoveryStore::commit_open_ack_if_pending`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenAckCommit {
+    /// The marker was `"pending"` and has been transitioned atomically to `"ok"`.
+    Committed,
+    /// The source window explicitly marked the handoff `"cancel"`; the marker has been removed
+    /// and the caller may discard the handoff bundle as well.
+    Cancelled,
+    /// The marker was missing, unreadable, or in another state (e.g. swept > 1 h after a crash);
+    /// the caller should abort without deleting the handoff bundle so no copy of unsaved work is
+    /// lost.
+    Missing,
+}
+
 /// Whether `name` is one [`RecoveryStore::write_restart_files`] could have given: a plain file name
 /// in the recovery folder, so a name from the command line never reads or removes another file.
 fn is_restart_list_name(name: &str) -> bool {
@@ -896,28 +910,26 @@ impl RecoveryStore {
 
     /// Atomically transition an open-confirmation marker from `"pending"` to `"ok:<fp>"` (or
     /// `"ok"`), serialized against [`Self::cancel_open_ack`] with an exclusive file lock.
-    /// Returns `false` if the marker is missing (e.g. swept after > 1 h or removed on parent
-    /// timeout), unreadable, or no longer `"pending"` (e.g. cancelled by the source window), in
-    /// which case any `"cancel"` marker is removed so the caller can roll back cleanly.
-    pub fn commit_open_ack_if_pending(&self, name: &str, fingerprint: Option<&str>) -> bool {
+    /// Distinguishes an explicit `"cancel"` ([`OpenAckCommit::Cancelled`]) from a missing/swept
+    /// marker ([`OpenAckCommit::Missing`]) so callers only delete the source handoff bundle on an
+    /// explicit cancellation.
+    pub fn commit_open_ack_if_pending(&self, name: &str, fingerprint: Option<&str>) -> OpenAckCommit {
         use std::io::{Read, Seek, SeekFrom, Write};
         if !Self::is_open_ack_name(name) {
-            return false;
+            return OpenAckCommit::Missing;
         }
         let path = self.dir.join(name);
         if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-            return false;
+            return OpenAckCommit::Missing;
         }
         let Ok(mut file) = File::options().read(true).write(true).open(&path) else {
-            return false;
+            return OpenAckCommit::Missing;
         };
         let locked = file.lock().is_ok();
         let mut buf = String::new();
         let _ = (&file).take(MAX_OPEN_ACK_BYTES).read_to_string(&mut buf);
         let state = buf.trim();
-        let pending = state == "pending";
-        let cancelled = state == "cancel";
-        if pending {
+        let outcome = if state == "pending" {
             let payload = match fingerprint {
                 Some(fp) if !fp.is_empty() => format!("ok:{fp}\n"),
                 _ => "ok\n".to_owned(),
@@ -925,15 +937,20 @@ impl RecoveryStore {
             if file.seek(SeekFrom::Start(0)).is_ok() && file.set_len(0).is_ok() && file.write_all(payload.as_bytes()).is_ok() {
                 let _ = file.sync_all();
             }
-        }
+            OpenAckCommit::Committed
+        } else if state == "cancel" {
+            OpenAckCommit::Cancelled
+        } else {
+            OpenAckCommit::Missing
+        };
         if locked {
             let _ = file.unlock();
         }
         drop(file);
-        if cancelled {
+        if outcome == OpenAckCommit::Cancelled {
             let _ = std::fs::remove_file(&path);
         }
-        pending
+        outcome
     }
 
     /// Whether the source window explicitly cancelled this handoff (`"cancel"`). Removes the
@@ -1790,6 +1807,13 @@ impl PdfCraftApp {
         // Saved (to a destination the user chose), closed or reloaded from its file: the path is
         // no longer only what the sidecar said.
         self.recovered_paths.remove(&doc);
+        if let (Some(store), Some(keys)) = (&self.recovery, self.pending_clean_keys.remove(&doc)) {
+            for key in keys {
+                if self.autosave_writer.cancel_and_wait_key(&key) {
+                    store.remove(&key);
+                }
+            }
+        }
         self.drop_recovery_snapshot(doc);
     }
 
@@ -1831,39 +1855,42 @@ impl PdfCraftApp {
         let handoff = self.orphaned_handoff_keys.remove(&doc);
         let async_io = self.ctx.is_some() && !self.run_inline;
         if !pending_handoffs.is_empty() {
+            let run_cancels = |items: Vec<(RecoveryStore, Option<String>, Option<String>)>| {
+                for (h_store, ack, h_name) in items {
+                    if let Some(ack) = &ack {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h_store.cancel_open_ack(ack)));
+                    }
+                    if let Some(h_name) = &h_name {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h_store.remove_handoff(h_name)));
+                    }
+                }
+            };
             if async_io {
+                let fallback = pending_handoffs.clone();
                 let done = Arc::new((Mutex::new(false), Condvar::new()));
                 let done_bg = done.clone();
                 let spawn = std::thread::Builder::new().name("pdfcraft-cancel-handoff".into()).spawn(move || {
-                    for (h_store, ack, h_name) in pending_handoffs {
-                        if let Some(ack) = &ack {
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h_store.cancel_open_ack(ack)));
-                        }
-                        if let Some(h_name) = &h_name {
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h_store.remove_handoff(h_name)));
-                        }
-                    }
+                    run_cancels(pending_handoffs);
                     let mut g = done_bg.0.lock().unwrap_or_else(PoisonError::into_inner);
                     *g = true;
                     done_bg.1.notify_all();
                 });
                 match spawn {
                     Ok(handle) => self.pending_handoff_cancels.push(PendingHandoffCancel { doc, done, handle: Some(handle) }),
-                    Err(e) => log::warn!("could not start handoff cancel thread: {e}"),
+                    Err(e) => {
+                        log::warn!("could not start handoff cancel thread: {e}; cancelling inline");
+                        run_cancels(fallback);
+                    }
                 }
             } else {
-                for (h_store, ack, h_name) in pending_handoffs {
-                    if let Some(ack) = &ack {
-                        h_store.cancel_open_ack(ack);
-                    }
-                    if let Some(h_name) = &h_name {
-                        h_store.remove_handoff(h_name);
-                    }
-                }
+                run_cancels(pending_handoffs);
             }
         }
         let Some(store) = self.recovery.clone() else { return };
         if async_io {
+            if let Some(k) = &key {
+                self.pending_clean_keys.entry(doc).or_default().push(k.clone());
+            }
             self.autosave_writer.cancel_and_remove_async(store, key, handoff);
         } else {
             if let Some(key) = key
@@ -1886,6 +1913,15 @@ impl PdfCraftApp {
         // Wait (bounded) for any detached handoff cancellation of *this* document started by
         // `forget_recovery_on_clean` before replacing its snapshot.
         self.wait_pending_handoff_cancels(Some(doc));
+        // Also remove any snapshot keys of *this* document still queued for async cleanup behind
+        // another document's stalled autosave write so pre-redaction snapshots cannot survive.
+        if let (Some(store), Some(keys)) = (&self.recovery, self.pending_clean_keys.remove(&doc)) {
+            for key in keys {
+                if self.autosave_writer.cancel_and_wait_key(&key) {
+                    store.remove(&key);
+                }
+            }
+        }
         self.drop_recovery_snapshot(doc);
         self.autosave_now();
     }
@@ -3119,8 +3155,8 @@ mod async_autosave_tests {
         assert!(app.wait_pending_handoff_cancels(Some(id)));
         assert!(!store.has_handoff(&handoff), "handoff removed while autosave writer is still stalled");
         assert_eq!(store.poll_open_ack(&ack), OpenAckState::Failed, "open-ack cancelled while autosave writer is still stalled");
-        // Missing (already swept) open-ack marker must refuse commit rather than succeed.
-        assert!(!store.commit_open_ack_if_pending(&ack, Some("fp")));
+        // Missing (already swept) open-ack marker returns Missing so caller doesn't delete handoff.
+        assert_eq!(store.commit_open_ack_if_pending(&ack, Some("fp")), OpenAckCommit::Missing);
 
         // Unblock the stalled writer so cleanup finishes cleanly.
         {

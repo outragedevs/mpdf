@@ -848,6 +848,10 @@ pub struct PdfCraftApp {
     /// document to clean (independent of `autosave_writer` so a stalled autosave write cannot
     /// delay handoff cancellation).
     pending_handoff_cancels: Vec<recovery::PendingHandoffCancel>,
+    /// Snapshot keys queued for async removal by `forget_recovery_on_clean`, kept per document so
+    /// a subsequent `renew_recovery` (redaction / sanitize) can remove them immediately even if
+    /// `autosave_writer` is stalled on another document.
+    pending_clean_keys: std::collections::HashMap<DocId, Vec<String>>,
     /// Entries left by a previous session, offered in the Recovery dialog.
     pub recoverable: Vec<RecoveryMeta>,
     recovery_keys: std::collections::HashMap<DocId, String>,
