@@ -6,22 +6,26 @@ Dieser Leitfaden fasst Installation, Dateipfade, Diagnose und Betrieb von **mPDF
 
 Das MSI-Paket ist als Dual-Scope-Paket (`perUserOrMachine`) gebaut und installiert ohne Parameter standardmäßig **pro Benutzer** (`ALLUSERS=2`, `MSIINSTALLPERUSER=1`). Für RDS-Hosts muss bei der unbeaufsichtigten Installation deshalb immer **`ALLUSERS=1`** angegeben werden.
 
-Da `/qn` keine UAC-Abfrage anzeigt, muss der Befehl in einer **als Administrator gestarteten PowerShell** oder über ein Softwareverteilungssystem mit Administrator-/SYSTEM-Rechten ausgeführt werden. Auf Terminalservern außerdem immer **`/norestart`** mitgeben, damit Windows Installer den Host bei geöffneten Sitzungen nicht ungefragt neu startet (Exit-Code `3010` bedeutet: erfolgreich installiert, Neustart im nächsten Wartungsfenster einplanen):
+Da `/qn` keine UAC-Abfrage anzeigt, muss der Befehl in einer **als Administrator gestarteten PowerShell** oder über ein Softwareverteilungssystem mit Administrator-/SYSTEM-Rechten ausgeführt werden. Auf Terminalservern außerdem immer **`/norestart`** mitgeben, damit Windows Installer den Host bei geöffneten Sitzungen nicht ungefragt neu startet, und über `Start-Process -Wait -PassThru` auf den Abschluss sowie den Exit-Code warten (`0` = erfolgreich, `3010` = erfolgreich mit ausstehendem Neustart für das Wartungsfenster, jeder andere Wert = Fehler):
 
 ```powershell
-msiexec /i "<Pfad-zur-MSI>" ALLUSERS=1 /qn /norestart
-# Beispiel Produktivpaket:  msiexec /i ".\mpdf-1.0.0-windows-x64.msi" ALLUSERS=1 /qn /norestart
-# Beispiel Vorab-Build:     msiexec /i ".\mpdf-1.0.0-test.<sha>-windows-x64.msi" ALLUSERS=1 /qn /norestart
+$msi = ".\mpdf-1.0.0-windows-x64.msi"  # Produktivpaket; Vorab-Builds (*.test.<sha>.*) nur für Testsysteme!
+$p = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" ALLUSERS=1 /qn /norestart" -Wait -PassThru
+$p.ExitCode
 ```
+
+> **Achtung bei Vorab-Builds (`-test.<sha>`):** Windows Installer verwendet nur die numerische Version (`1.0.0`) und erlaubt Same-Version-Upgrades. Ein Vorab-Build aus CI (ohne Kanzlei-Vorlagen für Deckblatt/Stempel) überschreibt daher eine bestehende Produktivinstallation derselben Version `1.0.0` stillschweigend. Vorab-Builds deshalb ausschließlich auf Testsystemen einsetzen.
 
 Standard-Installationspfad bei einer **Neuinstallation** mit `ALLUSERS=1`: `C:\Program Files\Merkel\mPDF` (inkl. `mpdf.exe`, `mpdf-cli.exe` und `models\`). Bei einer Aktualisierung ohne explizites `INSTALLFOLDER` behält das MSI automatisch das bisherige Installationsverzeichnis bei.
 
 ### Optionale MSI-Eigenschaften
 
-| Eigenschaft | Standard | Wirkung |
+Bei Updates übernimmt das MSI für Desktop-Symbol und Kontextmenüs standardmäßig den Zustand der bestehenden Installation; eine explizit übergebene Eigenschaft (`0` oder `1`) überschreibt diesen Zustand.
+
+| Eigenschaft | Standard (Neuinstallation) | Wirkung |
 |---|---|---|
 | `ALLUSERS=1` | *(pro Benutzer)* | Pflicht für maschinenweite RDS-Installation und stille Updates |
-| `INSTALLFOLDER="<Pfad>"` | `C:\Program Files\Merkel\mPDF` *(Neuinstallation)* | Abweichendes Zielverzeichnis (überschreibt auch bei Updates das gemerkte Ziel) |
+| `INSTALLFOLDER="<Pfad>"` | `C:\Program Files\Merkel\mPDF` | Abweichendes Zielverzeichnis (überschreibt auch bei Updates das gemerkte Ziel) |
 | `INSTALLDESKTOPSHORTCUT=0` | `1` (an) | Kein Desktop-Symbol auf `C:\Users\Public\Desktop` |
 | `INSTALLPDFCONTEXTMENU=0` | `1` (an) | Keine PDF-Rechtsklick-Einträge im Explorer |
 | `INSTALLIMAGECONTEXTMENU=0` | `1` (an) | Kein Bild-zu-PDF-Rechtsklick-Eintrag im Explorer |
@@ -46,13 +50,13 @@ Standard-Installationspfad bei einer **Neuinstallation** mit `ALLUSERS=1`: `C:\P
 
 ## 3. Diagnose-Protokoll bei Bedarf einschalten
 
-Im Normalbetrieb erzeugt mPDF **keine** Diagnose-Datei auf dem Desktop. Zur gezielten Analyse (z. B. Bildrate, CPU-Renderer, Speicherverhalten auf RDS) lässt sich das Diagnose-Log pro Benutzer aktivieren:
+Im Normalbetrieb erzeugt mPDF **keine** Diagnose-Datei auf dem Desktop. Zur gezielten Analyse (z. B. Bildrate, CPU-Renderer, Speicherverhalten auf RDS) lässt sich das Diagnose-Log für das betroffene Benutzerkonto einschalten – **direkt in einer normalen (nicht erhöhten) Eingabeaufforderung/PowerShell dieses Benutzers** (nicht als Administrator oder `SYSTEM`, da `setx` ohne `/M` die Variable für das aktuelle Konto speichert):
 
 ```powershell
 setx PDFCRAFT_DIAGNOSTICS 1
 ```
 
-Nach einmaligem Ab- und Wiederanmelden der Benutzersitzung schreibt mPDF die Messwerte (ohne Dokumentnamen oder Inhalte) als `mpdf.log` auf den **tatsächlichen Desktop des Benutzers** (über den Windows-Known-Folder-Pfad, also auch bei aktivierter Ordnerumleitung; sonst `%USERPROFILE%\Desktop\mpdf.log`; Fallback bei nicht beschreibbarem Desktop: `%LOCALAPPDATA%\mPDF\logs\mpdf-diagnostics.log`, maximal **8 MiB**). Der tatsächlich gewählte Pfad wird zusätzlich im normalen Anwendungs-Log (`%LOCALAPPDATA%\mPDF\logs\mpdf.log`) vermerkt. Zum Abschalten:
+Nach einmaligem Ab- und Wiederanmelden dieser Benutzersitzung schreibt mPDF die Messwerte (ohne Dokumentnamen oder Inhalte) als `mpdf.log` auf den **tatsächlichen Desktop des Benutzers** (über den Windows-Known-Folder-Pfad, also auch bei aktivierter Ordnerumleitung; sonst `%USERPROFILE%\Desktop\mpdf.log`; Fallback bei nicht beschreibbarem Desktop: `%LOCALAPPDATA%\mPDF\logs\mpdf-diagnostics.log`, maximal **8 MiB**). Der tatsächlich gewählte Pfad wird zusätzlich im normalen Anwendungs-Log (`%LOCALAPPDATA%\mPDF\logs\mpdf.log`) vermerkt. Zum Abschalten im selben Benutzerkonto:
 
 ```powershell
 setx PDFCRAFT_DIAGNOSTICS 0
