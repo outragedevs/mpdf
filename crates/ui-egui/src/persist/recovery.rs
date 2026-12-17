@@ -118,6 +118,21 @@ impl Drop for InstanceLock {
 
 /// Tells this process's stores apart: tests make several, and a dropped one's lock is free.
 static CLAIMS: AtomicU64 = AtomicU64::new(0);
+/// Monotonic suffix so recovery keys never collide if a document is edited, undone to clean, and
+/// edited again within the same second.
+static RECOVERY_KEYS: AtomicU64 = AtomicU64::new(0);
+
+fn next_recovery_key(doc: pdfcraft_engine::DocId) -> String {
+    format!("{}-{}-{}-{}", now_secs(), std::process::id(), doc.0, RECOVERY_KEYS.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Cached current Windows user SID (`whoami /user`), resolved at most once per process so neither
+/// `default_dir` nor `create_dir` spawns `whoami.exe` repeatedly.
+#[cfg(windows)]
+fn cached_user_sid() -> Option<&'static str> {
+    static SID: OnceLock<Option<String>> = OnceLock::new();
+    SID.get_or_init(|| pdfcraft_platform::owner_only::current_user_sid().ok()).as_deref()
+}
 
 impl RecoveryStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
@@ -148,8 +163,9 @@ impl RecoveryStore {
         #[cfg(windows)]
         {
             if !self.acl_checked.swap(true, Ordering::AcqRel) {
-                let restricted = pdfcraft_platform::owner_only::current_user_sid()
-                    .and_then(|me| pdfcraft_platform::owner_only::restrict_dir_to_owner(&self.dir, &me));
+                let restricted = cached_user_sid()
+                    .ok_or_else(|| std::io::Error::other("current user SID is unavailable"))
+                    .and_then(|me| pdfcraft_platform::owner_only::restrict_dir_to_owner(&self.dir, me));
                 if let Err(e) = restricted {
                     static WARNED: std::sync::Once = std::sync::Once::new();
                     WARNED.call_once(|| log::warn!("recovery folder {} can't be made owner-only: {e}", self.dir.display()));
@@ -209,7 +225,16 @@ impl RecoveryStore {
                 if own_name == Some(name) {
                     continue;
                 }
-                if let Ok(file) = File::options().read(true).write(true).open(&path)
+                // Only sweep lock files older than `max_age` so a concurrently starting window's
+                // freshly created lock file is never unlinked in the brief window before `try_lock`.
+                let old_enough = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|mtime| now.duration_since(mtime).ok())
+                    .is_some_and(|age| age >= max_age);
+                if old_enough
+                    && let Ok(file) = File::options().read(true).write(true).open(&path)
                     && file.try_lock().is_ok()
                 {
                     let _ = file.unlock();
@@ -291,11 +316,17 @@ impl RecoveryStore {
         }
     }
 
-    /// `Recovery` in the portable data folder in portable mode ([`crate::portable`]), otherwise
-    /// the platform's per-user data folder: `~/Library/Application Support/mPDF/Recovery`
-    /// (macOS) or `%LOCALAPPDATA%\mPDF\Recovery` (Windows).
+    /// `Recovery` (or `Recovery-<SID>` per Windows account so two accounts sharing a writable
+    /// portable folder never lock each other out) in the portable data folder in portable mode
+    /// ([`crate::portable`]), otherwise the platform's per-user data folder:
+    /// `~/Library/Application Support/mPDF/Recovery` (macOS) or `%LOCALAPPDATA%\mPDF\Recovery`
+    /// (Windows).
     pub fn default_dir() -> Option<PathBuf> {
         if let Some(dir) = crate::portable::data_dir() {
+            #[cfg(windows)]
+            if let Some(sid) = cached_user_sid() {
+                return Some(dir.join(format!("Recovery-{sid}")));
+            }
             return Some(dir.join("Recovery"));
         }
         let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
@@ -1002,13 +1033,20 @@ struct PendingWrite {
     cleanup_handoff: Option<String>,
 }
 
+enum WorkerJob {
+    Write(PendingWrite),
+    Remove { store: RecoveryStore, key: Option<String>, handoff: Option<String> },
+}
+
 #[derive(Default)]
 struct WriterState {
-    /// Queued snapshots awaiting disk write; at most one entry per `meta.key` (newer replaces
-    /// older in place so superseded snapshots drop their bytes immediately).
-    pending: VecDeque<PendingWrite>,
+    /// Queued snapshots and removals awaiting background execution; at most one `Write` per
+    /// `meta.key` (newer replaces older in place so superseded snapshots drop their bytes at once).
+    pending: VecDeque<WorkerJob>,
     /// Document, key and sequence currently being written to disk by the worker thread, if any.
     in_flight: Option<(pdfcraft_engine::DocId, String, u64)>,
+    /// Whether the worker thread is currently executing a `WorkerJob::Remove`.
+    in_flight_remove: bool,
     /// Latest sequence number enqueued for each key (removed when cancelled by `forget_recovery`).
     latest_seq: HashMap<String, u64>,
     /// Failed writes `(doc, key)` waiting to be polled on the UI thread.
@@ -1071,6 +1109,7 @@ impl AutosaveWriter {
             state.closed = false;
             state.exited = false;
             state.in_flight = None;
+            state.in_flight_remove = false;
         }
         let shared = self.shared.clone();
         match std::thread::Builder::new().name("pdfcraft-autosave".into()).spawn(move || autosave_worker(shared)) {
@@ -1112,14 +1151,45 @@ impl AutosaveWriter {
         state.failed.retain(|(_, k)| k != &meta.key);
         self.shared.has_failures.store(!state.failed.is_empty(), Ordering::Release);
         let job = PendingWrite { seq, doc, store, meta, bytes, wake, cleanup_handoff };
-        if let Some(existing) = state.pending.iter_mut().find(|p| p.meta.key == job.meta.key) {
+        state.pending.retain(|p| !matches!(p, WorkerJob::Remove { key: Some(k), .. } if k == &job.meta.key));
+        if let Some(WorkerJob::Write(existing)) = state.pending.iter_mut().find(|p| matches!(p, WorkerJob::Write(w) if w.meta.key == job.meta.key)) {
             *existing = job;
         } else {
-            state.pending.push_back(job);
+            state.pending.push_back(WorkerJob::Write(job));
         }
         drop(state);
         self.shared.changed.notify_all();
         Ok(())
+    }
+
+    /// Non-blocking cancel and removal for Undo/Redo returning a document to clean: invalidates
+    /// any queued or in-flight write for `key` immediately and schedules on-disk removal on the
+    /// background worker so the UI thread never blocks on storage.
+    fn cancel_and_remove_async(&mut self, store: RecoveryStore, key: Option<String>, handoff: Option<String>) {
+        if key.is_none() && handoff.is_none() {
+            return;
+        }
+        if !self.ensure_thread() {
+            if let Some(k) = &key
+                && self.cancel_and_wait_key(k)
+            {
+                store.remove(k);
+            }
+            if let Some(h) = &handoff {
+                store.remove_handoff(h);
+            }
+            return;
+        }
+        let mut state = lock_writer(&self.shared.state);
+        if let Some(k) = &key {
+            state.latest_seq.remove(k);
+            state.pending.retain(|p| !matches!(p, WorkerJob::Write(w) if w.meta.key == *k));
+            state.failed.retain(|(_, fk)| fk != k);
+            self.shared.has_failures.store(!state.failed.is_empty(), Ordering::Release);
+        }
+        state.pending.push_back(WorkerJob::Remove { store, key, handoff });
+        drop(state);
+        self.shared.changed.notify_all();
     }
 
     /// Cancel any queued write for `key` and wait (up to [`AUTOSAVE_WAIT_TIMEOUT`]) if a write
@@ -1133,7 +1203,7 @@ impl AutosaveWriter {
         let deadline = std::time::Instant::now() + self.wait_timeout();
         let mut state = lock_writer(&self.shared.state);
         state.latest_seq.remove(key);
-        state.pending.retain(|p| p.meta.key != key);
+        state.pending.retain(|p| !matches!(p, WorkerJob::Write(w) if w.meta.key == key));
         state.failed.retain(|(_, k)| k != key);
         let mut cleared = true;
         while state.in_flight.as_ref().is_some_and(|(_, k, _)| k == key) && !state.exited {
@@ -1170,7 +1240,7 @@ impl AutosaveWriter {
         }
         let deadline = std::time::Instant::now() + self.wait_timeout();
         let mut state = lock_writer(&self.shared.state);
-        while (!state.pending.is_empty() || state.in_flight.is_some()) && !state.exited {
+        while (!state.pending.is_empty() || state.in_flight.is_some() || state.in_flight_remove) && !state.exited {
             let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
                 log::warn!("timed out flushing background autosave writes");
                 break;
@@ -1181,12 +1251,12 @@ impl AutosaveWriter {
             }
             let (guard, result) = self.shared.changed.wait_timeout(state, remaining).unwrap_or_else(PoisonError::into_inner);
             state = guard;
-            if result.timed_out() && (!state.pending.is_empty() || state.in_flight.is_some()) && !state.exited {
+            if result.timed_out() && (!state.pending.is_empty() || state.in_flight.is_some() || state.in_flight_remove) && !state.exited {
                 log::warn!("timed out flushing background autosave writes");
                 break;
             }
         }
-        let completed = state.pending.is_empty() && state.in_flight.is_none();
+        let completed = state.pending.is_empty() && state.in_flight.is_none() && !state.in_flight_remove;
         let mut failures = std::mem::take(&mut state.failed);
         if !completed {
             if let Some((doc, key, seq)) = &state.in_flight
@@ -1195,7 +1265,9 @@ impl AutosaveWriter {
                 failures.push((*doc, key.clone()));
             }
             for job in &state.pending {
-                if state.latest_seq.get(&job.meta.key) == Some(&job.seq) {
+                if let WorkerJob::Write(job) = job
+                    && state.latest_seq.get(&job.meta.key) == Some(&job.seq)
+                {
                     failures.push((job.doc, job.meta.key.clone()));
                 }
             }
@@ -1266,6 +1338,7 @@ impl Drop for WorkerExitGuard {
         {
             let mut state = lock_writer(&self.0.state);
             state.in_flight = None;
+            state.in_flight_remove = false;
             state.exited = true;
         }
         self.0.changed.notify_all();
@@ -1279,7 +1352,14 @@ fn autosave_worker(shared: Arc<WriterShared>) {
             let mut state = lock_writer(&shared.state);
             loop {
                 if let Some(job) = state.pending.pop_front() {
-                    state.in_flight = Some((job.doc, job.meta.key.clone(), job.seq));
+                    match &job {
+                        WorkerJob::Write(w) => {
+                            state.in_flight = Some((w.doc, w.meta.key.clone(), w.seq));
+                        }
+                        WorkerJob::Remove { .. } => {
+                            state.in_flight_remove = true;
+                        }
+                    }
                     #[cfg(test)]
                     let hook = state.write_hook.clone();
                     #[cfg(not(test))]
@@ -1290,6 +1370,23 @@ fn autosave_worker(shared: Arc<WriterShared>) {
                     return;
                 }
                 state = shared.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        let job = match job {
+            WorkerJob::Write(job) => job,
+            WorkerJob::Remove { store, key, handoff } => {
+                if let Some(key) = key {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.remove(&key)));
+                }
+                if let Some(handoff) = handoff {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.remove_handoff(&handoff)));
+                }
+                {
+                    let mut state = lock_writer(&shared.state);
+                    state.in_flight_remove = false;
+                    shared.changed.notify_all();
+                }
+                continue;
             }
         };
         #[cfg(test)]
@@ -1408,7 +1505,7 @@ impl PdfCraftApp {
     fn autosave_async(&mut self, ctx: &egui::Context) {
         let Some(store) = self.recovery.clone() else { return };
         for snap in self.session.autosave_snapshots() {
-            let key = self.recovery_keys.entry(snap.doc).or_insert_with(|| format!("{}-{}-{}", now_secs(), std::process::id(), snap.doc.0)).clone();
+            let key = self.recovery_keys.entry(snap.doc).or_insert_with(|| next_recovery_key(snap.doc)).clone();
             let meta = RecoveryMeta {
                 key,
                 name: snap.name,
@@ -1434,7 +1531,7 @@ impl PdfCraftApp {
     /// document due ([`pdfcraft_engine::Session::autosave_due`]).
     pub(crate) fn autosave_into(&mut self, store: &RecoveryStore) {
         for snap in self.session.autosave_snapshots() {
-            let key = self.recovery_keys.entry(snap.doc).or_insert_with(|| format!("{}-{}-{}", now_secs(), std::process::id(), snap.doc.0)).clone();
+            let key = self.recovery_keys.entry(snap.doc).or_insert_with(|| next_recovery_key(snap.doc)).clone();
             let meta = RecoveryMeta {
                 key,
                 name: snap.name,
@@ -1528,6 +1625,27 @@ impl PdfCraftApp {
         // no longer only what the sidecar said.
         self.recovered_paths.remove(&doc);
         self.drop_recovery_snapshot(doc);
+    }
+
+    /// Drop a document's recovery snapshot after Undo/Redo returns it to clean, without blocking
+    /// the UI thread if a background autosave is currently in flight or storage is slow.
+    pub(crate) fn forget_recovery_on_clean(&mut self, doc: pdfcraft_engine::DocId) {
+        self.recovered_paths.remove(&doc);
+        let key = self.recovery_keys.remove(&doc);
+        let handoff = self.orphaned_handoff_keys.remove(&doc);
+        let Some(store) = self.recovery.clone() else { return };
+        if self.ctx.is_some() && !self.run_inline {
+            self.autosave_writer.cancel_and_remove_async(store, key, handoff);
+        } else {
+            if let Some(key) = key
+                && self.autosave_writer.cancel_and_wait_key(&key)
+            {
+                store.remove(&key);
+            }
+            if let Some(handoff) = handoff {
+                store.remove_handoff(&handoff);
+            }
+        }
     }
 
     /// Replace a document's recovery snapshot with its current state now. After an edit that takes
@@ -2623,6 +2741,13 @@ mod async_autosave_tests {
         let staging_tmp = dir.path().join(".1.json.pdfcraft-0000000000000001.tmp");
         std::fs::write(&staging_tmp, b"partial").unwrap();
 
+        // A freshly created unlocked lock (such as a concurrently starting window before `try_lock`)
+        // must NOT be swept by the default 1-hour threshold.
+        store.sweep_stale();
+        assert!(dead_lock.exists(), "fresh lock file must not be swept before max_age");
+        assert!(dir.path().join(&ack).exists(), "fresh open-ack must not be swept before max_age");
+        assert!(staging_tmp.exists(), "fresh staging temp must not be swept before max_age");
+
         // Sweep with zero max_age removes the ack, staging temp, and dead lock while keeping our own lock.
         store.sweep_stale_older_than(std::time::Duration::ZERO);
         assert!(!dir.path().join(&ack).exists(), "stale open-ack swept");
@@ -2630,5 +2755,66 @@ mod async_autosave_tests {
         assert!(!staging_tmp.exists(), "stale staging temp swept");
         let own = store.instance().unwrap();
         assert!(dir.path().join(own).exists(), "live instance lock kept");
+    }
+
+    #[test]
+    fn undoing_back_to_clean_does_not_block_on_in_flight_autosave_and_still_removes_snapshot() {
+        let dir = TestDir::new();
+        let pdf = include_bytes!("../../tests/data/form.pdf");
+
+        let store = RecoveryStore::new(dir.path());
+        let mut app = crate::PdfCraftApp::new();
+        let ctx = egui::Context::default();
+        app.ctx = Some(ctx.clone());
+        app.run_inline = false;
+        app.enable_recovery(store.clone());
+        app.open_bytes("async-clean.pdf", Some("/tmp/async-clean.pdf".into()), pdf.to_vec()).unwrap();
+        let id = app.views[0].id;
+        app.session.apply(id, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
+
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_hook = entered.clone();
+        let release_hook = release.clone();
+        app.autosave_writer.set_write_hook(Some(Arc::new(move |_| {
+            {
+                let mut g = entered_hook.0.lock().unwrap();
+                *g = true;
+                entered_hook.1.notify_all();
+            }
+            let mut g = release_hook.0.lock().unwrap();
+            while !*g {
+                g = release_hook.1.wait(g).unwrap();
+            }
+        })));
+
+        app.autosave_async(&ctx);
+        {
+            let mut g = entered.0.lock().unwrap();
+            while !*g {
+                g = entered.1.wait(g).unwrap();
+            }
+        }
+
+        // Undo while the background write is still stalled in the hook: must return immediately
+        // without waiting for the hook or the 5-second timeout.
+        let t0 = std::time::Instant::now();
+        app.undo();
+        assert!(t0.elapsed() < std::time::Duration::from_millis(500), "undo must not block on in-flight autosave");
+        assert!(!app.recovery_keys.contains_key(&id));
+
+        // Let the background write finish, then flush: the worker must remove the cancelled snapshot.
+        {
+            let mut g = release.0.lock().unwrap();
+            *g = true;
+            release.1.notify_all();
+        }
+        assert!(app.flush_autosave());
+        store.release();
+        drop(app);
+
+        let next = RecoveryStore::new(dir.path());
+        next.claim();
+        assert!(next.list().is_empty(), "cancelled in-flight snapshot must be removed once worker finishes");
     }
 }

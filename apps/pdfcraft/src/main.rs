@@ -291,6 +291,7 @@ fn main() -> eframe::Result {
         save_fixed,
         new_window,
         relaunch_primary,
+        relaunch_secondary,
         window_pos,
         window_pos_physical,
         open_ack,
@@ -368,6 +369,7 @@ fn main() -> eframe::Result {
         save_fixed,
         new_window,
         relaunch_primary,
+        relaunch_secondary,
         read_only_settings,
         settings_lock_error,
         window_pos,
@@ -538,7 +540,9 @@ fn relaunch_command(
 ) -> std::process::Command {
     let mut command = std::process::Command::new(exe);
     command.arg("--new-window");
-    if !secondary_window {
+    if secondary_window {
+        command.arg("--relaunch-secondary");
+    } else {
         command.arg("--relaunch-primary");
     }
     if let Some(js) = javascript {
@@ -973,6 +977,9 @@ struct Launch {
     new_window: bool,
     /// `--relaunch-primary`: internal flag preserving the primary role across a wgpu restart.
     relaunch_primary: bool,
+    /// `--relaunch-secondary`: internal flag marking a secondary window restarting on wgpu so it
+    /// stays secondary while still offering recovery for unsaved tabs.
+    relaunch_secondary: bool,
     /// Another mPDF instance currently owns `settings.lock` (or locking failed), so this window
     /// inherits `app.ron` read-only and never overwrites it.
     read_only_settings: bool,
@@ -1020,6 +1027,14 @@ impl Launch {
     /// the last session's tabs.
     fn secondary_window(&self) -> bool {
         self.new_window && !self.relaunch_primary
+    }
+
+    /// Whether this launch should offer orphaned recovery snapshots on startup: primary launches
+    /// and wgpu restarts always do (including a restarting secondary window whose unsaved tabs
+    /// were saved only as recovery snapshots), while deliberate secondary `--new-window` /
+    /// `--handoff` children skip the duplicate prompt.
+    fn offer_recovery_on_startup(&self) -> bool {
+        !(self.secondary_window() || self.handoff.is_some()) || self.relaunch_primary || self.relaunch_secondary || self.restart_files.is_some()
     }
 }
 
@@ -1215,6 +1230,7 @@ fn app_creator<'a>(
     #[cfg(target_os = "macos")] apple_events: &'a apple_events::AppleEvents,
 ) -> eframe::AppCreator<'a> {
     let secondary_window = launch.secondary_window();
+    let offer_recovery = launch.offer_recovery_on_startup();
     let Launch {
         files,
         options,
@@ -1226,6 +1242,7 @@ fn app_creator<'a>(
         save_fixed,
         new_window: _,
         relaunch_primary: _,
+        relaunch_secondary: _,
         read_only_settings,
         settings_lock_error,
         window_pos,
@@ -1313,7 +1330,7 @@ fn app_creator<'a>(
             if let Some(ack) = open_ack {
                 app.set_open_ack(store.clone(), ack);
             }
-            app.enable_recovery_with_prompt(store, !(secondary_window || handoff.is_some()));
+            app.enable_recovery_with_prompt(store, offer_recovery);
         }
         if let Some(state) = &cc.wgpu_render_state {
             let adapter = state.adapter.get_info();

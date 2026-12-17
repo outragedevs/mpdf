@@ -502,6 +502,11 @@ pub type PageMarks = Vec<(usize, Vec<[f64; 8]>)>;
 /// [`RenderPool`] is parked to release OS threads, parsed `Pdf` state and per-worker image caches.
 pub(crate) const PARK_POOL_AFTER: std::time::Duration = std::time::Duration::from_secs(25);
 
+/// How long the whole window must stay minimized before active-view rasters and render pools are
+/// released. Kept at 5 minutes (matching `IDLE_RELEASE_AFTER` in the software runner) so quick
+/// task switches back to a minimized mPDF window never blank and re-render large scans.
+pub(crate) const WINDOW_IDLE_RELEASE_AFTER: std::time::Duration = std::time::Duration::from_secs(300);
+
 pub struct DocView {
     /// Where the tab shows (split view's panes) and the key that tells two
     /// views of one document apart (`crate::panes`).

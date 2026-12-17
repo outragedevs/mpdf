@@ -448,9 +448,10 @@ impl PdfCraftApp {
                     }
                 }
                 // When Undo (or Redo) returns the document to its exact saved baseline, drop any
-                // autosave snapshot so a subsequent crash won't offer already-undone edits.
+                // autosave snapshot asynchronously so a subsequent crash won't offer already-undone
+                // edits and Undo/Redo never stalls on storage.
                 if self.session.get(id).is_some_and(|d| !d.dirty) {
-                    self.forget_recovery(id);
+                    self.forget_recovery_on_clean(id);
                 }
                 let label = crate::i18n::edit_label(&label);
                 let step = if undo {

@@ -337,11 +337,17 @@ impl crate::PdfCraftApp {
         }
         const IDLE_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
         const PREFS_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
-        let interval = if matches!(self.dialog, Some(crate::Dialog::Preferences)) { PREFS_PROBE_INTERVAL } else { IDLE_PROBE_INTERVAL };
+        let in_prefs = matches!(self.dialog, Some(crate::Dialog::Preferences));
+        let interval = if in_prefs { PREFS_PROBE_INTERVAL } else { IDLE_PROBE_INTERVAL };
         let now = std::time::Instant::now();
-        let due = self.last_settings_probe.is_none_or(|last| now.duration_since(last) >= interval);
-        if !due {
-            return;
+        if let Some(last) = self.last_settings_probe {
+            let elapsed = now.saturating_duration_since(last);
+            if elapsed < interval {
+                if in_prefs && let Some(ctx) = self.ctx.as_ref() {
+                    ctx.request_repaint_after(interval.saturating_sub(elapsed));
+                }
+                return;
+            }
         }
         self.last_settings_probe = Some(now);
         if self.run_inline || self.ctx.is_none() {

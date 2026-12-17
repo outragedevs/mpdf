@@ -21,6 +21,10 @@ pub(super) struct Arguments {
     /// losing its software presenter, so it keeps the primary role even without `--restart-files`
     /// while a restarting secondary window stays secondary even with `--restart-files`.
     pub relaunch_primary: bool,
+    /// `--relaunch-secondary`: internal flag set when a secondary window restarts on wgpu after
+    /// losing its software presenter, so it stays secondary while still offering recovery for
+    /// unsaved tabs saved as recovery snapshots before the restart.
+    pub relaunch_secondary: bool,
     /// `--window-pos X,Y` (or `--window-pos-px X,Y` for physical desktop pixels on X11): open the
     /// window at this desktop position instead of restoring the last saved position.
     pub window_pos: Option<egui::Pos2>,
@@ -106,6 +110,7 @@ impl Arguments {
     pub fn may_hand_off(&self) -> bool {
         !self.new_window
             && !self.relaunch_primary
+            && !self.relaunch_secondary
             && self.window_pos.is_none()
             && self.window_pos_error.is_none()
             && self.open_ack.is_none()
@@ -159,6 +164,7 @@ impl Arguments {
                 }
                 "--new-window" => parsed.new_window = true,
                 "--relaunch-primary" => parsed.relaunch_primary = true,
+                "--relaunch-secondary" => parsed.relaunch_secondary = true,
                 "--handoff" => match args.next() {
                     Some(name) if pdfcraft_ui_egui::RecoveryStore::is_handoff_name(&name) => {
                         parsed.handoff = Some(name);

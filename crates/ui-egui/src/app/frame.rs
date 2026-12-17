@@ -246,7 +246,7 @@ impl PdfCraftApp {
     }
 
     /// Keep hidden-tab parking running while the window is minimized or occluded, and release
-    /// active-view rasters and render pools after [`crate::canvas::PARK_POOL_AFTER`].
+    /// active-view rasters and render pools after [`crate::canvas::WINDOW_IDLE_RELEASE_AFTER`].
     pub(crate) fn maintain_hidden_window(&mut self, ctx: &egui::Context) {
         let window_hidden = ctx.input(|i| i.viewport().visible() == Some(false) || i.viewport().minimized == Some(true));
         if crate::effects::take_idle_release_request(ctx) {
@@ -269,14 +269,14 @@ impl PdfCraftApp {
         let now = std::time::Instant::now();
         let since = *self.window_hidden_since.get_or_insert(now);
         let elapsed = now.saturating_duration_since(since);
-        if self.window_idle_released || elapsed >= crate::canvas::PARK_POOL_AFTER {
+        if self.window_idle_released || elapsed >= crate::canvas::WINDOW_IDLE_RELEASE_AFTER {
             if let Some(delay) = self.release_idle_resources(ctx) {
                 ctx.request_repaint_after(delay);
             }
         } else {
             let shown = self.views_on_screen();
             let mut next = self.park_hidden_tabs(ctx, &shown, now);
-            let remaining = crate::canvas::PARK_POOL_AFTER.saturating_sub(elapsed);
+            let remaining = crate::canvas::WINDOW_IDLE_RELEASE_AFTER.saturating_sub(elapsed);
             next = Some(next.map_or(remaining, |cur| cur.min(remaining)));
             if let Some(delay) = next {
                 ctx.request_repaint_after(delay);
@@ -457,9 +457,15 @@ mod panel_migration_tests {
         assert!(!app.window_idle_released);
         assert_eq!(app.views[0].raster_memory().page_count, 1, "grace period keeps active rasters");
 
-        // Advance past PARK_POOL_AFTER: active rasters drop, TextureManager records the free, and
-        // the active document's RenderPool parks.
+        // Brief minimize (25 s, enough for hidden tabs to park) still keeps active rasters intact.
         app.window_hidden_since = Some(std::time::Instant::now() - crate::canvas::PARK_POOL_AFTER);
+        let _ = ctx.run_logic(&hidden_input, |c| app.maintain_hidden_window(c));
+        assert!(!app.window_idle_released, "short minimize must not release active rasters yet");
+        assert_eq!(app.views[0].raster_memory().page_count, 1, "short minimize keeps active rasters");
+
+        // Advance past WINDOW_IDLE_RELEASE_AFTER: active rasters drop, TextureManager records the
+        // free, and the active document's RenderPool parks.
+        app.window_hidden_since = Some(std::time::Instant::now() - crate::canvas::WINDOW_IDLE_RELEASE_AFTER);
         let _ = ctx.run_logic(&hidden_input, |c| app.maintain_hidden_window(c));
         assert!(app.window_idle_released);
         assert_eq!(app.views[0].raster_memory().page_count, 0, "active rasters must be released");
@@ -480,7 +486,7 @@ mod panel_migration_tests {
         register_ui_pass_tracker(&ctx);
         let tex2 = ctx.load_texture("page-0-shot", egui::ColorImage::filled([64, 64], egui::Color32::WHITE), egui::TextureOptions::LINEAR);
         app.views[0].seed_page_texture_for_test(0, tex2);
-        app.window_hidden_since = Some(std::time::Instant::now() - crate::canvas::PARK_POOL_AFTER);
+        app.window_hidden_since = Some(std::time::Instant::now() - crate::canvas::WINDOW_IDLE_RELEASE_AFTER);
         let out = ctx.run_ui(hidden_input, |ui| app.maintain_hidden_window(ui.ctx()));
         out.drop_without_applying_deltas();
         assert_eq!(app.views[0].raster_memory().page_count, 1, "forced hidden UI pass keeps active rasters");
