@@ -4,33 +4,37 @@ Dieser Leitfaden fasst Installation, Dateipfade, Diagnose und Betrieb von **mPDF
 
 ## 1. Maschinenweite Installation (MSI)
 
-Das MSI-Paket ist als Dual-Scope-Paket (`perUserOrMachine`) gebaut und installiert ohne Parameter standardmäßig **pro Benutzer** (`ALLUSERS=2`, `MSIINSTALLPERUSER=1`). Für RDS-Hosts muss bei der unbeaufsichtigten Installation deshalb immer **`ALLUSERS=1`** angegeben werden:
+Das MSI-Paket ist als Dual-Scope-Paket (`perUserOrMachine`) gebaut und installiert ohne Parameter standardmäßig **pro Benutzer** (`ALLUSERS=2`, `MSIINSTALLPERUSER=1`). Für RDS-Hosts muss bei der unbeaufsichtigten Installation deshalb immer **`ALLUSERS=1`** angegeben werden.
+
+Da `/qn` keine UAC-Abfrage anzeigt, muss der Befehl in einer **als Administrator gestarteten PowerShell** oder über ein Softwareverteilungssystem mit Administrator-/SYSTEM-Rechten ausgeführt werden:
 
 ```powershell
-msiexec /i mpdf-1.0.0-windows-x64.msi ALLUSERS=1 /qn
+msiexec /i "<Pfad-zur-MSI>" ALLUSERS=1 /qn
+# Beispiel Produktivpaket:  msiexec /i ".\mpdf-1.0.0-windows-x64.msi" ALLUSERS=1 /qn
+# Beispiel Vorab-Build:     msiexec /i ".\mpdf-1.0.0-test.<sha>-windows-x64.msi" ALLUSERS=1 /qn
 ```
 
-Standard-Installationspfad bei `ALLUSERS=1`: `C:\Program Files\Merkel\mPDF` (inkl. `mpdf.exe`, `mpdf-cli.exe` und `models\`).
+Standard-Installationspfad bei einer **Neuinstallation** mit `ALLUSERS=1`: `C:\Program Files\Merkel\mPDF` (inkl. `mpdf.exe`, `mpdf-cli.exe` und `models\`). Bei einer Aktualisierung ohne explizites `INSTALLFOLDER` behält das MSI automatisch das bisherige Installationsverzeichnis bei.
 
 ### Optionale MSI-Eigenschaften
 
 | Eigenschaft | Standard | Wirkung |
 |---|---|---|
 | `ALLUSERS=1` | *(pro Benutzer)* | Pflicht für maschinenweite RDS-Installation und stille Updates |
-| `INSTALLFOLDER="<Pfad>"` | `C:\Program Files\Merkel\mPDF` | Abweichendes Zielverzeichnis |
+| `INSTALLFOLDER="<Pfad>"` | `C:\Program Files\Merkel\mPDF` *(Neuinstallation)* | Abweichendes Zielverzeichnis (überschreibt auch bei Updates das gemerkte Ziel) |
 | `INSTALLDESKTOPSHORTCUT=0` | `1` (an) | Kein Desktop-Symbol auf `C:\Users\Public\Desktop` |
 | `INSTALLPDFCONTEXTMENU=0` | `1` (an) | Keine PDF-Rechtsklick-Einträge im Explorer |
 | `INSTALLIMAGECONTEXTMENU=0` | `1` (an) | Kein Bild-zu-PDF-Rechtsklick-Eintrag im Explorer |
 
-**Updates:** Ein neueres MSI ersetzt eine bestehende Installation (auch eine ältere PdfCraft-Installation) im selben Kontext automatisch; bei stillen RDS-Updates erneut `ALLUSERS=1 /qn` übergeben. Ein Wechsel zwischen Benutzer- und Maschinen-Installation erfordert zuerst die Deinstallation der alten Kopie.
+**Updates und Ablösung von PdfCraft:** Ein neueres MSI ersetzt eine bestehende Installation (auch eine ältere PdfCraft-Installation) im selben Kontext automatisch; bei stillen RDS-Updates erneut `ALLUSERS=1 /qn` übergeben. Ein Wechsel zwischen Benutzer- und Maschinen-Installation erfordert zuerst die Deinstallation der alten Kopie. **Hinweis:** Beim Umstieg von PdfCraft auf mPDF werden Einstellungen, angeheftete Werkzeuge und die Liste *Zuletzt geöffnet* nicht übernommen – mPDF startet pro Benutzer mit einer eigenen, frischen Konfiguration unter `mPDF`.
 
-**Wichtig zum Portable-ZIP auf RDS:** Der Portable-Modus (`portable.txt` bzw. `mPDF.portable` neben `mpdf.exe`) speichert Einstellungen, Wiederherstellungsdateien, Logs und lokale digitale IDs im gemeinsamen Ordner `mPDFData\` neben der Programmdatei und ist ausschließlich für Einzelbenutzer gedacht. Auf Mehrbenutzer-RDS-Hosts muss die MSI-Installation verwendet werden (oder `portable.txt` / `mPDF.portable` entfernt werden, bevor globale Kontextmenüs registriert werden).
+**Wichtig zum Portable-ZIP auf RDS:** Der Portable-Modus (`portable.txt` bzw. `mPDF.portable` neben `mpdf.exe`) speichert Einstellungen, Wiederherstellungsdateien, Logs und lokale digitale IDs im gemeinsamen Ordner `mPDFData\` neben der Programmdatei und ist ausschließlich für Einzelbenutzer gedacht. Auf Mehrbenutzer-RDS-Hosts muss die MSI-Installation verwendet werden. Falls ausnahmsweise ein entpacktes ZIP maschinenweit bereitgestellt wird, müssen `portable.txt` / `mPDF.portable` gelöscht sein, die Dateien in einem lokalen, für normale Benutzer schreibgeschützten Programmordner liegen (kein Download-Ordner und kein Netzlaufwerk) und `packaging/windows/register-context-menu.ps1 -AllUsers` mit Administratorrechten ausgeführt werden.
 
 ## 2. Dateipfade und Profil-Verhalten (Roaming vs. Lokal)
 
 | Zweck | Pfad (installierter Modus) | Roaming |
 |---|---|---|
-| Programmdateien | `C:\Program Files\Merkel\mPDF\` | Maschinenweit |
+| Programmdateien | `C:\Program Files\Merkel\mPDF\` *(Neuinstallation; bei Updates das bestehende Verzeichnis)* | Maschinenweit |
 | Einstellungen & Zuletzt geöffnet | `%APPDATA%\mPDF\data\` (`app.ron`, `settings.lock`) | Roaming-Profil |
 | Anwendungs-Logs | `%LOCALAPPDATA%\mPDF\logs\mpdf.log` | **Lokal** (kein Roaming) |
 | Absturz-Wiederherstellung | `%LOCALAPPDATA%\mPDF\Recovery\` | **Lokal** (Benutzer + SYSTEM ACL) |
@@ -48,7 +52,7 @@ Im Normalbetrieb erzeugt mPDF **keine** Diagnose-Datei auf dem Desktop. Zur gezi
 setx PDFCRAFT_DIAGNOSTICS 1
 ```
 
-Nach einmaligem Ab- und Wiederanmelden der Benutzersitzung schreibt mPDF die Messwerte (ohne Dokumentnamen oder Inhalte) nach `%USERPROFILE%\Desktop\mpdf.log` (Fallback: `%LOCALAPPDATA%\mPDF\logs\mpdf-diagnostics.log`, maximal **8 MiB**). Zum Abschalten:
+Nach einmaligem Ab- und Wiederanmelden der Benutzersitzung schreibt mPDF die Messwerte (ohne Dokumentnamen oder Inhalte) als `mpdf.log` auf den **tatsächlichen Desktop des Benutzers** (über den Windows-Known-Folder-Pfad, also auch bei aktivierter Ordnerumleitung; sonst `%USERPROFILE%\Desktop\mpdf.log`; Fallback bei nicht beschreibbarem Desktop: `%LOCALAPPDATA%\mPDF\logs\mpdf-diagnostics.log`, maximal **8 MiB**). Der tatsächlich gewählte Pfad wird zusätzlich im normalen Anwendungs-Log (`%LOCALAPPDATA%\mPDF\logs\mpdf.log`) vermerkt. Zum Abschalten:
 
 ```powershell
 setx PDFCRAFT_DIAGNOSTICS 0
