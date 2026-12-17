@@ -77,7 +77,8 @@ fn rasterize_doc_with_limit(
         let w_px = (f64::from(w_pt) * f64::from(scale)).round().max(1.0) as usize;
         let h_px = (f64::from(h_pt) * f64::from(scale)).round().max(1.0) as usize;
         let bilevel_raw = w_px.div_ceil(8).saturating_mul(h_px);
-        let page_min = (bilevel_raw / 1032).saturating_add(12);
+        // 2-byte zlib header + >=2-byte deflate block + 4-byte Adler-32 = 8 guaranteed overhead bytes.
+        let page_min = (bilevel_raw / 1032).saturating_add(8);
         let next = min_possible_bytes.checked_add(page_min);
         if next.is_none_or(|n| n > max_stream_bytes) {
             return Err(EditError::PrintMemoryLimit { limit_mib, page: page + 1 });

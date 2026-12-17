@@ -229,31 +229,45 @@ impl Editor {
         let live_streams = self.current_streams();
         let (mut seen_bases, mut seen_streams) = self.seed_live_buffers(&live_streams);
         let mut used = 0usize;
-        for i in (0..self.undo.len()).rev() {
-            let delta = snapshot_delta(&self.undo[i].1, &self.undo[i].5, &seen_bases, &seen_streams);
-            let next = used.saturating_add(delta.bytes);
-            let is_newest = i + 1 == self.undo.len();
-            // Never drop a zero-cost step (e.g. light edits sharing the mandatory newest step's
-            // base): dropping it would free 0 bytes.
-            if !is_newest && delta.bytes > 0 && next > max_extra_bytes {
-                self.undo.drain(..=i);
-                dropped_for_budget = true;
-                break;
-            }
-            used = next;
+        // Account for both mandatory newest steps (latest undo and latest redo) first so neither
+        // stack can admit older entries that crowd out the other mandatory step's memory budget.
+        if let Some(newest_undo) = self.undo.last() {
+            let delta = snapshot_delta(&newest_undo.1, &newest_undo.5, &seen_bases, &seen_streams);
+            used = used.saturating_add(delta.bytes);
             delta.commit(&mut seen_bases, &mut seen_streams);
         }
-        for i in (0..self.redo.len()).rev() {
-            let delta = snapshot_delta(&self.redo[i].1, &self.redo[i].5, &seen_bases, &seen_streams);
-            let next = used.saturating_add(delta.bytes);
-            let is_newest = i + 1 == self.redo.len();
-            if !is_newest && delta.bytes > 0 && next > max_extra_bytes {
-                self.redo.drain(..=i);
-                dropped_for_budget = true;
-                break;
-            }
-            used = next;
+        if let Some(newest_redo) = self.redo.last() {
+            let delta = snapshot_delta(&newest_redo.1, &newest_redo.5, &seen_bases, &seen_streams);
+            used = used.saturating_add(delta.bytes);
             delta.commit(&mut seen_bases, &mut seen_streams);
+        }
+        if self.undo.len() > 1 {
+            for i in (0..self.undo.len() - 1).rev() {
+                let delta = snapshot_delta(&self.undo[i].1, &self.undo[i].5, &seen_bases, &seen_streams);
+                let next = used.saturating_add(delta.bytes);
+                // Never drop a zero-cost step (e.g. light edits sharing a retained base):
+                // dropping it would free 0 bytes.
+                if delta.bytes > 0 && next > max_extra_bytes {
+                    self.undo.drain(..=i);
+                    dropped_for_budget = true;
+                    break;
+                }
+                used = next;
+                delta.commit(&mut seen_bases, &mut seen_streams);
+            }
+        }
+        if self.redo.len() > 1 {
+            for i in (0..self.redo.len() - 1).rev() {
+                let delta = snapshot_delta(&self.redo[i].1, &self.redo[i].5, &seen_bases, &seen_streams);
+                let next = used.saturating_add(delta.bytes);
+                if delta.bytes > 0 && next > max_extra_bytes {
+                    self.redo.drain(..=i);
+                    dropped_for_budget = true;
+                    break;
+                }
+                used = next;
+                delta.commit(&mut seen_bases, &mut seen_streams);
+            }
         }
         dropped_for_budget
     }
@@ -516,6 +530,18 @@ mod tests {
         // Re-running trim when only the mandatory newest redo remains reports no drop.
         assert!(!editor.trim_history_to_budget(4 * 1024));
         assert_eq!(editor.redo.len(), 1);
+
+        // Mandatory newest undo (40 KiB) + mandatory newest redo (80 KiB) fit in 128 KiB, so an
+        // older undo (48 KiB) must be dropped rather than letting total exceed 128 KiB.
+        let mut ed2 = make_editor(padded_pdf(4 * 1024));
+        ed2.undo.push(snap("OlderUndo", pdfcraft_cos::Document::open(padded_pdf(48 * 1024)).unwrap()));
+        ed2.undo.push(snap("NewestUndo", pdfcraft_cos::Document::open(padded_pdf(40 * 1024)).unwrap()));
+        ed2.redo.push(snap("NewestRedo", pdfcraft_cos::Document::open(padded_pdf(80 * 1024)).unwrap()));
+        assert!(ed2.trim_history_to_budget(128 * 1024));
+        assert_eq!(ed2.undo.len(), 1);
+        assert_eq!(ed2.undo[0].0.as_str(), "NewestUndo");
+        assert_eq!(ed2.redo.len(), 1);
+        assert!(ed2.extra_history_bytes() <= 128 * 1024);
     }
 
     #[test]
