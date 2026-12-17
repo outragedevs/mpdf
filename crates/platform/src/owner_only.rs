@@ -25,6 +25,11 @@ pub fn foreign_access(sddl: &str, me: &str) -> Option<String> {
     foreign_access_inner(sddl, me, false)
 }
 
+/// Whether `sddl`'s owner (`O:`) matches user SID `me`.
+pub fn is_owned_by(sddl: &str, me: &str) -> bool {
+    section(sddl, "O:").is_some_and(|o| same_account(o, me.trim()))
+}
+
 /// Like [`foreign_access`], for a folder whose access list is inherited by files created inside
 /// it: inherit-only (`IO`) allow entries grant access to newly created children and are therefore
 /// rejected too.
@@ -420,6 +425,9 @@ mod tests {
         assert_eq!(foreign_access(&io_foreign, ME), None);
         assert!(foreign_dir_access(&io_foreign, ME).is_some_and(|p| p.contains("BU")), "{io_foreign}");
         assert_eq!(foreign_dir_access(&format!("O:{ME}D:P(A;OICI;FA;;;{ME})(A;OICI;FA;;;SY)"), ME), None);
+        assert!(is_owned_by(&format!("O:{ME}D:(A;;FA;;;{ME})"), ME));
+        assert!(!is_owned_by("O:S-1-5-21-1-2-3-1002D:(A;;FA;;;SY)", ME));
+        assert!(!is_owned_by("D:(A;;FA;;;SY)", ME));
     }
 
     /// Review on #3956: each tool is started by its full path in System32, never looked up by

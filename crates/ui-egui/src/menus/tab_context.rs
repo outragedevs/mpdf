@@ -1652,6 +1652,43 @@ mod tests {
     }
 
     #[test]
+    fn undoing_back_to_clean_cancels_pending_handoff_so_exit_does_not_preserve_undone_edits() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("pdfcraft-undo-clean-handoff-{}-{nonce}", std::process::id()));
+        let base_pdf = include_bytes!("../../tests/data/form.pdf");
+        let clean_store = crate::RecoveryStore::new(&dir);
+        let mut undo_app = crate::PdfCraftApp::new();
+        undo_app.enable_recovery(clean_store.clone());
+        let undo_launched = std::sync::Arc::new(std::sync::Mutex::new(Vec::<crate::new_window::NewWindowRequest>::new()));
+        let undo_sink = std::sync::Arc::clone(&undo_launched);
+        undo_app.new_window_launcher = Some(std::sync::Arc::new(move |req| {
+            undo_sink.lock().unwrap().push(req.clone());
+            Ok(())
+        }));
+        undo_app.open_bytes("undo.pdf", Some("/tmp/undo.pdf".into()), base_pdf.to_vec()).unwrap();
+        let undo_id = undo_app.views[0].id;
+        undo_app.session.apply(undo_id, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
+        assert!(undo_app.open_tab_in_new_window(0, None));
+        let undo_req = undo_launched.lock().unwrap().remove(0);
+        let undo_handoff = undo_req.handoff.unwrap();
+        let undo_ack = undo_req.open_ack.unwrap();
+        assert!(clean_store.has_handoff(&undo_handoff));
+        undo_app.undo();
+        assert!(!undo_app.session.get(undo_id).unwrap().dirty);
+        assert!(undo_app.pending_window_moves.is_empty(), "pending handoff cancelled on undo to clean");
+        assert!(!clean_store.has_handoff(&undo_handoff), "staged handoff bundle removed on undo to clean");
+        assert_eq!(clean_store.poll_open_ack(&undo_ack), crate::persist::recovery::OpenAckState::Failed);
+        undo_app.cleanup_pending_window_moves();
+        clean_store.release();
+        drop(undo_app);
+        let next = crate::RecoveryStore::new(&dir);
+        next.claim();
+        assert!(next.list().is_empty(), "undone handoff bundle must not be offered for recovery");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn handoff_crash_recovery_preserves_xfa_edits_protects_pathless_and_blocks_rename() {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("pdfcraft-handoff-round2-{}-{nonce}", std::process::id()));

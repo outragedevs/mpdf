@@ -325,7 +325,9 @@ impl RecoveryStore {
         if let Some(dir) = crate::portable::data_dir() {
             #[cfg(windows)]
             if let Some(sid) = cached_user_sid() {
-                return Some(dir.join(format!("Recovery-{sid}")));
+                let target = dir.join(format!("Recovery-{sid}"));
+                migrate_legacy_portable_recovery(dir, &target, sid);
+                return Some(target);
             }
             return Some(dir.join("Recovery"));
         }
@@ -1628,8 +1630,11 @@ impl PdfCraftApp {
     }
 
     /// Drop a document's recovery snapshot after Undo/Redo returns it to clean, without blocking
-    /// the UI thread if a background autosave is currently in flight or storage is slow.
+    /// the UI thread if a background autosave is currently in flight or storage is slow. Also
+    /// cancels any unconfirmed `--handoff` transfer for the document so undone edits are neither
+    /// opened by a delayed child nor preserved on exit.
     pub(crate) fn forget_recovery_on_clean(&mut self, doc: pdfcraft_engine::DocId) {
+        self.cancel_pending_handoffs_for_doc(doc);
         self.recovered_paths.remove(&doc);
         let key = self.recovery_keys.remove(&doc);
         let handoff = self.orphaned_handoff_keys.remove(&doc);
@@ -1813,6 +1818,101 @@ impl PdfCraftApp {
             self.flush_autosave();
         }
     }
+}
+
+/// Copy `src` to `dst` without overwriting an existing destination, so the new file inherits
+/// `dst`'s parent directory ACL (unlike `rename` on NTFS, which keeps the source file's ACL).
+#[cfg(any(windows, test))]
+fn copy_file_new(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut reader = File::open(src)?;
+    let mut writer = File::options().write(true).create_new(true).open(dst)?;
+    std::io::copy(&mut reader, &mut writer)?;
+    let _ = writer.sync_all();
+    Ok(())
+}
+
+/// Migrate orphaned crash-recovery snapshots and handoff bundles from a legacy shared
+/// `mPDFData/Recovery` directory into the per-user `target` directory, migrating only regular
+/// files approved by `allow_file` (on Windows: owned by the current user's SID) whose owning
+/// instance lock is no longer live.
+#[cfg(any(windows, test))]
+fn migrate_legacy_recovery_files(legacy: &Path, target: &Path, mut allow_file: impl FnMut(&Path) -> bool) {
+    if !std::fs::symlink_metadata(legacy).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(legacy) else { return };
+    let legacy_store = RecoveryStore::new(legacy);
+    let target_store = RecoveryStore::new(target);
+    let mut target_ready = false;
+    for entry in entries.flatten() {
+        let sidecar = entry.path();
+        if !std::fs::symlink_metadata(&sidecar).is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let Some(file_name) = sidecar.file_name().and_then(std::ffi::OsStr::to_str) else { continue };
+        let pair = if let Some(stem) = file_name.strip_suffix(".json") {
+            let Ok(text) = std::fs::read_to_string(&sidecar) else { continue };
+            let Ok(meta) = serde_json::from_str::<RecoveryMeta>(&text) else { continue };
+            if meta.key != stem || legacy_store.instance_lock_is_live(meta.instance.as_deref(), false) {
+                continue;
+            }
+            (legacy.join(format!("{stem}.pdf")), format!("{stem}.pdf"), file_name.to_owned())
+        } else if let Some(stem) = file_name.strip_suffix(".meta")
+            && RecoveryStore::is_handoff_name(stem)
+        {
+            let Ok(text) = std::fs::read_to_string(&sidecar) else { continue };
+            let Ok(meta) = serde_json::from_str::<HandoffMeta>(&text) else { continue };
+            if legacy_store.instance_lock_is_live(meta.instance.as_deref(), false) {
+                continue;
+            }
+            (legacy.join(format!("{stem}.bin")), format!("{stem}.bin"), file_name.to_owned())
+        } else {
+            continue;
+        };
+        let (data_src, data_name, sidecar_name) = pair;
+        if !std::fs::symlink_metadata(&data_src).is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        if !allow_file(&sidecar) || !allow_file(&data_src) {
+            continue;
+        }
+        if !target_ready {
+            if target_store.create_dir().is_err() {
+                return;
+            }
+            target_ready = true;
+        }
+        let data_dst = target.join(&data_name);
+        let sidecar_dst = target.join(&sidecar_name);
+        if data_dst.exists() || sidecar_dst.exists() {
+            continue;
+        }
+        if copy_file_new(&data_src, &data_dst).is_err() {
+            let _ = std::fs::remove_file(&data_dst);
+            continue;
+        }
+        if copy_file_new(&sidecar, &sidecar_dst).is_err() {
+            let _ = std::fs::remove_file(&sidecar_dst);
+            let _ = std::fs::remove_file(&data_dst);
+            continue;
+        }
+        let _ = std::fs::remove_file(&sidecar);
+        let _ = std::fs::remove_file(&data_src);
+    }
+    let _ = std::fs::remove_dir(legacy);
+}
+
+/// One-time Windows portable upgrade migration from `mPDFData/Recovery` to `mPDFData/Recovery-<SID>`,
+/// transferring only snapshots owned by `me` so other accounts' files are never exposed or touched.
+#[cfg(windows)]
+fn migrate_legacy_portable_recovery(portable_data: &Path, target: &Path, me: &str) {
+    static MIGRATED: std::sync::Once = std::sync::Once::new();
+    MIGRATED.call_once(|| {
+        let legacy = portable_data.join("Recovery");
+        migrate_legacy_recovery_files(&legacy, target, |path| {
+            pdfcraft_platform::owner_only::sddl_of(path).is_ok_and(|sddl| pdfcraft_platform::owner_only::is_owned_by(&sddl, me))
+        });
+    });
 }
 
 #[cfg(test)]
@@ -2816,5 +2916,71 @@ mod async_autosave_tests {
         let next = RecoveryStore::new(dir.path());
         next.claim();
         assert!(next.list().is_empty(), "cancelled in-flight snapshot must be removed once worker finishes");
+    }
+
+    #[test]
+    fn migrate_legacy_recovery_moves_only_owned_orphaned_entries_and_leaves_others_untouched() {
+        let dir = TestDir::new();
+        let legacy = dir.path().join("Recovery");
+        let target = dir.path().join("Recovery-S-1-5-21-1-2-3-1001");
+
+        // Create entries in the legacy folder:
+        // 1. Owned orphaned snapshot + handoff -> must migrate.
+        // 2. Another user's orphaned snapshot -> must stay in legacy.
+        // 3. Owned snapshot from a still-live instance -> must stay in legacy.
+        let crashed_mine = RecoveryStore::new(&legacy);
+        crashed_mine.claim();
+        let mine_meta = RecoveryMeta {
+            key: "mine-snap".into(),
+            name: "Mine.pdf".into(),
+            path: None,
+            saved_at: 100,
+            encrypted: false,
+            instance: crashed_mine.instance(),
+            xfa_initialized: false,
+            placed_signature: false,
+            redactions: Default::default(),
+            no_revert_base: false,
+            xfa_scripts_off: false,
+        };
+        crashed_mine.write(&mine_meta, b"%PDF-1.4 mine").unwrap();
+        let other_meta = RecoveryMeta { key: "other-snap".into(), name: "Other.pdf".into(), ..mine_meta.clone() };
+        crashed_mine.write(&other_meta, b"%PDF-1.4 other").unwrap();
+        let mine_handoff = crashed_mine
+            .write_handoff(
+                &HandoffMeta {
+                    name: "Draft.pdf".into(),
+                    path: None,
+                    dirty: true,
+                    placed_signature: false,
+                    redactions: Default::default(),
+                    instance: crashed_mine.instance(),
+                    xfa_scripts_off: false,
+                },
+                b"%PDF-1.4 handoff",
+            )
+            .unwrap();
+        crashed_mine.release();
+
+        let live_store = RecoveryStore::new(&legacy);
+        live_store.claim();
+        let live_meta = RecoveryMeta { key: "live-snap".into(), name: "Live.pdf".into(), instance: live_store.instance(), ..mine_meta.clone() };
+        live_store.write(&live_meta, b"%PDF-1.4 live").unwrap();
+
+        migrate_legacy_recovery_files(&legacy, &target, |path| {
+            path.file_name().and_then(std::ffi::OsStr::to_str).is_some_and(|n| !n.starts_with("other-snap"))
+        });
+
+        let migrated = RecoveryStore::new(&target);
+        migrated.claim();
+        let keys: Vec<String> = migrated.list().into_iter().map(|m| m.key).collect();
+        assert!(keys.contains(&"mine-snap".to_string()), "owned orphaned snapshot migrated: {keys:?}");
+        assert!(keys.contains(&mine_handoff), "owned orphaned handoff migrated: {keys:?}");
+        assert!(!keys.contains(&"other-snap".to_string()), "other user's snapshot must not migrate");
+        assert!(!keys.contains(&"live-snap".to_string()), "live instance snapshot must not migrate");
+        assert!(legacy.join("other-snap.json").exists(), "other user's snapshot stays in legacy");
+        assert!(legacy.join("live-snap.json").exists(), "live snapshot stays in legacy");
+        assert!(!legacy.join("mine-snap.json").exists(), "migrated snapshot removed from legacy");
+        drop(live_store);
     }
 }
