@@ -295,6 +295,81 @@ fn push_png_optimum_row(cur: &[u8], prev: &[u8], bpp: usize, best_row: &mut Vec<
     out.extend_from_slice(best_row);
 }
 
+/// Fill `cur_row` from `row_px` according to `force_grayscale`.
+#[inline]
+fn fill_print_row(cur_row: &mut [u8], row_px: &[[u8; 4]], force_grayscale: bool) {
+    if force_grayscale {
+        for (dst, px) in cur_row.iter_mut().zip(row_px) {
+            *dst = gray_over_white(px);
+        }
+    } else {
+        for (dst, px) in cur_row.as_chunks_mut::<3>().0.iter_mut().zip(row_px) {
+            let gap = 255 - u32::from(px[3]);
+            dst[0] = (u32::from(px[0]) + gap).min(255) as u8;
+            dst[1] = (u32::from(px[1]) + gap).min(255) as u8;
+            dst[2] = (u32::from(px[2]) + gap).min(255) as u8;
+        }
+    }
+}
+
+/// Sample up to 8 evenly spaced 3-row strips (~128 KiB total) to decide whether PNG Up beats
+/// per-row adaptive PNG Optimum on this page (for instance on alternating light/dark horizontal
+/// textures where mixed per-row filter tags hurt LZ77 matches), without allocating a second
+/// full-page predicted buffer.
+fn prefer_png_up(pixels: &[[u8; 4]], w: usize, h: usize, colors: usize, force_grayscale: bool) -> bool {
+    const STRIP_ROWS: usize = 3;
+    let Some(row_bytes) = w.checked_mul(colors) else {
+        return false;
+    };
+    if h < 4 || row_bytes == 0 {
+        return false;
+    }
+    let max_sample_rows = (128 * 1024 / row_bytes).clamp(STRIP_ROWS, 24);
+    let max_strips = (max_sample_rows / STRIP_ROWS).max(1);
+    let usable = h - 1;
+    let strips = max_strips.min((usable / STRIP_ROWS).max(1));
+    let span = usable.saturating_sub(STRIP_ROWS);
+    let Some(cap) = (strips * STRIP_ROWS).checked_mul(row_bytes.saturating_add(1)) else {
+        return false;
+    };
+    let mut up_sample = Vec::new();
+    let mut opt_sample = Vec::new();
+    if up_sample.try_reserve_exact(cap).is_err() || opt_sample.try_reserve_exact(cap).is_err() {
+        return false;
+    }
+    let mut prev_row = vec![0u8; row_bytes];
+    let mut cur_row = vec![0u8; row_bytes];
+    let mut best_row = Vec::with_capacity(row_bytes);
+    let mut cand_row = Vec::with_capacity(row_bytes);
+    let mut last_y = 0usize;
+    for s in 0..strips {
+        let base_y = if strips == 1 { 1 } else { 1 + (s * span) / (strips - 1) };
+        let Some(seed_px) = pixels.get((base_y - 1) * w..base_y * w) else { break };
+        fill_print_row(&mut prev_row, seed_px, force_grayscale);
+        for offset in 0..STRIP_ROWS {
+            let y = base_y + offset;
+            if y >= h || y <= last_y {
+                continue;
+            }
+            last_y = y;
+            let Some(row_px) = pixels.get(y * w..(y + 1) * w) else { break };
+            fill_print_row(&mut cur_row, row_px, force_grayscale);
+            up_sample.push(2);
+            for (&c, &u) in cur_row.iter().zip(prev_row.iter()) {
+                up_sample.push(c.wrapping_sub(u));
+            }
+            push_png_optimum_row(&cur_row, &prev_row, colors, &mut best_row, &mut cand_row, &mut opt_sample);
+            std::mem::swap(&mut prev_row, &mut cur_row);
+        }
+    }
+    if up_sample.is_empty() {
+        return false;
+    }
+    let up_len = Stream::flate(Dict::new(), &up_sample).raw.len();
+    let opt_len = Stream::flate(Dict::new(), &opt_sample).raw.len();
+    up_len < opt_len
+}
+
 /// Compose premultiplied RGBA over white paper into the most compact lossless PDF representation:
 /// 1-bit `DeviceGray` for pure black-and-white pages, 8-bit `DeviceGray` for grayscale pages, and
 /// 8-bit `DeviceRGB` for colour pages, releasing the RGBA raster before Flate compression.
@@ -364,31 +439,33 @@ fn encode_print_page(
     let stride = row_bytes.checked_add(1).ok_or_else(|| "page raster stride overflow".to_string())?;
     let pred_len = stride.checked_mul(h).ok_or_else(|| "page raster buffer overflow".to_string())?;
 
-    // Build PNG-Optimum predicted rows directly in 1-row scratch buffers so we never hold a full
+    let use_up = prefer_png_up(pixels, w, h, colors, force_grayscale);
+
+    // Build PNG-predicted rows directly in 1-row scratch buffers so we never hold a full
     // uncompressed RGB/Gray copy alongside the predicted buffer.
     let mut predicted = Vec::new();
     predicted.try_reserve_exact(pred_len).map_err(|_| "out of memory encoding print page".to_string())?;
     let mut prev_row = vec![0u8; row_bytes];
     let mut cur_row = vec![0u8; row_bytes];
-    let mut best_row = Vec::with_capacity(row_bytes);
-    let mut cand_row = Vec::with_capacity(row_bytes);
+    let mut best_row = if use_up { Vec::new() } else { Vec::with_capacity(row_bytes) };
+    let mut cand_row = if use_up { Vec::new() } else { Vec::with_capacity(row_bytes) };
     for y in 0..h {
         let Some(row_px) = pixels.get(y * w..(y + 1) * w) else {
             return Err("truncated print raster row".into());
         };
-        if force_grayscale {
-            for (dst, px) in cur_row.iter_mut().zip(row_px) {
-                *dst = gray_over_white(px);
+        fill_print_row(&mut cur_row, row_px, force_grayscale);
+        if use_up {
+            predicted.push(2);
+            if y == 0 {
+                predicted.extend_from_slice(&cur_row);
+            } else {
+                for (&c, &u) in cur_row.iter().zip(prev_row.iter()) {
+                    predicted.push(c.wrapping_sub(u));
+                }
             }
         } else {
-            for (dst, px) in cur_row.as_chunks_mut::<3>().0.iter_mut().zip(row_px) {
-                let gap = 255 - u32::from(px[3]);
-                dst[0] = (u32::from(px[0]) + gap).min(255) as u8;
-                dst[1] = (u32::from(px[1]) + gap).min(255) as u8;
-                dst[2] = (u32::from(px[2]) + gap).min(255) as u8;
-            }
+            push_png_optimum_row(&cur_row, &prev_row, colors, &mut best_row, &mut cand_row, &mut predicted);
         }
-        push_png_optimum_row(&cur_row, &prev_row, colors, &mut best_row, &mut cand_row, &mut predicted);
         std::mem::swap(&mut prev_row, &mut cur_row);
     }
     // Release the 4 B/px RGBA raster and row scratch before running Flate compression.

@@ -397,10 +397,10 @@ fn encode_bilevel_flate(gray: &[u8], width: usize, height: usize) -> Result<Vec<
 /// Fast lossless Flate size estimate before allocating full-page PNG-Up / Flate buffers.
 ///
 /// Applies PNG-Up prediction to contiguous 3-row strips distributed across the page (up to ~256
-/// KiB of raw bytes), Flate-compresses only that small sample (~1 ms), and scales the compressed
-/// length to the full raster (`compressed * raw.len() / sample.len()`). Sampling contiguous
-/// strips avoids stride aliasing against narrow horizontal bands and preserves adjacent-row LZ77
-/// matches just like full-page Flate.
+/// KiB of raw bytes total), Flate-compresses each strip (~1 ms), and scales to the full raster.
+/// When at least 4 strips are sampled, the single heaviest strip is dropped (trimmed mean) so a
+/// narrow textured band on a mostly white digital page cannot skew the estimate into rejecting
+/// lossless Flate, while scans with widespread noise still stay well above JPEG size.
 fn estimate_flate_bytes(raw: &[u8], row_bytes: usize, height: usize) -> Option<usize> {
     if raw.len() > MAX_FLATE_TRY_BYTES || row_bytes == 0 {
         return None;
@@ -414,13 +414,14 @@ fn estimate_flate_bytes(raw: &[u8], row_bytes: usize, height: usize) -> Option<u
     let usable = height - 1;
     let strips = max_strips.min((usable / STRIP_ROWS).max(1));
     let span = usable.saturating_sub(STRIP_ROWS);
-    let sample_rows = (strips * STRIP_ROWS).min(usable);
-    let sample_cap = sample_rows.checked_mul(row_bytes)?;
-    let mut sample = Vec::new();
-    sample.try_reserve_exact(sample_cap).ok()?;
+    let strip_cap = STRIP_ROWS.checked_mul(row_bytes)?;
+    let mut strip_buf = Vec::new();
+    strip_buf.try_reserve_exact(strip_cap).ok()?;
+    let mut per_strip: Vec<(usize, usize)> = Vec::with_capacity(strips);
     let mut last_y = 0usize;
     for s in 0..strips {
         let base_y = if strips == 1 { 1 } else { 1 + (s * span) / (strips - 1) };
+        strip_buf.clear();
         for offset in 0..STRIP_ROWS {
             let y = base_y + offset;
             if y >= height || y <= last_y {
@@ -430,15 +431,27 @@ fn estimate_flate_bytes(raw: &[u8], row_bytes: usize, height: usize) -> Option<u
             let Some(cur) = raw.get(y * row_bytes..(y + 1) * row_bytes) else { break };
             let Some(up) = raw.get((y - 1) * row_bytes..y * row_bytes) else { break };
             for (&a, &b) in cur.iter().zip(up.iter()) {
-                sample.push(a.wrapping_sub(b));
+                strip_buf.push(a.wrapping_sub(b));
             }
         }
+        if !strip_buf.is_empty() {
+            let compressed = Stream::flate(Dict::new(), &strip_buf);
+            per_strip.push((compressed.raw.len(), strip_buf.len()));
+        }
     }
-    if sample.is_empty() {
+    if per_strip.is_empty() {
         return None;
     }
-    let compressed = Stream::flate(Dict::new(), &sample);
-    let est = (u128::try_from(compressed.raw.len()).ok()?).checked_mul(u128::try_from(raw.len()).ok()?)? / u128::try_from(sample.len()).ok()?;
+    if per_strip.len() >= 4 {
+        per_strip.sort_unstable_by_key(|&(comp, _)| comp);
+        per_strip.pop();
+    }
+    let total_comp: u128 = per_strip.iter().map(|&(c, _)| u128::try_from(c).unwrap_or(0)).sum();
+    let total_raw: u128 = per_strip.iter().map(|&(_, r)| u128::try_from(r).unwrap_or(0)).sum();
+    if total_raw == 0 {
+        return None;
+    }
+    let est = total_comp.checked_mul(u128::try_from(raw.len()).ok()?)? / total_raw;
     usize::try_from(est).ok()
 }
 
@@ -710,12 +723,13 @@ fn ocg_entries(cos: &Document) -> Vec<(i32, i32, Option<String>)> {
     let props =
         cos.trailer().get(b"Root").map(|r| cos.resolve(r)).and_then(|r| r.as_dict().and_then(|r| r.get(b"OCProperties").map(|p| cos.resolve(p))));
     let groups = props.as_deref().and_then(|p| p.as_dict()).and_then(|p| p.get(b"OCGs").map(|g| cos.resolve(g)));
+    let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for group in groups.as_deref().and_then(|g| g.as_array()).into_iter().flatten() {
         let Some(r) = group.as_ref() else { continue };
         let Some(d) = cos.resolve(group).as_dict().cloned() else { continue };
         let id = (r.num as i32, i32::from(r.generation));
-        if out.iter().any(|(n, g, _)| (*n, *g) == id) {
+        if !seen.insert(id) {
             continue;
         }
         let name = d.get(b"Name").map(|n| cos.resolve(n)).and_then(|n| n.as_string().map(|s| s.to_text()));
@@ -760,24 +774,42 @@ fn remap_layer_overrides(
     Arc::new(remapped)
 }
 
+struct FilteredFixedSource {
+    bytes: Arc<Vec<u8>>,
+    layers: LayerOverrides,
+}
+
 /// When `hide_comments` is active in the view, keep Fill & Sign marks (`FreeTextTypeWriter`,
 /// `PCFillSign`, checkmarks, signatures) in the fixed PDF while omitting every other annotation
 /// that the renderer itself hides under `hide_comments: true` (matching `hayro-interpret`: only
 /// `/Widget` and `/Link` stay visible, plus our Fill & Sign exception). Also remaps `layers`
 /// overrides if rewriting a repaired PDF renumbers OCG objects.
+///
+/// Returns `Ok(None)` when the document has no visible Fill & Sign marks (so the caller can render
+/// with `hide_comments: true` untouched). Returns `Err` if Fill & Sign marks are present but not
+/// every rendered page can be filtered or rewritten cleanly — never silently dropping Fill & Sign
+/// marks or leaking hidden comments from unvisited pages.
 fn keep_fill_sign_when_hiding_comments(
     bytes: &Arc<Vec<u8>>,
     password: Option<&str>,
     layers: &[(i32, i32, bool)],
-) -> Option<(Arc<Vec<u8>>, LayerOverrides)> {
-    crate::guard(|| -> Option<(Arc<Vec<u8>>, LayerOverrides)> {
-        let mut cos = Document::open_with_password(bytes.clone(), password).ok()?;
+    expected_pages: usize,
+) -> Result<Option<FilteredFixedSource>, FixedPdfError> {
+    crate::guard(|| -> Result<Option<FilteredFixedSource>, FixedPdfError> {
+        let Ok(mut cos) = Document::open_with_password(bytes.clone(), password) else {
+            return Ok(None);
+        };
         if !pdfcraft_annot::has_visible_fill_sign(&cos) {
-            return None;
+            return Ok(None);
         }
-        let old_ocgs = if layers.is_empty() { Vec::new() } else { ocg_entries(&cos) };
+        let pages = pdfcraft_model::pages(&cos);
+        if pages.len() != expected_pages {
+            return Err(FixedPdfError::Pdf(
+                "could not filter hidden comments on every page while preserving Fill & Sign entries; show comments before exporting".into(),
+            ));
+        }
         let mut changed = false;
-        for page in pdfcraft_model::pages(&cos) {
+        for page in pages {
             let Some(annots) = page.dict.get(b"Annots").and_then(|a| cos.resolve(a).as_array().cloned()) else {
                 continue;
             };
@@ -798,26 +830,30 @@ fn keep_fill_sign_when_hiding_comments(
                 .collect();
             if kept.len() != before {
                 changed = true;
-                let _ = cos.update_dict(page.obj, |d| {
+                cos.update_dict(page.obj, |d| {
                     d.set(b"Annots".to_vec(), Object::Array(kept));
-                });
+                })
+                .map_err(|e| FixedPdfError::Pdf(format!("could not filter hidden comments: {e}")))?;
             }
         }
         if !changed {
-            return Some((bytes.clone(), Arc::new(layers.to_vec())));
+            return Ok(Some(FilteredFixedSource { bytes: bytes.clone(), layers: Arc::new(layers.to_vec()) }));
         }
-        let filtered = Arc::new(write_incremental(&cos, &SaveOptions::default()).ok()?);
+        let old_ocgs = if layers.is_empty() { Vec::new() } else { ocg_entries(&cos) };
+        let filtered = Arc::new(
+            write_incremental(&cos, &SaveOptions::default()).map_err(|e| FixedPdfError::Pdf(format!("could not filter hidden comments: {e}")))?,
+        );
         let mapped_layers = if layers.is_empty() {
             Arc::new(Vec::new())
         } else {
-            let reopened = Document::open_with_password(filtered.clone(), password).ok()?;
+            let reopened = Document::open_with_password(filtered.clone(), password)
+                .map_err(|e| FixedPdfError::Pdf(format!("could not reopen filtered document: {e}")))?;
             let new_ocgs = ocg_entries(&reopened);
             remap_layer_overrides(layers, &old_ocgs, &new_ocgs)
         };
-        Some((filtered, mapped_layers))
+        Ok(Some(FilteredFixedSource { bytes: filtered, layers: mapped_layers }))
     })
-    .ok()
-    .flatten()
+    .map_err(|m| FixedPdfError::Pdf(format!("could not filter hidden comments: {m}")))?
 }
 
 fn build_fixed_pdf_with_limit(
@@ -872,11 +908,10 @@ fn build_fixed_pdf_with_limit(
     render_config.transparent = false;
     let mut render_bytes = src.bytes.clone();
     if render_config.hide_comments
-        && let Some((filtered, mapped_layers)) =
-            keep_fill_sign_when_hiding_comments(&src.bytes, render_config.password.as_deref(), &render_config.layers)
+        && let Some(filtered) = keep_fill_sign_when_hiding_comments(&src.bytes, render_config.password.as_deref(), &render_config.layers, total)?
     {
-        render_bytes = filtered;
-        render_config.layers = mapped_layers;
+        render_bytes = filtered.bytes;
+        render_config.layers = filtered.layers;
         render_config.hide_comments = false;
     }
 
@@ -1573,6 +1608,21 @@ mod tests {
         }
         let striped_encoded = encode_page_image(sw as u32, sh as u32, striped, 85, 300.0, &|| false).unwrap();
         assert!(matches!(striped_encoded, PageImage::RgbFlateUp(_)), "sparse striped digital page must still pick lossless Flate");
+
+        // A single textured band landing on a sampled strip on a mostly white page must not skew
+        // the trimmed-mean estimate into rejecting lossless Flate.
+        let (bw, bh) = (800usize, 1000usize);
+        let mut single_band = vec![255u8; bw * bh * 4];
+        let mut rng: u32 = 0xDEAD_BEEF;
+        for x in 0..bw {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let idx = (bw + x) * 4; // row y = 1 (always sampled in strip 0)
+            single_band[idx] = (rng >> 24) as u8;
+            single_band[idx + 1] = (rng >> 16) as u8;
+            single_band[idx + 2] = (rng >> 8) as u8;
+        }
+        let band_encoded = encode_page_image(bw as u32, bh as u32, single_band, 85, 300.0, &|| false).unwrap();
+        assert!(matches!(band_encoded, PageImage::RgbFlateUp(_)), "mostly white page with one textured row must pick lossless Flate");
     }
 
     #[test]
