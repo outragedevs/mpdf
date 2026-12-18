@@ -61,7 +61,12 @@ for images and text files) without changing your default PDF app, run PowerShell
   as Administrator):
     powershell -ExecutionPolicy Bypass -File .\register-context-menu.ps1 -AllUsers
 
-To remove the context-menu entries again:
+To remove the context-menu entries again (also run this before switching from a portable copy to
+the MSI installer so Windows Explorer does not show duplicate menu entries):
 
   powershell -ExecutionPolicy Bypass -File .\unregister-context-menu.ps1
   powershell -ExecutionPolicy Bypass -File .\unregister-context-menu.ps1 -AllUsers
+
+Note for managed / RDS machines: both context-menu scripts require PowerShell FullLanguage mode.
+If WDAC or AppLocker enforces ConstrainedLanguage mode, run them from an approved/signed location
+or use the MSI installer instead.
