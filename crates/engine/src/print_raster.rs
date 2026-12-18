@@ -13,10 +13,10 @@ use crate::{Document, EditError, guard, print_layer_states};
 
 /// ISO 32000-2 Annex C largest default user-space page side (14,400 pt = 200 in).
 const MAX_PAGE_SIDE: f64 = 14_400.0;
-/// Cap accumulated compressed page image streams in Print as Image (1 GiB) so an enormous
-/// multi-hundred-page job at high DPI fails cleanly instead of exhausting RAM on a shared RDS host,
-/// while ordinary multi-dozen-page 300 DPI colour scans print without hitting the ceiling.
-const MAX_PRINT_RASTER_BYTES: usize = 1 << 30;
+/// Cap accumulated compressed page image streams in Print as Image (512 MiB) so multi-dozen-page
+/// 300 DPI colour scans print reliably while keeping peak memory bounded on shared RDS hosts
+/// (imposition holds a second copy of the output PDF while building it).
+const MAX_PRINT_RASTER_BYTES: usize = 512 * 1024 * 1024;
 
 /// `doc`'s pages `pages` (0-based, each once, in the order given) as an image-only PDF, one
 /// page per entry, the size of the source page as displayed, drawing what `content` prints.
@@ -156,9 +156,9 @@ fn rasterize_doc_with_limit(
 enum PrintPageEncoding {
     /// Lossless 1-bit `DeviceGray` (`FlateDecode`), for pure black-and-white scans/pages.
     Bilevel(Vec<u8>),
-    /// Lossless 8-bit `DeviceGray` (`FlateDecode` + PNG Optimum `/Predictor 15`).
+    /// Lossless 8-bit `DeviceGray` (`FlateDecode` + PNG Up `/Predictor 12`).
     Gray(Vec<u8>),
-    /// Lossless 8-bit `DeviceRGB` (`FlateDecode` + PNG Optimum `/Predictor 15`).
+    /// Lossless 8-bit `DeviceRGB` (`FlateDecode` + PNG Up `/Predictor 12`).
     Rgb(Vec<u8>),
 }
 
@@ -180,121 +180,6 @@ fn gray_over_white(px: &[u8; 4]) -> u8 {
     ((299 * r + 587 * g + 114 * b) / 1000).min(255) as u8
 }
 
-/// PNG Paeth predictor (ISO 32000-2 §7.4.4.4 / RFC 2083 §6.6).
-#[inline]
-fn paeth(a: u8, b: u8, c: u8) -> u8 {
-    let a = i32::from(a);
-    let b = i32::from(b);
-    let c = i32::from(c);
-    let p = a + b - c;
-    let pa = (p - a).abs();
-    let pb = (p - b).abs();
-    let pc = (p - c).abs();
-    if pa <= pb && pa <= pc {
-        a as u8
-    } else if pb <= pc {
-        b as u8
-    } else {
-        c as u8
-    }
-}
-
-/// Apply PNG Optimum per-row adaptive filtering (None / Sub / Up / Average / Paeth, choosing the
-/// filter with minimum sum of absolute signed residuals) and append `(filter_tag, row)` to `out`.
-fn push_png_optimum_row(cur: &[u8], prev: &[u8], bpp: usize, best_row: &mut Vec<u8>, cand_row: &mut Vec<u8>, out: &mut Vec<u8>) {
-    // 0: None
-    let mut best_filter: u8 = 0;
-    let mut best_sum: u64 = 0;
-    best_row.clear();
-    for &c in cur {
-        best_sum = best_sum.saturating_add(u64::from((c as i8).unsigned_abs()));
-        best_row.push(c);
-    }
-
-    // 1: Sub
-    {
-        let mut sum: u64 = 0;
-        cand_row.clear();
-        for (x, &c) in cur.iter().enumerate() {
-            let left = x.checked_sub(bpp).and_then(|i| cur.get(i)).copied().unwrap_or(0);
-            let f = c.wrapping_sub(left);
-            sum = sum.saturating_add(u64::from((f as i8).unsigned_abs()));
-            if sum >= best_sum {
-                break;
-            }
-            cand_row.push(f);
-        }
-        if cand_row.len() == cur.len() && sum < best_sum {
-            best_sum = sum;
-            best_filter = 1;
-            std::mem::swap(best_row, cand_row);
-        }
-    }
-
-    // 2: Up
-    {
-        let mut sum: u64 = 0;
-        cand_row.clear();
-        for (&c, &u) in cur.iter().zip(prev.iter()) {
-            let f = c.wrapping_sub(u);
-            sum = sum.saturating_add(u64::from((f as i8).unsigned_abs()));
-            if sum >= best_sum {
-                break;
-            }
-            cand_row.push(f);
-        }
-        if cand_row.len() == cur.len() && sum < best_sum {
-            best_sum = sum;
-            best_filter = 2;
-            std::mem::swap(best_row, cand_row);
-        }
-    }
-
-    // 3: Average
-    {
-        let mut sum: u64 = 0;
-        cand_row.clear();
-        for (x, (&c, &u)) in cur.iter().zip(prev.iter()).enumerate() {
-            let left = x.checked_sub(bpp).and_then(|i| cur.get(i)).copied().unwrap_or(0);
-            let avg = ((u16::from(left) + u16::from(u)) >> 1) as u8;
-            let f = c.wrapping_sub(avg);
-            sum = sum.saturating_add(u64::from((f as i8).unsigned_abs()));
-            if sum >= best_sum {
-                break;
-            }
-            cand_row.push(f);
-        }
-        if cand_row.len() == cur.len() && sum < best_sum {
-            best_sum = sum;
-            best_filter = 3;
-            std::mem::swap(best_row, cand_row);
-        }
-    }
-
-    // 4: Paeth
-    {
-        let mut sum: u64 = 0;
-        cand_row.clear();
-        for (x, (&c, &u)) in cur.iter().zip(prev.iter()).enumerate() {
-            let left = x.checked_sub(bpp).and_then(|i| cur.get(i)).copied().unwrap_or(0);
-            let up_left = x.checked_sub(bpp).and_then(|i| prev.get(i)).copied().unwrap_or(0);
-            let f = c.wrapping_sub(paeth(left, u, up_left));
-            sum = sum.saturating_add(u64::from((f as i8).unsigned_abs()));
-            if sum >= best_sum {
-                break;
-            }
-            cand_row.push(f);
-        }
-        if cand_row.len() == cur.len() && sum < best_sum {
-            best_filter = 4;
-            std::mem::swap(best_row, cand_row);
-        }
-    }
-
-    out.push(best_filter);
-    out.extend_from_slice(best_row);
-}
-
 /// Fill `cur_row` from `row_px` according to `force_grayscale`.
 #[inline]
 fn fill_print_row(cur_row: &mut [u8], row_px: &[[u8; 4]], force_grayscale: bool) {
@@ -310,64 +195,6 @@ fn fill_print_row(cur_row: &mut [u8], row_px: &[[u8; 4]], force_grayscale: bool)
             dst[2] = (u32::from(px[2]) + gap).min(255) as u8;
         }
     }
-}
-
-/// Sample up to 8 evenly spaced 3-row strips (~128 KiB total) to decide whether PNG Up beats
-/// per-row adaptive PNG Optimum on this page (for instance on alternating light/dark horizontal
-/// textures where mixed per-row filter tags hurt LZ77 matches), without allocating a second
-/// full-page predicted buffer.
-fn prefer_png_up(pixels: &[[u8; 4]], w: usize, h: usize, colors: usize, force_grayscale: bool) -> bool {
-    const STRIP_ROWS: usize = 3;
-    let Some(row_bytes) = w.checked_mul(colors) else {
-        return false;
-    };
-    if h < 4 || row_bytes == 0 {
-        return false;
-    }
-    let max_sample_rows = (128 * 1024 / row_bytes).clamp(STRIP_ROWS, 24);
-    let max_strips = (max_sample_rows / STRIP_ROWS).max(1);
-    let usable = h - 1;
-    let strips = max_strips.min((usable / STRIP_ROWS).max(1));
-    let span = usable.saturating_sub(STRIP_ROWS);
-    let Some(cap) = (strips * STRIP_ROWS).checked_mul(row_bytes.saturating_add(1)) else {
-        return false;
-    };
-    let mut up_sample = Vec::new();
-    let mut opt_sample = Vec::new();
-    if up_sample.try_reserve_exact(cap).is_err() || opt_sample.try_reserve_exact(cap).is_err() {
-        return false;
-    }
-    let mut prev_row = vec![0u8; row_bytes];
-    let mut cur_row = vec![0u8; row_bytes];
-    let mut best_row = Vec::with_capacity(row_bytes);
-    let mut cand_row = Vec::with_capacity(row_bytes);
-    let mut last_y = 0usize;
-    for s in 0..strips {
-        let base_y = if strips == 1 { 1 } else { 1 + (s * span) / (strips - 1) };
-        let Some(seed_px) = pixels.get((base_y - 1) * w..base_y * w) else { break };
-        fill_print_row(&mut prev_row, seed_px, force_grayscale);
-        for offset in 0..STRIP_ROWS {
-            let y = base_y + offset;
-            if y >= h || y <= last_y {
-                continue;
-            }
-            last_y = y;
-            let Some(row_px) = pixels.get(y * w..(y + 1) * w) else { break };
-            fill_print_row(&mut cur_row, row_px, force_grayscale);
-            up_sample.push(2);
-            for (&c, &u) in cur_row.iter().zip(prev_row.iter()) {
-                up_sample.push(c.wrapping_sub(u));
-            }
-            push_png_optimum_row(&cur_row, &prev_row, colors, &mut best_row, &mut cand_row, &mut opt_sample);
-            std::mem::swap(&mut prev_row, &mut cur_row);
-        }
-    }
-    if up_sample.is_empty() {
-        return false;
-    }
-    let up_len = Stream::flate(Dict::new(), &up_sample).raw.len();
-    let opt_len = Stream::flate(Dict::new(), &opt_sample).raw.len();
-    up_len < opt_len
 }
 
 /// Compose premultiplied RGBA over white paper into the most compact lossless PDF representation:
@@ -439,32 +266,25 @@ fn encode_print_page(
     let stride = row_bytes.checked_add(1).ok_or_else(|| "page raster stride overflow".to_string())?;
     let pred_len = stride.checked_mul(h).ok_or_else(|| "page raster buffer overflow".to_string())?;
 
-    let use_up = prefer_png_up(pixels, w, h, colors, force_grayscale);
-
-    // Build PNG-predicted rows directly in 1-row scratch buffers so we never hold a full
-    // uncompressed RGB/Gray copy alongside the predicted buffer.
+    // Build PNG-Up predicted rows directly in two 1-row scratch buffers so we never hold a full
+    // uncompressed RGB/Gray copy alongside the predicted buffer and avoid expensive per-row
+    // 5-filter trials on shared RDS CPUs.
     let mut predicted = Vec::new();
     predicted.try_reserve_exact(pred_len).map_err(|_| "out of memory encoding print page".to_string())?;
     let mut prev_row = vec![0u8; row_bytes];
     let mut cur_row = vec![0u8; row_bytes];
-    let mut best_row = if use_up { Vec::new() } else { Vec::with_capacity(row_bytes) };
-    let mut cand_row = if use_up { Vec::new() } else { Vec::with_capacity(row_bytes) };
     for y in 0..h {
         let Some(row_px) = pixels.get(y * w..(y + 1) * w) else {
             return Err("truncated print raster row".into());
         };
         fill_print_row(&mut cur_row, row_px, force_grayscale);
-        if use_up {
-            predicted.push(2);
-            if y == 0 {
-                predicted.extend_from_slice(&cur_row);
-            } else {
-                for (&c, &u) in cur_row.iter().zip(prev_row.iter()) {
-                    predicted.push(c.wrapping_sub(u));
-                }
-            }
+        predicted.push(2);
+        if y == 0 {
+            predicted.extend_from_slice(&cur_row);
         } else {
-            push_png_optimum_row(&cur_row, &prev_row, colors, &mut best_row, &mut cand_row, &mut predicted);
+            for (&c, &u) in cur_row.iter().zip(prev_row.iter()) {
+                predicted.push(c.wrapping_sub(u));
+            }
         }
         std::mem::swap(&mut prev_row, &mut cur_row);
     }
@@ -472,8 +292,6 @@ fn encode_print_page(
     drop(premultiplied);
     drop(prev_row);
     drop(cur_row);
-    drop(best_row);
-    drop(cand_row);
 
     let stream = Stream::flate(Dict::new(), &predicted);
     drop(predicted);
@@ -489,9 +307,9 @@ struct EncodedPrintPage {
     encoding: PrintPageEncoding,
 }
 
-fn png_optimum_parms(colors: i64, width: u32) -> Object {
+fn png_up_parms(colors: i64, width: u32) -> Object {
     let mut parms = Dict::new();
-    parms.set(b"Predictor".to_vec(), Object::Int(15));
+    parms.set(b"Predictor".to_vec(), Object::Int(12));
     parms.set(b"Colors".to_vec(), Object::Int(colors));
     parms.set(b"BitsPerComponent".to_vec(), Object::Int(8));
     parms.set(b"Columns".to_vec(), Object::Int(i64::from(width)));
@@ -520,13 +338,13 @@ fn append_raster_page(doc: &mut CosDocument, tree: pdfcraft_cos::ObjRef, kids: &
         PrintPageEncoding::Gray(raw) => {
             img_dict.set(b"ColorSpace".to_vec(), Object::name("DeviceGray"));
             img_dict.set(b"BitsPerComponent".to_vec(), Object::Int(8));
-            img_dict.set(b"DecodeParms".to_vec(), png_optimum_parms(1, p.width));
+            img_dict.set(b"DecodeParms".to_vec(), png_up_parms(1, p.width));
             raw
         }
         PrintPageEncoding::Rgb(raw) => {
             img_dict.set(b"ColorSpace".to_vec(), Object::name("DeviceRGB"));
             img_dict.set(b"BitsPerComponent".to_vec(), Object::Int(8));
-            img_dict.set(b"DecodeParms".to_vec(), png_optimum_parms(3, p.width));
+            img_dict.set(b"DecodeParms".to_vec(), png_up_parms(3, p.width));
             raw
         }
     };
@@ -606,7 +424,7 @@ mod tests {
     }
 
     #[test]
-    fn png_optimum_round_trips_rgb_and_grayscale_pixels_exactly() {
+    fn png_up_round_trips_rgb_and_grayscale_pixels_exactly() {
         let (w, h) = (64u32, 48u32);
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
         let mut expected_rgb = Vec::with_capacity((w * h * 3) as usize);
@@ -624,9 +442,9 @@ mod tests {
         };
         let mut dict = Dict::new();
         dict.set(b"Filter".to_vec(), Object::name("FlateDecode"));
-        dict.set(b"DecodeParms".to_vec(), png_optimum_parms(3, w));
+        dict.set(b"DecodeParms".to_vec(), png_up_parms(3, w));
         let decoded = Stream::from_raw(dict, raw).decoded().unwrap();
-        assert_eq!(decoded, expected_rgb, "Predictor 15 RGB stream must decode byte-identically");
+        assert_eq!(decoded, expected_rgb, "Predictor 12 RGB stream must decode byte-identically");
 
         // Grayscale print encodes as 8-bit DeviceGray and round-trips byte-identically.
         let mut gray_rgba = Vec::with_capacity((w * h * 4) as usize);
@@ -643,8 +461,8 @@ mod tests {
         };
         let mut gdict = Dict::new();
         gdict.set(b"Filter".to_vec(), Object::name("FlateDecode"));
-        gdict.set(b"DecodeParms".to_vec(), png_optimum_parms(1, w));
+        gdict.set(b"DecodeParms".to_vec(), png_up_parms(1, w));
         let decoded_gray = Stream::from_raw(gdict, raw_gray).decoded().unwrap();
-        assert_eq!(decoded_gray, expected_gray, "Predictor 15 Gray stream must decode byte-identically");
+        assert_eq!(decoded_gray, expected_gray, "Predictor 12 Gray stream must decode byte-identically");
     }
 }

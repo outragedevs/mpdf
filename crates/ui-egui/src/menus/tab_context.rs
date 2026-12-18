@@ -550,11 +550,15 @@ impl crate::PdfCraftApp {
         Ok(())
     }
 
-    /// Cancel any in-flight background handoff staging AND any unconfirmed launched handoff move
-    /// for `tab_key` (e.g. the user closed the tab and chose "Don't save" before the child opened
-    /// the bundle), ensuring the discarded draft is never opened in a new window or left behind on
-    /// disk (dropping the receiver also triggers [`StagedHandoff::drop`] for concurrent sends).
-    pub(crate) fn cancel_pending_handoffs_for_tab(&mut self, tab_key: u64) {
+    /// Cancel any in-flight background handoff staging for `tab_key` and either cancel or detach
+    /// any unconfirmed launched handoff move.
+    ///
+    /// On a single-tab close (`keep_launched_handoff == false`, e.g. closing one tab and choosing
+    /// "Don't save"), launched unconfirmed handoffs are cancelled and removed so discarded drafts
+    /// never open in another window. On Quit / Close All (`keep_launched_handoff == true`), a
+    /// launched handoff whose document state still matches the move is left intact for the
+    /// already-spawned child window (while stale pre-edit/pre-save bundles are still cancelled).
+    pub(crate) fn release_pending_handoffs_for_tab(&mut self, tab_key: u64, keep_launched_handoff: bool) {
         self.pending_handoff_stages.retain(|stage| {
             if stage.tab_key != tab_key {
                 return true;
@@ -562,17 +566,31 @@ impl crate::PdfCraftApp {
             stage.cancelled.store(true, std::sync::atomic::Ordering::Release);
             false
         });
+        let session = &self.session;
         self.pending_window_moves.retain(|pending| {
-            if pending.tab_key != tab_key || pending.confirmed.is_some() || pending.handoff_name.is_none() {
+            if pending.tab_key != tab_key || pending.confirmed.is_some() {
                 return true;
             }
-            if let Some(ack) = &pending.ack_name {
-                pending.store.cancel_open_ack(ack);
-            }
             if let Some(handoff) = &pending.handoff_name {
-                pending.store.remove_handoff(handoff);
+                let still_current = keep_launched_handoff
+                    && session
+                        .get(pending.doc_id)
+                        .is_some_and(|d| d.edit_generation() == pending.expected_generation && (d.dirty || d.path.is_none()));
+                if !still_current {
+                    if let Some(ack) = &pending.ack_name {
+                        pending.store.cancel_open_ack(ack);
+                    }
+                    pending.store.remove_handoff(handoff);
+                }
+                false
+            } else if keep_launched_handoff {
+                if let Some(ack) = &pending.ack_name {
+                    pending.store.remove_open_ack(ack);
+                }
+                false
+            } else {
+                true
             }
-            false
         });
     }
 
@@ -2601,6 +2619,59 @@ mod ui_tests {
         assert_eq!(h.state().views.len(), 1);
 
         drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quit_dont_save_during_launched_move_keeps_bundle_for_child() {
+        let dir = std::env::temp_dir().join(format!("pdfcraft-r1-quit-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::RecoveryStore::new(dir.join("recovery"));
+        let launched = std::sync::Arc::new(std::sync::Mutex::new(Vec::<crate::new_window::NewWindowRequest>::new()));
+        let sink = launched.clone();
+
+        let mut app = PdfCraftApp::new();
+        app.enable_recovery(store.clone());
+        app.new_window_launcher = Some(std::sync::Arc::new(move |req| {
+            sink.lock().unwrap().push(req.clone());
+            Ok(())
+        }));
+        let pdf = include_bytes!("../../tests/data/form.pdf");
+        app.open_bytes("first.pdf", Some(dir.join("first.pdf").to_string_lossy().into_owned()), pdf.to_vec()).unwrap();
+        app.open_bytes("moved.pdf", Some(dir.join("moved.pdf").to_string_lossy().into_owned()), pdf.to_vec()).unwrap();
+        let moved_id = app.views[1].id;
+        app.session.apply(moved_id, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
+        assert!(app.session.get(moved_id).unwrap().dirty);
+
+        // Move the dirty tab to a new window (child hasn't confirmed yet).
+        assert!(app.open_tab_in_new_window(1, None));
+        let req = launched.lock().unwrap().pop().expect("child window launched");
+        let handoff = req.handoff.clone().expect("dirty move creates handoff bundle");
+        let ack = req.open_ack.clone().expect("dirty move creates open ack");
+        assert!(store.has_handoff(&handoff));
+
+        // User quits the source window and answers "Don't save" before the child confirms.
+        let ctx = egui::Context::default();
+        assert!(!app.request_quit(&ctx), "dirty tab prompts before quitting");
+        app.resolve_close(&ctx, Some(false));
+        assert!(app.allow_quit, "Quit finishes after resolving the dirty tab");
+        eframe::App::on_exit(&mut app, None);
+
+        // The launched handoff bundle and pending ack must survive so the child opens the edits!
+        assert!(store.has_handoff(&handoff), "Quit + Don't save must preserve launched handoff bundle");
+        assert_eq!(store.poll_open_ack(&ack), crate::OpenAckState::Pending, "open ack must remain pending for the child");
+
+        let mut child = PdfCraftApp::new();
+        child.enable_recovery(crate::RecoveryStore::new(dir.join("recovery")));
+        child.set_open_ack(store.clone(), ack);
+        child.open_handoff_with_launch_options(&handoff, None, Vec::new()).expect("child opens moved draft");
+        assert_eq!(child.views.len(), 1);
+        let child_id = child.views[0].id;
+        assert!(child.session.get(child_id).unwrap().dirty, "child keeps the moved unsaved edits");
+        assert_eq!(child.session.get(child_id).unwrap().info.pages[0].rotation, 90);
+        assert!(!store.has_handoff(&handoff), "child cleans up handoff bundle after opening");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -100,21 +100,23 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> (boo
                 ui.add(widgets::checkbox(&mut d.settings.despeckle, tl!("Despeckle")))
                     .on_hover_text(tl!("Removes isolated dark specks such as dust and scanner noise. The only filter black and white scans take."));
                 ui.add(widgets::checkbox(&mut d.settings.deskew, tl!("Straighten skewed pages"))).on_hover_text(tl!(
-                    "Automatically straightens slightly tilted scanned pages (±8°) in place. Pages with an OCR text layer, annotations or links are skipped automatically."
+                    "Automatically straightens slightly tilted scanned pages (±8°) in place. Pages with recognized text (OCR), comments, form fields or links are skipped automatically."
                 ));
                 if d.settings.deskew {
                     ui.add_space(2.0);
                     ui.label(
-                        egui::RichText::new(tl!("Note: straightening skips pages that already have an OCR text layer, annotations or links."))
-                            .small()
-                            .color(t.text_muted),
+                        egui::RichText::new(tl!(
+                            "Note: straightening skips pages that already have recognized text (OCR), comments, form fields or links."
+                        ))
+                        .small()
+                        .color(t.text_muted),
                     );
                 }
                 if d.settings.changes_something() {
                     ui.add_space(2.0);
                     ui.label(
                         egui::RichText::new(tl!(
-                            "CCITT Fax, JBIG2 and JPEG 2000 scans are skipped automatically. Modified JPEG scans are re-encoded at quality 90."
+                            "Scans in some special formats (such as fax scans) are skipped automatically. Modified JPEG scans are re-encoded at slightly reduced quality."
                         ))
                         .small()
                         .color(t.text_muted),

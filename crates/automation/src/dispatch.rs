@@ -166,16 +166,8 @@ impl Automation {
             "doc_combine" => self.doc_combine(&a)?,
             "doc_create_multiple" => self.doc_create_multiple(&a)?,
             "doc_split" => self.doc_split(&a)?,
-            "edit_undo" => {
-                let id = self.doc(&a)?.id;
-                let label = self.session.undo(id).map_err(failed)?.to_string();
-                json!({ "undone": label, "document": summary(self.doc(&a)?) })
-            }
-            "edit_redo" => {
-                let id = self.doc(&a)?.id;
-                let label = self.session.redo(id).map_err(failed)?.to_string();
-                json!({ "redone": label, "document": summary(self.doc(&a)?) })
-            }
+            "edit_undo" => self.edit_undo_redo(&a, false)?,
+            "edit_redo" => self.edit_undo_redo(&a, true)?,
             "command_list" => self.command_list(&a)?,
             "command_run" => return self.command_run(&a),
             "command_batch" => self.command_batch(&a)?,

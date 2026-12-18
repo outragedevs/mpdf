@@ -198,12 +198,15 @@ impl RecoveryStore {
         }
     }
 
-    /// Create the folder if it is missing. On Unix and Windows only the owner (and SYSTEM on
-    /// Windows) may open it: snapshots are unsaved copies of open documents, and in a shared
-    /// portable folder other accounts on the machine could otherwise read them. A folder an
-    /// earlier version made is tightened too. A volume that can't change modes or ACLs (FAT,
-    /// some network shares) works as before, with one warning in the log.
+    /// Create the folder if it is missing. On Unix only the owner may open it (mode 0700). On
+    /// Windows, installed copies already live under the user's private `%LOCALAPPDATA%` profile
+    /// (preserving SYSTEM + Administrators backup/helpdesk access and avoiding spawning `whoami`
+    /// / `powershell` child processes on the UI thread at every window start); in portable mode
+    /// (`mPDFData\Recovery`), newly created folders are tightened asynchronously on a background
+    /// thread so other accounts cannot read snapshots in a shared folder without delaying startup.
     fn create_dir(&self) -> std::io::Result<()> {
+        #[cfg(windows)]
+        let existed = self.dir.is_dir();
         std::fs::create_dir_all(&self.dir)?;
         #[cfg(unix)]
         {
@@ -216,14 +219,18 @@ impl RecoveryStore {
         }
         #[cfg(windows)]
         {
-            if !self.acl_checked.swap(true, Ordering::AcqRel) {
-                let restricted = cached_user_sid()
-                    .ok_or_else(|| std::io::Error::other("current user SID is unavailable"))
-                    .and_then(|me| pdfcraft_platform::owner_only::restrict_dir_to_owner(&self.dir, me));
-                if let Err(e) = restricted {
-                    static WARNED: std::sync::Once = std::sync::Once::new();
-                    WARNED.call_once(|| log::warn!("recovery folder {} can't be made owner-only: {e}", self.dir.display()));
-                }
+            let portable_recovery = crate::portable::data_dir().is_some_and(|p| self.dir.starts_with(p));
+            if portable_recovery && !existed && !self.acl_checked.swap(true, Ordering::AcqRel) {
+                let dir = self.dir.clone();
+                let _ = std::thread::Builder::new().name("recovery-acl".into()).spawn(move || {
+                    let restricted = cached_user_sid()
+                        .ok_or_else(|| std::io::Error::other("current user SID is unavailable"))
+                        .and_then(|me| pdfcraft_platform::owner_only::restrict_dir_to_owner(&dir, me));
+                    if let Err(e) = restricted {
+                        static WARNED: std::sync::Once = std::sync::Once::new();
+                        WARNED.call_once(|| log::warn!("recovery folder {} can't be made owner-only: {e}", dir.display()));
+                    }
+                });
             }
         }
         Ok(())
@@ -1582,6 +1589,19 @@ fn autosave_worker(shared: Arc<WriterShared>) {
     }
 }
 
+/// Backoff schedule for retrying a deferred recovery scan while another window holds
+/// `.recovery-prompt.lock`, avoiding continuous 1 Hz wake-ups on idle RDS windows.
+fn recovery_scan_retry_delay(step: u8) -> std::time::Duration {
+    let secs = match step {
+        0 => 1,
+        1 => 2,
+        2 => 5,
+        3 => 15,
+        _ => 30,
+    };
+    std::time::Duration::from_secs(secs)
+}
+
 impl PdfCraftApp {
     /// Turn on autosave into `store`, and look for documents a previous session left behind.
     pub fn enable_recovery(&mut self, store: RecoveryStore) {
@@ -1600,6 +1620,7 @@ impl PdfCraftApp {
         }
         self.recovery_scan_pending = false;
         self.last_recovery_scan_poll = None;
+        self.recovery_scan_backoff_step = 0;
         store.claim();
         if offer_existing {
             if store.try_claim_prompt_lock() {
@@ -1644,15 +1665,16 @@ impl PdfCraftApp {
             && !self.has_blocking_prompt()
             && let Some(store) = self.recovery.clone()
         {
-            const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+            let retry_interval = recovery_scan_retry_delay(self.recovery_scan_backoff_step);
             let now = std::time::Instant::now();
             let due = self.run_inline
                 || self.ctx.is_none()
-                || self.last_recovery_scan_poll.is_none_or(|t| now.saturating_duration_since(t) >= RETRY_INTERVAL);
+                || self.last_recovery_scan_poll.is_none_or(|t| now.saturating_duration_since(t) >= retry_interval);
             if due {
                 self.last_recovery_scan_poll = Some(now);
                 if store.try_claim_prompt_lock() {
                     self.recovery_scan_pending = false;
+                    self.recovery_scan_backoff_step = 0;
                     let own_keys: std::collections::HashSet<&str> =
                         self.recovery_keys.values().chain(self.orphaned_handoff_keys.values()).map(String::as_str).collect();
                     let own_inst = store.instance();
@@ -1666,13 +1688,16 @@ impl PdfCraftApp {
                         return;
                     }
                     store.release_prompt_lock();
-                } else if let Some(ctx) = self.ctx.as_ref() {
-                    ctx.request_repaint_after(RETRY_INTERVAL);
+                } else {
+                    self.recovery_scan_backoff_step = self.recovery_scan_backoff_step.saturating_add(1);
+                    if let Some(ctx) = self.ctx.as_ref() {
+                        ctx.request_repaint_after(recovery_scan_retry_delay(self.recovery_scan_backoff_step));
+                    }
                 }
             } else if let Some(ctx) = self.ctx.as_ref()
                 && let Some(last) = self.last_recovery_scan_poll
             {
-                ctx.request_repaint_after(RETRY_INTERVAL.saturating_sub(now.saturating_duration_since(last)));
+                ctx.request_repaint_after(retry_interval.saturating_sub(now.saturating_duration_since(last)));
             }
         }
         if let Some(store) = &self.recovery
@@ -3278,5 +3303,15 @@ mod async_autosave_tests {
         assert_eq!(win_c.dialog, Some(crate::Dialog::Recovery));
         assert_eq!(win_c.recoverable.len(), 1);
         assert_eq!(win_c.recoverable[0].name, "second.pdf");
+    }
+
+    #[test]
+    fn recovery_scan_retry_delay_backs_off_to_30_seconds() {
+        assert_eq!(recovery_scan_retry_delay(0), std::time::Duration::from_secs(1));
+        assert_eq!(recovery_scan_retry_delay(1), std::time::Duration::from_secs(2));
+        assert_eq!(recovery_scan_retry_delay(2), std::time::Duration::from_secs(5));
+        assert_eq!(recovery_scan_retry_delay(3), std::time::Duration::from_secs(15));
+        assert_eq!(recovery_scan_retry_delay(4), std::time::Duration::from_secs(30));
+        assert_eq!(recovery_scan_retry_delay(u8::MAX), std::time::Duration::from_secs(30));
     }
 }

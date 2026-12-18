@@ -137,6 +137,15 @@ fn f4_toggles_the_side_panel_and_shift_f4_the_tools_panel() {
 }
 
 #[test]
+fn f4_on_fresh_document_with_closed_side_panel_opens_pages() {
+    let mut h = harness(|_| {});
+    assert_eq!(h.state().right, None, "fresh document starts with the side panel closed");
+    h.key_press(egui::Key::F4);
+    h.run_steps(3);
+    assert_eq!(h.state().right, Some(pdfcraft_ui_egui::RightPanel::Pages), "first F4 must open Pages");
+}
+
+#[test]
 fn scrollbar_and_panel_resize_handle_do_not_collide_on_either_dock_side() {
     // 1. Left docking: tools panel on the left (resize handle on the right, scrollbar on the right).
     let mut h = harness_sized(egui::vec2(1200.0, 450.0), |app| {

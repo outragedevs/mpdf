@@ -1452,6 +1452,8 @@ impl PdfCraftApp {
                     // crashed and orphaned it, and inform the user.
                     self.close_tab(view_idx);
                     self.recovery_scan_pending = true;
+                    self.recovery_scan_backoff_step = 0;
+                    self.last_recovery_scan_poll = None;
                     self.notify(tl!("Could not finish moving this document to a new window. Please try again from the original window."));
                     return Err("handoff confirmation marker expired".into());
                 }
@@ -1534,12 +1536,23 @@ impl PdfCraftApp {
     }
 
     pub fn close_tab(&mut self, index: usize) {
+        self.close_tab_inner(index, false);
+    }
+
+    /// Close tab `index` during Quit / Close All, keeping any already-launched `--handoff` bundle
+    /// whose document state still matches the move so an already-spawned child window finishes
+    /// opening the moved edits instead of losing them.
+    pub(crate) fn close_tab_keeping_launched_moves(&mut self, index: usize) {
+        self.close_tab_inner(index, true);
+    }
+
+    fn close_tab_inner(&mut self, index: usize, keep_launched_handoff: bool) {
         if index >= self.views.len() {
             return;
         }
         self.remember_view(index);
         let view = self.views.remove(index);
-        self.cancel_pending_handoffs_for_tab(view.view_key());
+        self.release_pending_handoffs_for_tab(view.view_key(), keep_launched_handoff);
         let (id, place) = (view.id, view.place());
         // Another tab showing the same document (split view) keeps it open, and takes over text
         // that is in no document. (Typing a Save writes was asked about, and "Don't save" chosen.)

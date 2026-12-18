@@ -1419,4 +1419,38 @@ mod tests {
         assert!(super::script_preview("", 200, 200).pixels.iter().all(|p| p.a() == 0));
         assert!(super::script_preview("Ђћ", 0, 0).pixels.is_empty());
     }
+
+    #[test]
+    fn comb_snap_worker_cancels_in_flight_job_on_supersede_and_drop() {
+        let mut s = pdfcraft_engine::Session::new();
+        let bytes = s.create_from_text("t", "Comb worker cancel test").unwrap();
+        let id = s.open("t.pdf", None, bytes, None).unwrap();
+        let job = s.get(id).unwrap().comb_snap_job(0, [50.0, 500.0]).unwrap();
+
+        // Construct the worker mailbox directly so the assertions test `submit` and `Drop`
+        // cancellation deterministically without racing an idle worker thread's startup loop.
+        let active_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker = super::CombSnapWorker {
+            shared: std::sync::Arc::new((
+                std::sync::Mutex::new(super::CombSnapMailbox {
+                    latest_token: 1,
+                    pending: None,
+                    active_cancel: Some(active_flag.clone()),
+                    done: None,
+                    shutdown: false,
+                }),
+                std::sync::Condvar::new(),
+            )),
+        };
+        worker.submit(2, job, egui::Context::default());
+        assert!(active_flag.load(std::sync::atomic::Ordering::Relaxed), "superseding submit must cancel active in-flight job");
+
+        let drop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let mut mb = worker.shared.0.lock().unwrap();
+            mb.active_cancel = Some(drop_flag.clone());
+        }
+        drop(worker);
+        assert!(drop_flag.load(std::sync::atomic::Ordering::Relaxed), "dropping worker must cancel active in-flight job");
+    }
 }
