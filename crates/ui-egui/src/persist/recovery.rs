@@ -1130,33 +1130,49 @@ impl RecoveryStore {
     /// Clear the owner `instance` from an unconsumed handoff's `.meta` sidecar so [`Self::list`]
     /// surfaces it for recovery immediately while this window stays open (e.g. after Close All
     /// closed the source tab and the child process subsequently failed).
-    pub fn orphan_handoff(&self, name: &str) {
+    ///
+    /// Returns `Ok(true)` when the bundle is now orphaned (or already was), `Ok(false)` when the
+    /// bundle no longer exists (e.g. consumed by the child), and `Err` on a transient I/O error
+    /// (such as a full disk or file lock) so the caller can retain the entry and retry later.
+    pub fn orphan_handoff(&self, name: &str) -> std::io::Result<bool> {
         use std::io::Read;
         if !Self::is_handoff_name(name) {
-            return;
+            return Ok(false);
         }
         let meta_path = self.dir.join(format!("{name}{HANDOFF_META_END}"));
         let bin_path = self.dir.join(format!("{name}{HANDOFF_BIN_END}"));
-        if !std::fs::symlink_metadata(&bin_path).is_ok_and(|m| m.is_file()) {
-            return;
+        match std::fs::symlink_metadata(&bin_path) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
         }
-        let Ok(meta_stat) = std::fs::symlink_metadata(&meta_path) else { return };
-        if !meta_stat.is_file() || meta_stat.len() > MAX_META_BYTES {
-            return;
-        }
+        let meta_stat = match std::fs::symlink_metadata(&meta_path) {
+            Ok(m) if m.is_file() && m.len() <= MAX_META_BYTES => m,
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let _ = meta_stat;
         let mut bytes = Vec::new();
-        if File::open(&meta_path).and_then(|f| f.take(MAX_META_BYTES.saturating_add(1)).read_to_end(&mut bytes)).is_err()
-            || bytes.len() as u64 > MAX_META_BYTES
-        {
-            return;
+        let file = match File::open(&meta_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        file.take(MAX_META_BYTES.saturating_add(1)).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_META_BYTES {
+            return Ok(false);
         }
-        let Ok(mut meta) = serde_json::from_slice::<HandoffMeta>(&bytes) else { return };
+        let Ok(mut meta) = serde_json::from_slice::<HandoffMeta>(&bytes) else {
+            return Ok(false);
+        };
         if meta.instance.is_some() {
             meta.instance = None;
-            if let Ok(json) = serde_json::to_vec_pretty(&meta) {
-                let _ = crate::editing::write_atomically(&meta_path.to_string_lossy(), &json);
-            }
+            let json = serde_json::to_vec_pretty(&meta).map_err(std::io::Error::other)?;
+            crate::editing::write_atomically(&meta_path.to_string_lossy(), &json)?;
         }
+        Ok(true)
     }
 }
 

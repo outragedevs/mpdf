@@ -8,6 +8,7 @@ const PENDING_WINDOW_MOVE_TIMEOUT: std::time::Duration = std::time::Duration::fr
 const MAX_PENDING_WINDOW_MOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 /// Gentle poll cadence while waiting for a child window's open confirmation.
 const PENDING_WINDOW_MOVE_POLL: std::time::Duration = std::time::Duration::from_millis(120);
+const ORPHAN_HANDOFF_RETRY_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Scale the child-open confirmation timeout with document size: 30 s base plus 1 s per 2 MiB,
 /// capped at 3 minutes so large PDFs on a loaded RDS host don't time out prematurely.
@@ -392,10 +393,13 @@ impl crate::PdfCraftApp {
             || self.scan_clean_run.is_some();
         let mut ready_stages = Vec::new();
         let mut stage_errors = Vec::new();
-        let mut still_pending = false;
+        let mut next_poll: Option<std::time::Duration> = None;
+        let mut schedule_poll = |delay: std::time::Duration| {
+            next_poll = Some(next_poll.map_or(delay, |d| d.min(delay)));
+        };
         if defer_close {
             if !self.pending_handoff_stages.is_empty() {
-                still_pending = true;
+                schedule_poll(PENDING_WINDOW_MOVE_POLL);
             }
         } else {
             self.pending_handoff_stages.retain(|stage| match stage.receiver.try_recv() {
@@ -408,7 +412,7 @@ impl crate::PdfCraftApp {
                     false
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    still_pending = true;
+                    schedule_poll(PENDING_WINDOW_MOVE_POLL);
                     true
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -431,8 +435,8 @@ impl crate::PdfCraftApp {
         let mut orphaned_detached = false;
         self.pending_window_moves.retain_mut(|pending| {
             if pending.confirmed.is_none() {
-                if let Some(ack) = &pending.ack_name {
-                    match pending.store.poll_open_ack(ack) {
+                if let Some(ack) = pending.ack_name.clone() {
+                    match pending.store.poll_open_ack(&ack) {
                         crate::OpenAckState::Opened(fp) => {
                             if pending.detached_by_close_all || !pending.close_source_tab {
                                 return false;
@@ -442,8 +446,19 @@ impl crate::PdfCraftApp {
                         crate::OpenAckState::Failed => {
                             if let Some(handoff) = &pending.handoff_name {
                                 if pending.detached_by_close_all {
-                                    pending.store.orphan_handoff(handoff);
-                                    orphaned_detached = true;
+                                    match pending.store.orphan_handoff(handoff) {
+                                        Ok(true) => orphaned_detached = true,
+                                        Ok(false) => {}
+                                        Err(e) => {
+                                            log::warn!("couldn't orphan failed handoff {handoff} for recovery (will retry): {e}");
+                                            pending.store.remove_open_ack(&ack);
+                                            pending.ack_name = None;
+                                            pending.started = std::time::Instant::now();
+                                            pending.timeout = ORPHAN_HANDOFF_RETRY_POLL;
+                                            schedule_poll(ORPHAN_HANDOFF_RETRY_POLL);
+                                            return true;
+                                        }
+                                    }
                                 } else {
                                     pending.store.remove_handoff(handoff);
                                 }
@@ -452,18 +467,28 @@ impl crate::PdfCraftApp {
                         }
                         crate::OpenAckState::Pending => {
                             if pending.started.elapsed() >= pending.timeout {
-                                pending.store.remove_open_ack(ack);
+                                pending.store.remove_open_ack(&ack);
                                 if let Some(handoff) = &pending.handoff_name {
                                     if pending.detached_by_close_all {
-                                        pending.store.orphan_handoff(handoff);
-                                        orphaned_detached = true;
+                                        match pending.store.orphan_handoff(handoff) {
+                                            Ok(true) => orphaned_detached = true,
+                                            Ok(false) => {}
+                                            Err(e) => {
+                                                log::warn!("couldn't orphan timed-out handoff {handoff} for recovery (will retry): {e}");
+                                                pending.ack_name = None;
+                                                pending.started = std::time::Instant::now();
+                                                pending.timeout = ORPHAN_HANDOFF_RETRY_POLL;
+                                                schedule_poll(ORPHAN_HANDOFF_RETRY_POLL);
+                                                return true;
+                                            }
+                                        }
                                     } else {
                                         pending.store.remove_handoff(handoff);
                                     }
                                 }
                                 return false;
                             }
-                            still_pending = true;
+                            schedule_poll(PENDING_WINDOW_MOVE_POLL);
                             return true;
                         }
                     }
@@ -471,16 +496,31 @@ impl crate::PdfCraftApp {
                     if !pending.store.has_handoff(handoff) {
                         return false;
                     }
-                    if pending.started.elapsed() >= pending.timeout {
+                    let elapsed = pending.started.elapsed();
+                    if elapsed >= pending.timeout {
                         if pending.detached_by_close_all {
-                            pending.store.orphan_handoff(handoff);
-                            orphaned_detached = true;
+                            match pending.store.orphan_handoff(handoff) {
+                                Ok(true) => orphaned_detached = true,
+                                Ok(false) => {}
+                                Err(e) => {
+                                    log::warn!("couldn't orphan handoff {handoff} for recovery (will retry): {e}");
+                                    pending.started = std::time::Instant::now();
+                                    pending.timeout = ORPHAN_HANDOFF_RETRY_POLL;
+                                    schedule_poll(ORPHAN_HANDOFF_RETRY_POLL);
+                                    return true;
+                                }
+                            }
                         } else {
                             pending.store.remove_handoff(handoff);
                         }
                         return false;
                     }
-                    still_pending = true;
+                    let wait = if pending.detached_by_close_all {
+                        pending.timeout.saturating_sub(elapsed).max(PENDING_WINDOW_MOVE_POLL)
+                    } else {
+                        PENDING_WINDOW_MOVE_POLL
+                    };
+                    schedule_poll(wait);
                     return true;
                 } else {
                     return false;
@@ -489,7 +529,7 @@ impl crate::PdfCraftApp {
             if defer_close {
                 // Keep waiting until Save As / modal finishes so we never close a tab out from
                 // under an active save dialog, then re-verify path and generation afterwards.
-                still_pending = true;
+                schedule_poll(PENDING_WINDOW_MOVE_POLL);
                 return true;
             }
             if let Some(confirmed_fp) = pending.confirmed.take() {
@@ -534,8 +574,8 @@ impl crate::PdfCraftApp {
             self.sync_recovery_prompt_lock();
             ctx.request_repaint();
         }
-        if still_pending {
-            ctx.request_repaint_after(PENDING_WINDOW_MOVE_POLL);
+        if let Some(delay) = next_poll {
+            ctx.request_repaint_after(delay);
         }
     }
 
