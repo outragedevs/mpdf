@@ -84,6 +84,10 @@ pub(crate) struct PendingWindowMove {
     /// Once the child confirms opening, holds the reported fingerprint while waiting for any
     /// active picker/modal (such as Save As) to finish before re-checking and closing.
     confirmed: Option<Option<String>>,
+    /// True once Quit / Close All closed the source tab while keeping this launched handoff alive:
+    /// `on_exit` preserves the bundle for the child, and if this window stays open (Close All) and
+    /// the child later fails or times out, the bundle is orphaned so Recovery offers it immediately.
+    detached_by_close_all: bool,
 }
 
 /// Complete a per-request one-shot open confirmation marker once.
@@ -424,19 +428,25 @@ impl crate::PdfCraftApp {
             }
         }
         let mut to_close = Vec::new();
+        let mut orphaned_detached = false;
         self.pending_window_moves.retain_mut(|pending| {
             if pending.confirmed.is_none() {
                 if let Some(ack) = &pending.ack_name {
                     match pending.store.poll_open_ack(ack) {
                         crate::OpenAckState::Opened(fp) => {
-                            if !pending.close_source_tab {
+                            if pending.detached_by_close_all || !pending.close_source_tab {
                                 return false;
                             }
                             pending.confirmed = Some(fp);
                         }
                         crate::OpenAckState::Failed => {
                             if let Some(handoff) = &pending.handoff_name {
-                                pending.store.remove_handoff(handoff);
+                                if pending.detached_by_close_all {
+                                    pending.store.orphan_handoff(handoff);
+                                    orphaned_detached = true;
+                                } else {
+                                    pending.store.remove_handoff(handoff);
+                                }
                             }
                             return false;
                         }
@@ -444,7 +454,12 @@ impl crate::PdfCraftApp {
                             if pending.started.elapsed() >= pending.timeout {
                                 pending.store.remove_open_ack(ack);
                                 if let Some(handoff) = &pending.handoff_name {
-                                    pending.store.remove_handoff(handoff);
+                                    if pending.detached_by_close_all {
+                                        pending.store.orphan_handoff(handoff);
+                                        orphaned_detached = true;
+                                    } else {
+                                        pending.store.remove_handoff(handoff);
+                                    }
                                 }
                                 return false;
                             }
@@ -457,7 +472,12 @@ impl crate::PdfCraftApp {
                         return false;
                     }
                     if pending.started.elapsed() >= pending.timeout {
-                        pending.store.remove_handoff(handoff);
+                        if pending.detached_by_close_all {
+                            pending.store.orphan_handoff(handoff);
+                            orphaned_detached = true;
+                        } else {
+                            pending.store.remove_handoff(handoff);
+                        }
                         return false;
                     }
                     still_pending = true;
@@ -507,6 +527,13 @@ impl crate::PdfCraftApp {
                 self.close_tab(index);
             }
         }
+        if orphaned_detached {
+            self.recovery_scan_pending = true;
+            self.recovery_scan_backoff_step = 0;
+            self.last_recovery_scan_poll = None;
+            self.sync_recovery_prompt_lock();
+            ctx.request_repaint();
+        }
         if still_pending {
             ctx.request_repaint_after(PENDING_WINDOW_MOVE_POLL);
         }
@@ -543,6 +570,7 @@ impl crate::PdfCraftApp {
             started: std::time::Instant::now(),
             timeout: pending_window_move_timeout(staged.payload_bytes),
             confirmed: None,
+            detached_by_close_all: false,
         });
         if let Some(ctx) = &self.ctx {
             ctx.request_repaint_after(PENDING_WINDOW_MOVE_POLL);
@@ -567,7 +595,7 @@ impl crate::PdfCraftApp {
             false
         });
         let session = &self.session;
-        self.pending_window_moves.retain(|pending| {
+        self.pending_window_moves.retain_mut(|pending| {
             if pending.tab_key != tab_key || pending.confirmed.is_some() {
                 return true;
             }
@@ -576,13 +604,19 @@ impl crate::PdfCraftApp {
                     && session
                         .get(pending.doc_id)
                         .is_some_and(|d| d.edit_generation() == pending.expected_generation && (d.dirty || d.path.is_none()));
-                if !still_current {
+                if still_current {
+                    // Keep monitoring: `on_exit` preserves it if quitting, and if this window stays
+                    // open after Close All and the child later fails, `poll_pending_window_moves`
+                    // orphans it so Recovery offers it immediately without a restart.
+                    pending.detached_by_close_all = true;
+                    true
+                } else {
                     if let Some(ack) = &pending.ack_name {
                         pending.store.cancel_open_ack(ack);
                     }
                     pending.store.remove_handoff(handoff);
+                    false
                 }
-                false
             } else if keep_launched_handoff {
                 if let Some(ack) = &pending.ack_name {
                     pending.store.remove_open_ack(ack);
@@ -646,10 +680,11 @@ impl crate::PdfCraftApp {
                 continue;
             }
             if let Some(handoff) = &pending.handoff_name {
-                let still_current = self
-                    .session
-                    .get(pending.doc_id)
-                    .is_some_and(|d| d.edit_generation() == pending.expected_generation && (d.dirty || d.path.is_none()));
+                let still_current = pending.detached_by_close_all
+                    || self
+                        .session
+                        .get(pending.doc_id)
+                        .is_some_and(|d| d.edit_generation() == pending.expected_generation && (d.dirty || d.path.is_none()));
                 if !still_current {
                     if let Some(ack) = &pending.ack_name {
                         pending.store.cancel_open_ack(ack);
@@ -804,6 +839,7 @@ impl crate::PdfCraftApp {
                     started: std::time::Instant::now(),
                     timeout: pending_window_move_timeout(doc.bytes.len()),
                     confirmed: None,
+                    detached_by_close_all: false,
                 });
                 if let Some(ctx) = &self.ctx {
                     ctx.request_repaint_after(PENDING_WINDOW_MOVE_POLL);
@@ -2671,6 +2707,38 @@ mod ui_tests {
         assert!(child.session.get(child_id).unwrap().dirty, "child keeps the moved unsaved edits");
         assert_eq!(child.session.get(child_id).unwrap().info.pages[0].rotation, 90);
         assert!(!store.has_handoff(&handoff), "child cleans up handoff bundle after opening");
+
+        // Close All + Don't save while move is pending, followed by child failure: parent stays
+        // open, orphans the bundle, and offers Recovery immediately without needing a restart.
+        let close_all_store = crate::RecoveryStore::new(dir.join("recovery-close-all"));
+        let ca_launched = std::sync::Arc::new(std::sync::Mutex::new(Vec::<crate::new_window::NewWindowRequest>::new()));
+        let ca_sink = ca_launched.clone();
+        let mut ca_app = PdfCraftApp::new();
+        ca_app.enable_recovery(close_all_store.clone());
+        ca_app.new_window_launcher = Some(std::sync::Arc::new(move |req| {
+            ca_sink.lock().unwrap().push(req.clone());
+            Ok(())
+        }));
+        ca_app.open_bytes("a.pdf", Some(dir.join("a.pdf").to_string_lossy().into_owned()), pdf.to_vec()).unwrap();
+        ca_app.open_bytes("b.pdf", Some(dir.join("b.pdf").to_string_lossy().into_owned()), pdf.to_vec()).unwrap();
+        let b_id = ca_app.views[1].id;
+        ca_app.session.apply(b_id, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 180 }).unwrap();
+        assert!(ca_app.open_tab_in_new_window(1, None));
+        let ca_req = ca_launched.lock().unwrap().pop().expect("child launched");
+        let ca_handoff = ca_req.handoff.expect("handoff bundle");
+        let ca_ack = ca_req.open_ack.expect("open ack");
+
+        ca_app.close_all();
+        ca_app.resolve_close(&ctx, Some(false));
+        assert!(ca_app.views.is_empty(), "Close All closed all tabs");
+        assert!(close_all_store.has_handoff(&ca_handoff), "Close All preserves launched handoff");
+
+        // Simulate child failing to open: parent detects Failed, orphans bundle, and opens Recovery.
+        close_all_store.write_open_ack(&ca_ack, false);
+        ca_app.poll_pending_window_moves(&ctx);
+        assert_eq!(ca_app.dialog, Some(crate::Dialog::Recovery), "failed child after Close All surfaces Recovery immediately");
+        assert_eq!(ca_app.recoverable.len(), 1);
+        assert_eq!(ca_app.recoverable[0].name, "b.pdf");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

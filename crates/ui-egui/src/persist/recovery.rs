@@ -82,9 +82,11 @@ pub struct RecoveryStore {
     /// Exclusive lock on `.recovery-prompt.lock` held while this instance is displaying or
     /// completing `Dialog::Recovery`. Released on prompt completion and on [`Self::release`].
     prompt_lock: Arc<Mutex<Option<PromptLock>>>,
-    /// Whether this store has already checked/tightened its folder ACL on Windows.
+    /// Completed once this store has tightened its portable folder ACL on Windows.
+    /// `OnceLock` serializes concurrent writers so none can write confidential bytes before
+    /// the first writer finishes restricting the directory.
     #[cfg(windows)]
-    acl_checked: Arc<std::sync::atomic::AtomicBool>,
+    acl_checked: Arc<OnceLock<()>>,
 }
 
 /// An open, exclusively locked `instance-<pid>-<n>.lock` in the folder, released and removed
@@ -194,19 +196,16 @@ impl RecoveryStore {
             lock: Arc::default(),
             prompt_lock: Arc::default(),
             #[cfg(windows)]
-            acl_checked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            acl_checked: Arc::new(OnceLock::new()),
         }
     }
 
     /// Create the folder if it is missing. On Unix only the owner may open it (mode 0700). On
-    /// Windows, installed copies already live under the user's private `%LOCALAPPDATA%` profile
-    /// (preserving SYSTEM + Administrators backup/helpdesk access and avoiding spawning `whoami`
-    /// / `powershell` child processes on the UI thread at every window start); in portable mode
-    /// (`mPDFData\Recovery`), newly created folders are tightened asynchronously on a background
-    /// thread so other accounts cannot read snapshots in a shared folder without delaying startup.
+    /// Windows, startup only creates the folder without spawning child processes on the UI thread;
+    /// portable folders are tightened synchronously right before writing confidential recovery
+    /// payloads via [`Self::create_dir_for_secret_write`], while installed copies already live
+    /// inside the user's private `%LOCALAPPDATA%` profile.
     fn create_dir(&self) -> std::io::Result<()> {
-        #[cfg(windows)]
-        let existed = self.dir.is_dir();
         std::fs::create_dir_all(&self.dir)?;
         #[cfg(unix)]
         {
@@ -217,18 +216,27 @@ impl RecoveryStore {
                 WARNED.call_once(|| log::warn!("recovery folder {} can't be made owner-only: {e}", self.dir.display()));
             }
         }
+        Ok(())
+    }
+
+    /// Ensure the recovery folder exists and—on Windows in portable mode (`mPDFData\Recovery`)—
+    /// tighten both new and pre-existing folders to owner + SYSTEM synchronously BEFORE writing
+    /// confidential PDF bytes or document paths (runs once per store, on background writer threads
+    /// for autosaves/handoffs, so installed starts spawn zero child processes and portable writes
+    /// have no race window).
+    fn create_dir_for_secret_write(&self) -> std::io::Result<()> {
+        self.create_dir()?;
         #[cfg(windows)]
         {
             let portable_recovery = crate::portable::data_dir().is_some_and(|p| self.dir.starts_with(p));
-            if portable_recovery && !existed && !self.acl_checked.swap(true, Ordering::AcqRel) {
-                let dir = self.dir.clone();
-                let _ = std::thread::Builder::new().name("recovery-acl".into()).spawn(move || {
+            if portable_recovery {
+                self.acl_checked.get_or_init(|| {
                     let restricted = cached_user_sid()
                         .ok_or_else(|| std::io::Error::other("current user SID is unavailable"))
-                        .and_then(|me| pdfcraft_platform::owner_only::restrict_dir_to_owner(&dir, me));
+                        .and_then(|me| pdfcraft_platform::owner_only::restrict_dir_to_owner(&self.dir, me));
                     if let Err(e) = restricted {
                         static WARNED: std::sync::Once = std::sync::Once::new();
-                        WARNED.call_once(|| log::warn!("recovery folder {} can't be made owner-only: {e}", dir.display()));
+                        WARNED.call_once(|| log::warn!("recovery folder {} can't be made owner-only: {e}", self.dir.display()));
                     }
                 });
             }
@@ -452,7 +460,7 @@ impl RecoveryStore {
     /// Write (or replace) an entry. The PDF is written before its metadata, both atomically, so
     /// a listed entry always has complete bytes.
     pub fn write(&self, meta: &RecoveryMeta, bytes: &[u8]) -> std::io::Result<()> {
-        self.create_dir()?;
+        self.create_dir_for_secret_write()?;
         crate::editing::write_atomically(&self.dir.join(format!("{}.pdf", meta.key)).to_string_lossy(), bytes)?;
         let json = serde_json::to_vec_pretty(meta).map_err(std::io::Error::other)?;
         crate::editing::write_atomically(&self.dir.join(format!("{}.json", meta.key)).to_string_lossy(), &json)
@@ -739,7 +747,7 @@ impl RecoveryStore {
         if paths.is_empty() {
             return Ok(None);
         }
-        self.create_dir()?;
+        self.create_dir_for_secret_write()?;
         let id = format!("{}-{}-{}", now_secs(), std::process::id(), CLAIMS.fetch_add(1, Ordering::Relaxed));
         let name = format!("{RESTART_FILES_START}{id}{RESTART_FILES_END}");
         let json = serde_json::to_vec(paths).map_err(std::io::Error::other)?;
@@ -1011,7 +1019,7 @@ impl RecoveryStore {
         if bytes.len() as u64 > max_bytes {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "handoff document is too large"));
         }
-        self.create_dir()?;
+        self.create_dir_for_secret_write()?;
         let mut stamped = meta.clone();
         if stamped.instance.is_none() {
             stamped.instance = self.instance();
@@ -1103,6 +1111,38 @@ impl RecoveryStore {
             let path = self.dir.join(format!("{name}{end}"));
             if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
                 let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
+    /// Clear the owner `instance` from an unconsumed handoff's `.meta` sidecar so [`Self::list`]
+    /// surfaces it for recovery immediately while this window stays open (e.g. after Close All
+    /// closed the source tab and the child process subsequently failed).
+    pub fn orphan_handoff(&self, name: &str) {
+        use std::io::Read;
+        if !Self::is_handoff_name(name) {
+            return;
+        }
+        let meta_path = self.dir.join(format!("{name}{HANDOFF_META_END}"));
+        let bin_path = self.dir.join(format!("{name}{HANDOFF_BIN_END}"));
+        if !std::fs::symlink_metadata(&bin_path).is_ok_and(|m| m.is_file()) {
+            return;
+        }
+        let Ok(meta_stat) = std::fs::symlink_metadata(&meta_path) else { return };
+        if !meta_stat.is_file() || meta_stat.len() > MAX_META_BYTES {
+            return;
+        }
+        let mut bytes = Vec::new();
+        if File::open(&meta_path).and_then(|f| f.take(MAX_META_BYTES.saturating_add(1)).read_to_end(&mut bytes)).is_err()
+            || bytes.len() as u64 > MAX_META_BYTES
+        {
+            return;
+        }
+        let Ok(mut meta) = serde_json::from_slice::<HandoffMeta>(&bytes) else { return };
+        if meta.instance.is_some() {
+            meta.instance = None;
+            if let Ok(json) = serde_json::to_vec_pretty(&meta) {
+                let _ = crate::editing::write_atomically(&meta_path.to_string_lossy(), &json);
             }
         }
     }
