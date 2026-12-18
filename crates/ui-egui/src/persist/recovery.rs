@@ -219,28 +219,33 @@ impl RecoveryStore {
         Ok(())
     }
 
+    /// On Windows in portable mode (`mPDFData\Recovery`), tighten both new and pre-existing
+    /// folders to owner + SYSTEM once per store. `OnceLock` serializes concurrent callers so
+    /// a background startup pass and the first autosave/handoff write never race.
+    #[cfg(windows)]
+    fn ensure_portable_acl(&self) {
+        let portable_recovery = crate::portable::data_dir().is_some_and(|p| self.dir.starts_with(p));
+        if portable_recovery {
+            self.acl_checked.get_or_init(|| {
+                let restricted = cached_user_sid()
+                    .ok_or_else(|| std::io::Error::other("current user SID is unavailable"))
+                    .and_then(|me| pdfcraft_platform::owner_only::restrict_dir_to_owner(&self.dir, me));
+                if let Err(e) = restricted {
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| log::warn!("recovery folder {} can't be made owner-only: {e}", self.dir.display()));
+                }
+            });
+        }
+    }
+
     /// Ensure the recovery folder exists and—on Windows in portable mode (`mPDFData\Recovery`)—
     /// tighten both new and pre-existing folders to owner + SYSTEM synchronously BEFORE writing
-    /// confidential PDF bytes or document paths (runs once per store, on background writer threads
-    /// for autosaves/handoffs, so installed starts spawn zero child processes and portable writes
-    /// have no race window).
+    /// confidential PDF bytes or document paths (installed `%LOCALAPPDATA%\mPDF\Recovery` relies
+    /// on Windows' per-user profile ACL and spawns zero child processes).
     fn create_dir_for_secret_write(&self) -> std::io::Result<()> {
         self.create_dir()?;
         #[cfg(windows)]
-        {
-            let portable_recovery = crate::portable::data_dir().is_some_and(|p| self.dir.starts_with(p));
-            if portable_recovery {
-                self.acl_checked.get_or_init(|| {
-                    let restricted = cached_user_sid()
-                        .ok_or_else(|| std::io::Error::other("current user SID is unavailable"))
-                        .and_then(|me| pdfcraft_platform::owner_only::restrict_dir_to_owner(&self.dir, me));
-                    if let Err(e) = restricted {
-                        static WARNED: std::sync::Once = std::sync::Once::new();
-                        WARNED.call_once(|| log::warn!("recovery folder {} can't be made owner-only: {e}", self.dir.display()));
-                    }
-                });
-            }
-        }
+        self.ensure_portable_acl();
         Ok(())
     }
 
@@ -252,6 +257,13 @@ impl RecoveryStore {
             if let Err(e) = self.create_dir() {
                 log::warn!("recovery folder {} can't be made: {e}", self.dir.display());
                 return None;
+            }
+            #[cfg(windows)]
+            if crate::portable::data_dir().is_some_and(|p| self.dir.starts_with(p)) && self.acl_checked.get().is_none() {
+                let store = self.clone();
+                let _ = std::thread::Builder::new().name("recovery-acl".into()).spawn(move || {
+                    store.ensure_portable_acl();
+                });
             }
             let now_ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
             let mut last_err = None;
