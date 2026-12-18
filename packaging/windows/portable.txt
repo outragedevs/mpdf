@@ -56,12 +56,19 @@ for images and text files) without changing your default PDF app, run PowerShell
     powershell -ExecutionPolicy Bypass -File .\register-context-menu.ps1
 
   All users on the machine / RDS server (unpack a fresh copy without mPDFData into an
-  administrator-protected folder such as C:\Program Files\Merkel\mPDF, delete portable.txt /
-  mPDF.portable so every user keeps private settings in %APPDATA%\mPDF, then run PowerShell
-  as Administrator):
+  administrator-protected folder distinct from the MSI install path, such as
+  C:\Program Files\Merkel\mPDF-Portable, delete portable.txt / mPDF.portable so every user keeps
+  private settings in %APPDATA%\mPDF, then run PowerShell as Administrator):
     powershell -ExecutionPolicy Bypass -File .\register-context-menu.ps1 -AllUsers
 
-To remove the context-menu entries again:
+To remove the context-menu entries again (also run this before switching from a portable copy to
+the MSI installer so Windows Explorer does not show duplicate menu entries; on multi-user RDS
+hosts, run the command without -AllUsers under each affected user account to clear per-user HKCU
+entries):
 
   powershell -ExecutionPolicy Bypass -File .\unregister-context-menu.ps1
   powershell -ExecutionPolicy Bypass -File .\unregister-context-menu.ps1 -AllUsers
+
+Note for managed / RDS machines: both context-menu scripts require PowerShell FullLanguage mode.
+If WDAC or AppLocker enforces ConstrainedLanguage mode, run them from an approved/signed location
+or use the MSI installer instead.
