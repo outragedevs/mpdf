@@ -53,7 +53,7 @@ Der Portable-Modus (`portable.txt` bzw. `mPDF.portable` neben `mpdf.exe`) speich
 
 Falls ausnahmsweise ein entpacktes ZIP maschinenweit bereitgestellt wird:
 
-1. Eine **frisch entpackte** Kopie (ohne vorhandenen `mPDFData`-Ordner) in einem lokalen, für normale Benutzer schreibgeschützten Programmordner ablegen (z. B. `C:\Program Files\Merkel\mPDF` – kein Download-Ordner, kein Netzlaufwerk).
+1. Eine **frisch entpackte** Kopie (ohne vorhandenen `mPDFData`-Ordner) in einem eigenen lokalen, für normale Benutzer schreibgeschützten Programmordner ablegen (z. B. `C:\Program Files\Merkel\mPDF-Portable` – nicht im späteren MSI-Zielverzeichnis `C:\Program Files\Merkel\mPDF`, kein Download-Ordner, kein Netzlaufwerk).
 2. Die Marker-Dateien `portable.txt` und ggf. `mPDF.portable` löschen, damit jeder Benutzer eigene private Daten in `%APPDATA%\mPDF` und `%LOCALAPPDATA%\mPDF` erhält.
 3. Eventuell vorhandene MSI-Kontextmenü-Einträge von mPDF/PdfCraft zuvor über das MSI entfernen (`register-context-menu.ps1` bricht sonst wegen Konflikt ab).
 4. Das neben `mpdf.exe` liegende Skript `register-context-menu.ps1` als Administrator mit `-AllUsers` gemäß der geltenden PowerShell-Execution-Policy ausführen (siehe [Anleitung im ZIP](../packaging/windows/portable.txt)). **Hinweis zu WDAC / AppLocker:** `register-context-menu.ps1` und `unregister-context-menu.ps1` benötigen PowerShell im Modus **`FullLanguage`**; ist `ConstrainedLanguage` erzwungen, müssen die Skripte aus einem freigegebenen bzw. signierten Pfad laufen – ansonsten direkt das MSI verwenden.
