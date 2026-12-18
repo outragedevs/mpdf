@@ -45,7 +45,7 @@ Die Spalte *Profil* gilt für klassische Windows-Roaming-Profile (bei denen `%LO
 | Programmdateien | `C:\Program Files\Merkel\mPDF\` *(Neuinstallation; bei Updates das bestehende Verzeichnis)* | Maschinenweit |
 | Einstellungen & Zuletzt geöffnet | `%APPDATA%\mPDF\data\` (`app.ron`, `settings.lock`) | Roaming (`%APPDATA%`) |
 | Anwendungs-Logs | `%LOCALAPPDATA%\mPDF\logs\mpdf.log` | **Lokal** (`%LOCALAPPDATA%`) |
-| Absturz-Wiederherstellung | `%LOCALAPPDATA%\mPDF\Recovery\` | **Lokal** (mPDF versucht, die ACL auf Benutzer + SYSTEM zu beschränken; bei Ablehnung erscheint eine Warnung in `mpdf.log` — Rechte ggf. per `icacls` prüfen) |
+| Absturz-Wiederherstellung | `%LOCALAPPDATA%\mPDF\Recovery\` | **Lokal** (nutzt die Standard-Profilrechte von `%LOCALAPPDATA%`: Benutzer, SYSTEM, Administratoren; nur im portablen Modus schränkt mPDF `mPDFData\Recovery\` zusätzlich auf Benutzer + SYSTEM ein) |
 | Neu erzeugte lokale PFX-IDs | `%LOCALAPPDATA%\mPDF\Digital IDs\` | **Lokal** |
 | Einzelinstanz-Sperre / IPC | `%LOCALAPPDATA%\mPDF\` | **Lokal** |
 

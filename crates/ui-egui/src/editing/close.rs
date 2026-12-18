@@ -35,7 +35,7 @@ impl PdfCraftApp {
     pub fn close_all(&mut self) {
         for i in (0..self.views.len()).rev() {
             if !self.has_unsaved_work(i) && self.views.get(i).is_some_and(|v| v.loose_texts().is_empty()) {
-                self.close_tab(i);
+                self.close_tab_keeping_launched_moves(i);
             }
         }
         if self.asks_before_closing_all() {
@@ -174,7 +174,11 @@ impl PdfCraftApp {
             }
             return;
         }
-        self.close_tab(index);
+        if whole {
+            self.close_tab_keeping_launched_moves(index);
+        } else {
+            self.close_tab(index);
+        }
         // A newer prompt wins: the user may have started another close while a save was pending,
         // and seen its question, which keeps counting as seen.
         if whole && self.close_request.is_none() {

@@ -149,13 +149,9 @@ fn fallback_faces_share_the_interface_baseline() {
 }
 
 #[test]
-fn windows_hinting_applies_grid_fitting_to_primary_truetype_faces() {
+fn windows_hinting_changes_only_the_jetbrains_symmetric_rendering_field() {
     let baseline = font_definitions_for_platform(false, FontPolicyPlatform::Other);
     let windows = font_definitions_for_platform(false, FontPolicyPlatform::Windows);
-    let expected_windows = FontTweak {
-        hinting_target: HintingTarget::Smooth(SmoothHinting { light: false, symmetric_rendering: false, preserve_linear_metrics: false }),
-        ..FontTweak::default()
-    };
 
     assert_eq!(baseline.families, windows.families);
     assert_eq!(baseline.font_data.keys().collect::<Vec<_>>(), windows.font_data.keys().collect::<Vec<_>>());
@@ -163,7 +159,18 @@ fn windows_hinting_applies_grid_fitting_to_primary_truetype_faces() {
         let baseline_data = &baseline.font_data[name];
         let windows_data = &windows.font_data[name];
         assert_eq!(baseline_data.tweak, FontTweak::default(), "baseline {name}");
-        assert_eq!(windows_data.tweak, expected_windows, "Windows {name}");
+        if name == "JetBrainsMono" {
+            assert_eq!(
+                windows_data.tweak,
+                FontTweak {
+                    hinting_target: HintingTarget::Smooth(SmoothHinting { symmetric_rendering: false, ..SmoothHinting::default() }),
+                    ..FontTweak::default()
+                },
+                "Windows {name}"
+            );
+        } else {
+            assert_eq!(windows_data.tweak, baseline_data.tweak, "Windows {name}");
+        }
         assert_eq!(primary_font_tweak(FontPolicyPlatform::Other, name), baseline_data.tweak, "non-Windows policy for {family:?}");
     }
     for (name, data) in &baseline.font_data {
@@ -172,8 +179,8 @@ fn windows_hinting_applies_grid_fitting_to_primary_truetype_faces() {
         }
     }
     assert_eq!(
-        font_definitions_for(false).font_data["Inter"].tweak,
-        font_definitions_for_platform(false, current_font_policy_platform()).font_data["Inter"].tweak
+        font_definitions_for(false).font_data["JetBrainsMono"].tweak,
+        font_definitions_for_platform(false, current_font_policy_platform()).font_data["JetBrainsMono"].tweak
     );
 }
 

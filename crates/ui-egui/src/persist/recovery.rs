@@ -82,9 +82,11 @@ pub struct RecoveryStore {
     /// Exclusive lock on `.recovery-prompt.lock` held while this instance is displaying or
     /// completing `Dialog::Recovery`. Released on prompt completion and on [`Self::release`].
     prompt_lock: Arc<Mutex<Option<PromptLock>>>,
-    /// Whether this store has already checked/tightened its folder ACL on Windows.
+    /// Completed once this store has tightened its portable folder ACL on Windows.
+    /// `OnceLock` serializes concurrent writers so none can write confidential bytes before
+    /// the first writer finishes restricting the directory.
     #[cfg(windows)]
-    acl_checked: Arc<std::sync::atomic::AtomicBool>,
+    acl_checked: Arc<OnceLock<()>>,
 }
 
 /// An open, exclusively locked `instance-<pid>-<n>.lock` in the folder, released and removed
@@ -194,15 +196,15 @@ impl RecoveryStore {
             lock: Arc::default(),
             prompt_lock: Arc::default(),
             #[cfg(windows)]
-            acl_checked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            acl_checked: Arc::new(OnceLock::new()),
         }
     }
 
-    /// Create the folder if it is missing. On Unix and Windows only the owner (and SYSTEM on
-    /// Windows) may open it: snapshots are unsaved copies of open documents, and in a shared
-    /// portable folder other accounts on the machine could otherwise read them. A folder an
-    /// earlier version made is tightened too. A volume that can't change modes or ACLs (FAT,
-    /// some network shares) works as before, with one warning in the log.
+    /// Create the folder if it is missing. On Unix only the owner may open it (mode 0700). On
+    /// Windows, startup only creates the folder without spawning child processes on the UI thread;
+    /// portable folders are tightened synchronously right before writing confidential recovery
+    /// payloads via [`Self::create_dir_for_secret_write`], while installed copies already live
+    /// inside the user's private `%LOCALAPPDATA%` profile.
     fn create_dir(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         #[cfg(unix)]
@@ -214,9 +216,17 @@ impl RecoveryStore {
                 WARNED.call_once(|| log::warn!("recovery folder {} can't be made owner-only: {e}", self.dir.display()));
             }
         }
-        #[cfg(windows)]
-        {
-            if !self.acl_checked.swap(true, Ordering::AcqRel) {
+        Ok(())
+    }
+
+    /// On Windows in portable mode (`mPDFData\Recovery`), tighten both new and pre-existing
+    /// folders to owner + SYSTEM once per store. `OnceLock` serializes concurrent callers so
+    /// a background startup pass and the first autosave/handoff write never race.
+    #[cfg(windows)]
+    fn ensure_portable_acl(&self) {
+        let portable_recovery = crate::portable::data_dir().is_some_and(|p| self.dir.starts_with(p));
+        if portable_recovery {
+            self.acl_checked.get_or_init(|| {
                 let restricted = cached_user_sid()
                     .ok_or_else(|| std::io::Error::other("current user SID is unavailable"))
                     .and_then(|me| pdfcraft_platform::owner_only::restrict_dir_to_owner(&self.dir, me));
@@ -224,8 +234,18 @@ impl RecoveryStore {
                     static WARNED: std::sync::Once = std::sync::Once::new();
                     WARNED.call_once(|| log::warn!("recovery folder {} can't be made owner-only: {e}", self.dir.display()));
                 }
-            }
+            });
         }
+    }
+
+    /// Ensure the recovery folder exists and—on Windows in portable mode (`mPDFData\Recovery`)—
+    /// tighten both new and pre-existing folders to owner + SYSTEM synchronously BEFORE writing
+    /// confidential PDF bytes or document paths (installed `%LOCALAPPDATA%\mPDF\Recovery` relies
+    /// on Windows' per-user profile ACL and spawns zero child processes).
+    fn create_dir_for_secret_write(&self) -> std::io::Result<()> {
+        self.create_dir()?;
+        #[cfg(windows)]
+        self.ensure_portable_acl();
         Ok(())
     }
 
@@ -237,6 +257,13 @@ impl RecoveryStore {
             if let Err(e) = self.create_dir() {
                 log::warn!("recovery folder {} can't be made: {e}", self.dir.display());
                 return None;
+            }
+            #[cfg(windows)]
+            if crate::portable::data_dir().is_some_and(|p| self.dir.starts_with(p)) && self.acl_checked.get().is_none() {
+                let store = self.clone();
+                let _ = std::thread::Builder::new().name("recovery-acl".into()).spawn(move || {
+                    store.ensure_portable_acl();
+                });
             }
             let now_ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
             let mut last_err = None;
@@ -445,7 +472,7 @@ impl RecoveryStore {
     /// Write (or replace) an entry. The PDF is written before its metadata, both atomically, so
     /// a listed entry always has complete bytes.
     pub fn write(&self, meta: &RecoveryMeta, bytes: &[u8]) -> std::io::Result<()> {
-        self.create_dir()?;
+        self.create_dir_for_secret_write()?;
         crate::editing::write_atomically(&self.dir.join(format!("{}.pdf", meta.key)).to_string_lossy(), bytes)?;
         let json = serde_json::to_vec_pretty(meta).map_err(std::io::Error::other)?;
         crate::editing::write_atomically(&self.dir.join(format!("{}.json", meta.key)).to_string_lossy(), &json)
@@ -732,7 +759,7 @@ impl RecoveryStore {
         if paths.is_empty() {
             return Ok(None);
         }
-        self.create_dir()?;
+        self.create_dir_for_secret_write()?;
         let id = format!("{}-{}-{}", now_secs(), std::process::id(), CLAIMS.fetch_add(1, Ordering::Relaxed));
         let name = format!("{RESTART_FILES_START}{id}{RESTART_FILES_END}");
         let json = serde_json::to_vec(paths).map_err(std::io::Error::other)?;
@@ -1004,7 +1031,7 @@ impl RecoveryStore {
         if bytes.len() as u64 > max_bytes {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "handoff document is too large"));
         }
-        self.create_dir()?;
+        self.create_dir_for_secret_write()?;
         let mut stamped = meta.clone();
         if stamped.instance.is_none() {
             stamped.instance = self.instance();
@@ -1098,6 +1125,54 @@ impl RecoveryStore {
                 let _ = std::fs::remove_file(&path);
             }
         }
+    }
+
+    /// Clear the owner `instance` from an unconsumed handoff's `.meta` sidecar so [`Self::list`]
+    /// surfaces it for recovery immediately while this window stays open (e.g. after Close All
+    /// closed the source tab and the child process subsequently failed).
+    ///
+    /// Returns `Ok(true)` when the bundle is now orphaned (or already was), `Ok(false)` when the
+    /// bundle no longer exists (e.g. consumed by the child), and `Err` on a transient I/O error
+    /// (such as a full disk or file lock) so the caller can retain the entry and retry later.
+    pub fn orphan_handoff(&self, name: &str) -> std::io::Result<bool> {
+        use std::io::Read;
+        if !Self::is_handoff_name(name) {
+            return Ok(false);
+        }
+        let meta_path = self.dir.join(format!("{name}{HANDOFF_META_END}"));
+        let bin_path = self.dir.join(format!("{name}{HANDOFF_BIN_END}"));
+        match std::fs::symlink_metadata(&bin_path) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        }
+        let meta_stat = match std::fs::symlink_metadata(&meta_path) {
+            Ok(m) if m.is_file() && m.len() <= MAX_META_BYTES => m,
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let _ = meta_stat;
+        let mut bytes = Vec::new();
+        let file = match File::open(&meta_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        file.take(MAX_META_BYTES.saturating_add(1)).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_META_BYTES {
+            return Ok(false);
+        }
+        let Ok(mut meta) = serde_json::from_slice::<HandoffMeta>(&bytes) else {
+            return Ok(false);
+        };
+        if meta.instance.is_some() {
+            meta.instance = None;
+            let json = serde_json::to_vec_pretty(&meta).map_err(std::io::Error::other)?;
+            crate::editing::write_atomically(&meta_path.to_string_lossy(), &json)?;
+        }
+        Ok(true)
     }
 }
 
@@ -1582,6 +1657,19 @@ fn autosave_worker(shared: Arc<WriterShared>) {
     }
 }
 
+/// Backoff schedule for retrying a deferred recovery scan while another window holds
+/// `.recovery-prompt.lock`, avoiding continuous 1 Hz wake-ups on idle RDS windows.
+fn recovery_scan_retry_delay(step: u8) -> std::time::Duration {
+    let secs = match step {
+        0 => 1,
+        1 => 2,
+        2 => 5,
+        3 => 15,
+        _ => 30,
+    };
+    std::time::Duration::from_secs(secs)
+}
+
 impl PdfCraftApp {
     /// Turn on autosave into `store`, and look for documents a previous session left behind.
     pub fn enable_recovery(&mut self, store: RecoveryStore) {
@@ -1600,6 +1688,7 @@ impl PdfCraftApp {
         }
         self.recovery_scan_pending = false;
         self.last_recovery_scan_poll = None;
+        self.recovery_scan_backoff_step = 0;
         store.claim();
         if offer_existing {
             if store.try_claim_prompt_lock() {
@@ -1644,15 +1733,16 @@ impl PdfCraftApp {
             && !self.has_blocking_prompt()
             && let Some(store) = self.recovery.clone()
         {
-            const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+            let retry_interval = recovery_scan_retry_delay(self.recovery_scan_backoff_step);
             let now = std::time::Instant::now();
             let due = self.run_inline
                 || self.ctx.is_none()
-                || self.last_recovery_scan_poll.is_none_or(|t| now.saturating_duration_since(t) >= RETRY_INTERVAL);
+                || self.last_recovery_scan_poll.is_none_or(|t| now.saturating_duration_since(t) >= retry_interval);
             if due {
                 self.last_recovery_scan_poll = Some(now);
                 if store.try_claim_prompt_lock() {
                     self.recovery_scan_pending = false;
+                    self.recovery_scan_backoff_step = 0;
                     let own_keys: std::collections::HashSet<&str> =
                         self.recovery_keys.values().chain(self.orphaned_handoff_keys.values()).map(String::as_str).collect();
                     let own_inst = store.instance();
@@ -1666,13 +1756,16 @@ impl PdfCraftApp {
                         return;
                     }
                     store.release_prompt_lock();
-                } else if let Some(ctx) = self.ctx.as_ref() {
-                    ctx.request_repaint_after(RETRY_INTERVAL);
+                } else {
+                    self.recovery_scan_backoff_step = self.recovery_scan_backoff_step.saturating_add(1);
+                    if let Some(ctx) = self.ctx.as_ref() {
+                        ctx.request_repaint_after(recovery_scan_retry_delay(self.recovery_scan_backoff_step));
+                    }
                 }
             } else if let Some(ctx) = self.ctx.as_ref()
                 && let Some(last) = self.last_recovery_scan_poll
             {
-                ctx.request_repaint_after(RETRY_INTERVAL.saturating_sub(now.saturating_duration_since(last)));
+                ctx.request_repaint_after(retry_interval.saturating_sub(now.saturating_duration_since(last)));
             }
         }
         if let Some(store) = &self.recovery
@@ -3278,5 +3371,15 @@ mod async_autosave_tests {
         assert_eq!(win_c.dialog, Some(crate::Dialog::Recovery));
         assert_eq!(win_c.recoverable.len(), 1);
         assert_eq!(win_c.recoverable[0].name, "second.pdf");
+    }
+
+    #[test]
+    fn recovery_scan_retry_delay_backs_off_to_30_seconds() {
+        assert_eq!(recovery_scan_retry_delay(0), std::time::Duration::from_secs(1));
+        assert_eq!(recovery_scan_retry_delay(1), std::time::Duration::from_secs(2));
+        assert_eq!(recovery_scan_retry_delay(2), std::time::Duration::from_secs(5));
+        assert_eq!(recovery_scan_retry_delay(3), std::time::Duration::from_secs(15));
+        assert_eq!(recovery_scan_retry_delay(4), std::time::Duration::from_secs(30));
+        assert_eq!(recovery_scan_retry_delay(u8::MAX), std::time::Duration::from_secs(30));
     }
 }

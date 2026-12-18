@@ -859,11 +859,12 @@ fn collect_page_annots(cos: &Document, max_pages: usize, is_cancelled: &(dyn Fn(
     Ok(out)
 }
 
-/// When `hide_comments` is active in the view, keep Fill & Sign marks (`FreeTextTypeWriter`,
-/// `PCFillSign`, checkmarks, signatures) in the fixed PDF while omitting every other annotation
-/// that the renderer itself hides under `hide_comments: true` (matching `hayro-interpret`: only
-/// `/Widget` and `/Link` stay visible, plus our Fill & Sign exception). Also remaps `layers`
-/// overrides if rewriting a repaired PDF renumbers OCG objects.
+/// When `hide_comments` is active in the view, keep only mPDF's explicitly marked Fill & Sign
+/// items (`/PCFillSign true` and mPDF's `PC*` stamps) in the fixed PDF while omitting every other
+/// annotation that the renderer itself hides under `hide_comments: true` (matching `hayro-interpret`:
+/// only `/Widget` and `/Link` stay visible, plus our marked Fill & Sign exception — never foreign
+/// `/IT /FreeTextTypeWriter` notes or foreign `Ink` comments). Also remaps `layers` overrides if
+/// rewriting a repaired PDF renumbers OCG objects.
 ///
 /// Returns `Ok(None)` when the document has no visible Fill & Sign marks (so the caller can render
 /// with `hide_comments: true` untouched). Returns `Err` if Fill & Sign marks are present but not
@@ -932,7 +933,7 @@ fn keep_fill_sign_when_hiding_comments(
                     removed_any = true;
                     continue;
                 };
-                if pdfcraft_annot::is_fill_sign(&cos, d) {
+                if pdfcraft_annot::is_marked_fill_sign(&cos, d) {
                     // Match `hayro-syntax`'s `/F` parsing: real truncated to i64, out-of-range
                     // (including negative) values treated as 0 flags.
                     let raw_flags = match d.get(b"F").map(|f| cos.resolve(f)).as_deref() {
@@ -1646,6 +1647,51 @@ mod tests {
         let right = px((img.width * 3) / 4, img.height / 2);
         assert!(left[0] > 230 && left[1] > 230 && left[2] > 230, "hidden regular comment must stay omitted, got {left:?}");
         assert!(right[2] > 200 && right[0] < 60 && right[1] < 60, "Fill & Sign mark must remain visible in fixed PDF, got {right:?}");
+    }
+
+    #[test]
+    fn build_fixed_pdf_hides_foreign_typewriter_and_ink_signature_when_comments_hidden() {
+        let red_ap = b"1 0 0 rg 0 0 50 50 re f";
+        let green_ap = b"0 1 0 rg 0 0 50 50 re f";
+        let blue_ap = b"0 0 1 rg 0 0 50 50 re f";
+        let ap_stream = |body: &[u8]| {
+            [format!("<< /Type /XObject /Subtype /Form /BBox [0 0 50 50] /Length {} >>\nstream\n", body.len()).as_bytes(), body, b"\nendstream"]
+                .concat()
+        };
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 240 200] /Annots [4 0 R 6 0 R 8 0 R] >>".to_vec(),
+            // Foreign typewriter comment (no `/PCFillSign true`) on left (red) — must be hidden.
+            b"<< /Type /Annot /Subtype /FreeText /IT /FreeTextTypeWriter /Rect [10 75 60 125] /F 4 /AP << /N 5 0 R >> >>".to_vec(),
+            ap_stream(red_ap),
+            // Foreign Ink with `/Subj (Signature)` (no `/PCFillSign true`) in middle (green) — must be hidden.
+            b"<< /Type /Annot /Subtype /Ink /Subj (Signature) /Rect [95 75 145 125] /F 4 /AP << /N 7 0 R >> >>".to_vec(),
+            ap_stream(green_ap),
+            // mPDF Fill & Sign mark (`/PCFillSign true`) on right (blue) — must stay visible.
+            b"<< /Type /Annot /Subtype /FreeText /IT /FreeTextTypeWriter /PCFillSign true /Rect [180 75 230 125] /F 4 /AP << /N 9 0 R >> >>".to_vec(),
+            ap_stream(blue_ap),
+        ];
+        let pdf = build_raw_pdf(&objects, "1.4");
+        let mut s = Session::new();
+        let id = s.open("privacy.pdf", None, Arc::new(pdf), None).unwrap();
+
+        let mut hidden_src = s.get(id).unwrap().export_source();
+        hidden_src.config.hide_comments = true;
+        let res = build_fixed_pdf(hidden_src, &FixedPdfOptions { dpi: 100.0, ..Default::default() }, None, |_, _| {}).unwrap();
+
+        let mut r = PageRenderer::new(Arc::new(res.bytes), Default::default());
+        let img = r.render(RenderRequest { page: 0, scale: 1.0, ..Default::default() });
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let idx = (y * img.width + x) as usize * 4;
+            [img.rgba[idx], img.rgba[idx + 1], img.rgba[idx + 2], img.rgba[idx + 3]]
+        };
+        let left = px(35, img.height / 2);
+        let mid = px(120, img.height / 2);
+        let right = px(205, img.height / 2);
+        assert!(left[0] > 230 && left[1] > 230 && left[2] > 230, "foreign typewriter note must stay hidden, got {left:?}");
+        assert!(mid[0] > 230 && mid[1] > 230 && mid[2] > 230, "foreign ink signature comment must stay hidden, got {mid:?}");
+        assert!(right[2] > 200 && right[0] < 60 && right[1] < 60, "mPDF Fill & Sign mark must remain visible, got {right:?}");
     }
 
     #[test]

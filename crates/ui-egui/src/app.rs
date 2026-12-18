@@ -313,6 +313,7 @@ impl PdfCraftApp {
             recovery: None,
             recovery_scan_pending: false,
             last_recovery_scan_poll: None,
+            recovery_scan_backoff_step: 0,
             pending_handoff_cancels: Vec::new(),
             pending_clean_keys: std::collections::HashMap::new(),
             recoverable: Vec::new(),

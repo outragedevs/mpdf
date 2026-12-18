@@ -185,19 +185,15 @@ pub(crate) fn annot_dict(doc: &Document, r: ObjRef) -> Dict {
     doc.get(r).as_dict().cloned().unwrap_or_default()
 }
 
-/// A Fill & Sign item: typed text, a check/cross/dot/line, or a typed, drawn or image signature.
-///
-/// New items carry `/PCFillSign`. Older files are recognised from the dictionaries PdfCraft
-/// already writes (`/IT /FreeTextTypeWriter`, stamp `/Name`, drawn ink whose subject is
-/// "Signature").
-pub fn is_fill_sign(doc: &Document, d: &Dict) -> bool {
+/// A Fill & Sign item explicitly marked by mPDF/PdfCraft (`/PCFillSign true`, or mPDF's named
+/// Fill & Sign stamps). Unlike [`is_fill_sign`], this excludes foreign `/IT /FreeTextTypeWriter`
+/// notes and foreign `Ink` annotations whose subject happens to be `"Signature"`, so exporting
+/// with hidden comments never leaks third-party typewriter notes or ink comments.
+pub fn is_marked_fill_sign(doc: &Document, d: &Dict) -> bool {
     if matches!(d.get(b"PCFillSign").map(|o| doc.resolve(o)).as_deref(), Some(Object::Bool(true))) {
         return true;
     }
     let name_is = |key: &[u8], expected: &[u8]| d.get(key).is_some_and(|o| doc.resolve(o).as_name() == Some(expected));
-    if name_is(b"Subtype", b"FreeText") && name_is(b"IT", b"FreeTextTypeWriter") {
-        return true;
-    }
     if name_is(b"Subtype", b"Stamp") {
         let stamp_name = d.get(b"Name").map(|o| doc.resolve(o));
         let stamp_name = stamp_name.as_deref().and_then(Object::as_name);
@@ -209,6 +205,22 @@ pub fn is_fill_sign(doc: &Document, d: &Dict) -> bool {
         {
             return true;
         }
+    }
+    false
+}
+
+/// A Fill & Sign item: typed text, a check/cross/dot/line, or a typed, drawn or image signature.
+///
+/// New items carry `/PCFillSign`. Older files are recognised from the dictionaries PdfCraft
+/// already writes (`/IT /FreeTextTypeWriter`, stamp `/Name`, drawn ink whose subject is
+/// "Signature").
+pub fn is_fill_sign(doc: &Document, d: &Dict) -> bool {
+    if is_marked_fill_sign(doc, d) {
+        return true;
+    }
+    let name_is = |key: &[u8], expected: &[u8]| d.get(key).is_some_and(|o| doc.resolve(o).as_name() == Some(expected));
+    if name_is(b"Subtype", b"FreeText") && name_is(b"IT", b"FreeTextTypeWriter") {
+        return true;
     }
     name_is(b"Subtype", b"Ink") && text_value(doc, d, b"Subj").as_deref() == Some("Signature")
 }

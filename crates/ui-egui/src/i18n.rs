@@ -1323,19 +1323,19 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Could not finish moving this document to a new window. Please try again from the original window.",
         "Das Verschieben dieses Dokuments in ein neues Fenster konnte nicht abgeschlossen werden. Bitte versuche es im ursprünglichen Fenster erneut.",
     ),
-    ("Could not encode the page image: {e}", "Seitenbild konnte nicht kodiert werden: {e}"),
-    ("Could not write the non-editable PDF: {e}", "Nicht bearbeitbares PDF konnte nicht geschrieben werden: {e}"),
+    ("Could not encode the page image: {e}", "Das Seitenbild konnte nicht erstellt werden: {e}"),
+    ("Could not write the non-editable PDF: {e}", "Das nicht bearbeitbare PDF konnte nicht gespeichert werden: {e}"),
     (
-        "Automatically straightens slightly tilted scanned pages (±8°) in place. Pages with an OCR text layer, annotations or links are skipped automatically.",
-        "Richtet leicht schiefe gescannte Seiten (±8°) direkt aus. Seiten mit OCR-Textebene, Kommentaren oder Links werden automatisch übersprungen.",
+        "Automatically straightens slightly tilted scanned pages (±8°) in place. Pages with recognized text (OCR), comments, form fields or links are skipped automatically.",
+        "Richtet leicht schiefe gescannte Seiten (±8°) direkt aus. Seiten mit erkanntem Text (OCR), Kommentaren, Formularfeldern oder Links werden automatisch übersprungen.",
     ),
     (
-        "Note: straightening skips pages that already have an OCR text layer, annotations or links.",
-        "Hinweis: Beim Begradigen werden Seiten mit OCR-Textebene, Kommentaren oder Links übersprungen.",
+        "Note: straightening skips pages that already have recognized text (OCR), comments, form fields or links.",
+        "Hinweis: Beim Begradigen werden Seiten mit erkanntem Text (OCR), Kommentaren, Formularfeldern oder Links übersprungen.",
     ),
     (
-        "CCITT Fax, JBIG2 and JPEG 2000 scans are skipped automatically. Modified JPEG scans are re-encoded at quality 90.",
-        "CCITT-Fax-, JBIG2- und JPEG-2000-Scans werden automatisch übersprungen. Geänderte JPEG-Scans werden mit Qualität 90 neu gespeichert.",
+        "Scans in some special formats (such as fax scans) are skipped automatically. Modified JPEG scans are re-encoded at slightly reduced quality.",
+        "Scans in einigen Sonderformaten (z. B. Fax-Scans) werden automatisch übersprungen. Bearbeitete JPEG-Scans werden mit leicht verringerter Qualität neu gespeichert.",
     ),
 ];
 

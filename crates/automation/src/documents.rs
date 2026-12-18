@@ -641,6 +641,17 @@ impl Automation {
         Ok(out)
     }
 
+    pub(crate) fn edit_undo_redo(&mut self, a: &Args, redo: bool) -> Result<Value> {
+        let id = self.doc(a)?.id;
+        let label = if redo { self.session.redo(id) } else { self.session.undo(id) }.map_err(failed)?.to_string();
+        let doc = self.doc(a)?;
+        let mut out = json!({ if redo { "redone" } else { "undone" }: label, "document": summary(doc) });
+        if !doc.edit_notices.is_empty() {
+            out["warnings"] = json!(doc.edit_notices.iter().map(ToString::to_string).collect::<Vec<_>>());
+        }
+        Ok(out)
+    }
+
     /// Pages whose own backdrop hides a background (see `pdfcraft_edit::backdrop`).
     pub(crate) fn backdrops(&mut self, a: &Args) -> Result<Value> {
         let n = self.doc(a)?.info.pages.len();

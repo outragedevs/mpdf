@@ -159,6 +159,27 @@ fn log_dir() -> Option<std::path::PathBuf> {
     eframe::storage_dir("mPDF").map(|d| d.join("logs"))
 }
 
+/// Remove stale roaming log files written by earlier builds to `%APPDATA%\mPDF\data\logs` once
+/// installed Windows logs live under `%LOCALAPPDATA%\mPDF\logs`, so roaming RDS profiles do not
+/// carry up to 48 MiB of dead log files forever. Best-effort and never removes anything outside
+/// the three known log filenames.
+#[cfg(windows)]
+fn cleanup_legacy_roaming_logs(active_log_dir: &std::path::Path) {
+    if pdfcraft_ui_egui::portable::data_dir().is_some() {
+        return;
+    }
+    let Some(legacy_dir) = eframe::storage_dir("mPDF").map(|d| d.join("logs")) else {
+        return;
+    };
+    if legacy_dir == active_log_dir || !legacy_dir.is_dir() {
+        return;
+    }
+    for name in ["mpdf.log", "mpdf.1.log", "mpdf.2.log"] {
+        let _ = std::fs::remove_file(legacy_dir.join(name));
+    }
+    let _ = std::fs::remove_dir(&legacy_dir);
+}
+
 /// Some launchers hand the app URIs rather than paths. Decode a local `file://` argument (`file:///path` or `file://localhost/path`) to a plain path here so the rest
 /// of the app, which only ever opens paths, is unaffected. Other schemes (`http://`, `mailto:`…),
 /// URIs naming another host, and plain paths pass through untouched.
@@ -265,6 +286,8 @@ fn main() -> eframe::Result {
     // still record why they exited.
     let logs = log_dir();
     if let (Some(logger), Some(dir)) = (logger, &logs) {
+        #[cfg(windows)]
+        cleanup_legacy_roaming_logs(dir);
         match logger.attach_dir(dir) {
             Ok(path) => {
                 log::info!("{} {}, log file {}", pdfcraft_ui_egui::i18n::product_name(), pdfcraft_engine::build_info::version(), path.display())

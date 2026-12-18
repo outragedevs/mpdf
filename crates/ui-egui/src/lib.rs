@@ -844,6 +844,7 @@ pub struct PdfCraftApp {
     /// snapshots.
     recovery_scan_pending: bool,
     last_recovery_scan_poll: Option<std::time::Instant>,
+    recovery_scan_backoff_step: u8,
     /// Detached one-shot threads cancelling pending `--handoff` acks/bundles when Undo returns a
     /// document to clean (independent of `autosave_writer` so a stalled autosave write cannot
     /// delay handoff cancellation).
