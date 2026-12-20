@@ -91,7 +91,9 @@ fn rasterize_doc_with_limit(
         let page_min = (bilevel_raw / 1032).saturating_add(8);
         let next = min_possible_bytes.checked_add(page_min);
         if next.is_none_or(|n| n > max_stream_bytes) {
-            return Err(EditError::PrintMemoryLimit { limit_mib, page: page + 1, approx_pages: idx });
+            // No pages have been encoded yet, so do not present the theoretical 1032:1
+            // compression ceiling as an actual fitting page count.
+            return Err(EditError::PrintMemoryLimit { limit_mib, page: page + 1, approx_pages: 0 });
         }
         if let Some(n) = next {
             min_possible_bytes = n;

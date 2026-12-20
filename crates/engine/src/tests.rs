@@ -12807,7 +12807,30 @@ fn printing_as_image_sends_pictures_instead_of_pages() {
     // 100 dpi: the picture's pixels match the page size.
     let w = images.iter().map(|d| d.int(b"Width").unwrap_or(0)).max().unwrap();
     assert!((w as f64 - page_size.0 * 100.0 / 72.0).abs() <= 1.0, "{w} px for {} pt", page_size.0);
-    assert!(images.iter().all(|d| d.name(b"ColorSpace") == Some(b"DeviceRGB")), "{images:?}");
+    assert!(images.iter().all(|d| d.name(b"ColorSpace") == Some(b"DeviceGray")), "achromatic pages encode compactly as DeviceGray: {images:?}");
+    // A coloured page keeps DeviceRGB when printing in colour, and switches to DeviceGray when grayscale is requested.
+    let colour_id = s2.open("colour.pdf", None, Arc::new(jpeg_cover_pdf(640)), None).unwrap();
+    let colour_print = s2
+        .print_pdf(
+            colour_id,
+            &print::Settings {
+                pages: vec![0],
+                layout: print::Layout::Size(print::SizeMode::Actual),
+                raster: Some(print::Raster { dpi: 72.0, grayscale: false }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let colour_doc = pdfcraft_cos::Document::open(Arc::new(colour_print)).unwrap();
+    let colour_imgs: Vec<pdfcraft_cos::Dict> = colour_doc
+        .scan_objects()
+        .filter_map(|(_, o)| match &*o {
+            pdfcraft_cos::Object::Stream(st) if st.dict.name(b"Subtype") == Some(b"Image") => Some(st.dict.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(!colour_imgs.is_empty());
+    assert!(colour_imgs.iter().all(|d| d.name(b"ColorSpace") == Some(b"DeviceRGB")), "colour page must stay DeviceRGB: {colour_imgs:?}");
     // Grayscale renders the pictures grey (the printer is not merely asked for monochrome).
     let grey = s.print_pdf(id, &print::Settings { raster: Some(print::Raster { dpi: 72.0, grayscale: true }), ..settings.clone() }).unwrap();
     let mut s3 = Session::new();
