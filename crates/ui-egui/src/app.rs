@@ -1346,10 +1346,21 @@ pub(crate) fn edit_error_text(error: &pdfcraft_engine::EditError) -> String {
         pdfcraft_engine::EditError::NothingToUndo => tl!("nothing to undo").to_owned(),
         pdfcraft_engine::EditError::NothingToRedo => tl!("nothing to redo").to_owned(),
         pdfcraft_engine::EditError::Cancelled => tl!("cancelled").to_owned(),
-        pdfcraft_engine::EditError::PrintMemoryLimit { limit_mib, page } => i18n::fmt(
-            tl!("Print as image exceeded the {limit} MiB memory limit on page {page}. Choose a lower DPI or a smaller page range."),
-            &[("limit", &limit_mib.to_string()), ("page", &page.to_string())],
-        ),
+        pdfcraft_engine::EditError::PrintMemoryLimit { limit_mib, page, approx_pages } => {
+            if *approx_pages > 0 {
+                i18n::fmt(
+                    tl!(
+                        "Print as image exceeded the {limit} MiB memory limit (about {pages} pages fit at this DPI). Choose a lower DPI or a smaller page range."
+                    ),
+                    &[("limit", &limit_mib.to_string()), ("pages", &approx_pages.to_string())],
+                )
+            } else {
+                i18n::fmt(
+                    tl!("Print as image exceeded the {limit} MiB memory limit on page {page}. Choose a lower DPI or a smaller page range."),
+                    &[("limit", &limit_mib.to_string()), ("page", &page.to_string())],
+                )
+            }
+        }
         pdfcraft_engine::EditError::ScanCleanMemoryLimit { limit_mib, page } => i18n::fmt(
             tl!("Enhancing scans exceeded the {limit} MiB memory limit on page {page}. Choose a smaller page range."),
             &[("limit", &limit_mib.to_string()), ("page", &page.to_string())],

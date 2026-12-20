@@ -1306,6 +1306,10 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("couldn't start document handoff worker: {e}", "Hintergrundprozess für die Dokumentübergabe konnte nicht gestartet werden: {e}"),
     ("couldn't find the application executable: {e}", "Programmdatei konnte nicht gefunden werden: {e}"),
     (
+        "Print as image exceeded the {limit} MiB memory limit (about {pages} pages fit at this DPI). Choose a lower DPI or a smaller page range.",
+        "Als Bild drucken überschreitet das Speicherlimit von {limit} MiB (bei dieser Auflösung passen etwa {pages} Seiten). Wähle eine niedrigere Auflösung (DPI) oder einen kleineren Seitenbereich.",
+    ),
+    (
         "Print as image exceeded the {limit} MiB memory limit on page {page}. Choose a lower DPI or a smaller page range.",
         "Als Bild drucken hat das Speicherlimit von {limit} MiB auf Seite {page} überschritten. Wähle eine niedrigere Auflösung (DPI) oder einen kleineren Seitenbereich.",
     ),
