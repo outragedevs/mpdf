@@ -222,6 +222,13 @@ impl RecoveryStore {
     /// Marker file written inside a Windows portable `mPDFData\Recovery` folder once
     /// `restrict_dir_to_owner` has succeeded for the current host, user, and canonical path, so
     /// subsequent portable launches skip spawning `whoami.exe` / `powershell.exe` altogether.
+    ///
+    /// Because the workspace forbids `unsafe` Win32 FFI, verifying an ACL requires spawning system
+    /// tools, which would otherwise re-run on every portable window start. Recording the verified
+    /// host/user/path here strictly improves on creation-only tightening (it also catches a copied
+    /// `mPDFData\Recovery` folder) without spawning helper processes on repeat launches; if another
+    /// local user already has write access to the portable folder beside `mpdf.exe`, they already
+    /// control the executable itself.
     #[cfg(windows)]
     const PORTABLE_ACL_MARKER: &'static str = ".acl-ok";
 
@@ -452,9 +459,35 @@ impl RecoveryStore {
         self.own_lock().map(|l| l.name.clone())
     }
 
-    /// Whether the named instance lock file is currently held by another live process.
-    pub fn is_instance_live(&self, instance: Option<&str>) -> bool {
-        self.instance_lock_is_live(instance, false)
+    /// Whether the named peer instance lock file is positively known to have exited (either
+    /// cleanly unlinked or unlocked on disk). Returns `false` when `instance` is `None`, invalid,
+    /// belongs to this store itself, is still locked, or cannot be checked reliably.
+    pub fn is_instance_definitely_exited(&self, instance: Option<&str>) -> bool {
+        let Some(name) = instance else { return false };
+        if self.own_lock().is_some_and(|l| l.name == name) {
+            return false;
+        }
+        let plain = name.starts_with("instance-")
+            && name.ends_with(".lock")
+            && !name.contains("..")
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
+        if !plain {
+            return false;
+        }
+        let path = self.dir.join(name);
+        match File::options().read(true).write(true).open(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+            Ok(file) => match file.try_lock() {
+                Ok(()) => {
+                    let _ = file.unlock();
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    true
+                }
+                Err(_) => false,
+            },
+        }
     }
 
     /// Whether `meta` was written by another instance that is still running. A lock file that

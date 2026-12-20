@@ -1472,9 +1472,10 @@ impl PdfCraftApp {
         if let Some((store, ack)) = open_ack {
             match store.commit_open_ack_if_pending(&ack, opened_fingerprint.as_deref()) {
                 crate::persist::recovery::OpenAckCommit::Committed => {
-                    // If the parent already exited (e.g. Quit during a move), nobody will poll
-                    // and unlink this ack file; clean it up right away so nothing is left behind.
-                    if !store.is_instance_live(meta.instance.as_deref()) {
+                    // Only unlink the ack file here when the parent instance is positively known
+                    // to have already exited (e.g. Quit during a move); if the parent is alive or
+                    // uncertain, keep the committed ack so the parent observes `Opened`.
+                    if store.is_instance_definitely_exited(meta.instance.as_deref()) {
                         store.remove_open_ack(&ack);
                     }
                 }

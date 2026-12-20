@@ -2745,21 +2745,28 @@ mod ui_tests {
         app.resolve_close(&ctx, Some(false));
         assert!(app.allow_quit, "Quit finishes after resolving the dirty tab");
         eframe::App::on_exit(&mut app, None);
+        drop(app);
+        store.release();
 
         // The launched handoff bundle and pending ack must survive so the child opens the edits!
         assert!(store.has_handoff(&handoff), "Quit + Don't save must preserve launched handoff bundle");
         assert_eq!(store.poll_open_ack(&ack), crate::OpenAckState::Pending, "open ack must remain pending for the child");
 
+        let child_store = crate::RecoveryStore::new(dir.join("recovery"));
         let mut child = PdfCraftApp::new();
-        child.enable_recovery(crate::RecoveryStore::new(dir.join("recovery")));
-        child.set_open_ack(store.clone(), ack.clone());
+        child.enable_recovery(child_store.clone());
+        child.set_open_ack(child_store.clone(), ack.clone());
         child.open_handoff_with_launch_options(&handoff, None, Vec::new()).expect("child opens moved draft");
         assert_eq!(child.views.len(), 1);
         let child_id = child.views[0].id;
         assert!(child.session.get(child_id).unwrap().dirty, "child keeps the moved unsaved edits");
         assert_eq!(child.session.get(child_id).unwrap().info.pages[0].rotation, 90);
-        assert!(!store.has_handoff(&handoff), "child cleans up handoff bundle after opening");
-        assert_eq!(store.poll_open_ack(&ack), crate::OpenAckState::Failed, "child removes leftover open-ack file when the parent already exited");
+        assert!(!child_store.has_handoff(&handoff), "child cleans up handoff bundle after opening");
+        assert_eq!(
+            child_store.poll_open_ack(&ack),
+            crate::OpenAckState::Failed,
+            "child removes leftover open-ack file when the parent already exited"
+        );
 
         // Cancelled / missing handoff returns CancelledOrMissing and leaves no stale ack file
         // so a dedicated child window exits cleanly instead of opening an empty Home tab (P3).

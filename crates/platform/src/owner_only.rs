@@ -181,29 +181,36 @@ const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Run `command` with piped stdout/stderr and a hard wall-clock `timeout`. On timeout the child
 /// is killed and reaped and [`std::io::ErrorKind::TimedOut`] is returned immediately without
-/// blocking on grandchildren that may have inherited the pipe handles.
+/// blocking on grandchildren that may have inherited the pipe handles. Thread creation failures
+/// are propagated as `io::Error` rather than panicking.
 #[cfg(windows)]
 fn run_with_timeout(command: &mut std::process::Command, timeout: std::time::Duration) -> std::io::Result<std::process::Output> {
     use std::io::Read as _;
     use std::process::Stdio;
+    use std::sync::mpsc;
     const MAX_PIPE_BYTES: u64 = 4 << 20;
     let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let out_pipe = child.stdout.take();
     let err_pipe = child.stderr.take();
-    let out_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(pipe) = out_pipe {
-            let _ = pipe.take(MAX_PIPE_BYTES).read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(pipe) = err_pipe {
-            let _ = pipe.take(MAX_PIPE_BYTES).read_to_end(&mut buf);
-        }
-        buf
-    });
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+    let spawn_reader = |name: &str, pipe: Option<Box<dyn std::io::Read + Send>>, tx: mpsc::Sender<Vec<u8>>| -> std::io::Result<()> {
+        std::thread::Builder::new().name(name.into()).spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(p) = pipe {
+                let _ = p.take(MAX_PIPE_BYTES).read_to_end(&mut buf);
+            }
+            let _ = tx.send(buf);
+        })?;
+        Ok(())
+    };
+    if let Err(e) = spawn_reader("acl-stdout", out_pipe.map(|p| Box::new(p) as Box<dyn std::io::Read + Send>), out_tx)
+        .and_then(|()| spawn_reader("acl-stderr", err_pipe.map(|p| Box::new(p) as Box<dyn std::io::Read + Send>), err_tx))
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         match child.try_wait()? {
@@ -219,8 +226,12 @@ fn run_with_timeout(command: &mut std::process::Command, timeout: std::time::Dur
             }
         }
     };
-    let stdout = out_reader.join().unwrap_or_default();
-    let stderr = err_reader.join().unwrap_or_default();
+    let rem_out = deadline.saturating_duration_since(std::time::Instant::now());
+    let stdout =
+        out_rx.recv_timeout(rem_out).map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "Windows ACL helper stdout timed out"))?;
+    let rem_err = deadline.saturating_duration_since(std::time::Instant::now());
+    let stderr =
+        err_rx.recv_timeout(rem_err).map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "Windows ACL helper stderr timed out"))?;
     Ok(std::process::Output { status, stdout, stderr })
 }
 
