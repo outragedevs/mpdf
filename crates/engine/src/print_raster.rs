@@ -27,9 +27,6 @@ const PRINT_JPEG_QUALITY: u8 = 92;
 /// single image above this threshold (#5131), and keeping each strip at or below it also lets
 /// `spooler_copy`'s tiling pass skip Print as Image output with zero re-decoding or memory copy.
 const MAX_STRIP_PIXELS: u64 = 1 << 22;
-/// Minimum distinct page count at which a fast 3-page probe (start, middle, end) runs before
-/// rendering the full job, so over-budget jobs fail in ~1 second instead of minutes.
-const PROBE_MIN_PAGES: usize = 8;
 
 /// `doc`'s pages `pages` (0-based, each once, in the order given) as an image-only PDF, one
 /// page per entry, the size of the source page as displayed, drawing what `content` prints.
@@ -60,10 +57,9 @@ fn rasterize_doc_with_limit(
     let dpi = raster.dpi.clamp(72.0, 600.0);
     let src = doc.export_source();
 
-    // Validate all requested pages and determine each page's render scale, pixel count, and the
-    // shared output DPI up front.
+    // Validate all requested pages and determine each page's render scale and the shared output
+    // DPI up front.
     let mut scales = Vec::with_capacity(pages.len());
-    let mut page_pixels = Vec::with_capacity(pages.len());
     let mut used: Option<f64> = None;
     for &page in pages {
         let (w, h) = src.sizes.get(page).copied().ok_or_else(|| EditError::Print(format!("page {} does not exist", page + 1)))?;
@@ -72,9 +68,6 @@ fn rasterize_doc_with_limit(
         // Every page of the image document shares one resolution, so its pages keep the
         // source's sizes; the lowest a page needed is used for all.
         used = Some(used.map_or(page_dpi, |u: f64| u.min(page_dpi)));
-        let w_px = (f64::from(w) * f64::from(scale)).round().max(1.0) as u64;
-        let h_px = (f64::from(h) * f64::from(scale)).round().max(1.0) as u64;
-        page_pixels.push(w_px.saturating_mul(h_px).max(1));
         scales.push(scale);
     }
     let final_dpi = used.unwrap_or(dpi);
@@ -85,7 +78,7 @@ fn rasterize_doc_with_limit(
 
     // Up-front lower-bound check before opening the renderer: even a pure 1-bit Flate stream
     // cannot compress past the RFC 1951 ~1032:1 theoretical ceiling plus zlib framing. Reject
-    // obviously impossible jobs immediately before doing any work.
+    // mathematically impossible jobs immediately before doing any work.
     let mut min_possible_bytes: usize = 0;
     for (idx, (&page, &scale)) in pages.iter().zip(&scales).enumerate() {
         let Some(&(w_pt, h_pt)) = src.sizes.get(page) else {
@@ -104,7 +97,6 @@ fn rasterize_doc_with_limit(
             min_possible_bytes = n;
         }
     }
-    let total_pixels: u128 = page_pixels.iter().fold(0u128, |acc, &px| acc.saturating_add(u128::from(px)));
 
     let mut config = src.config.clone();
     // The copy below holds only what prints, so the viewer's own comment hiding plays no part.
@@ -137,56 +129,8 @@ fn rasterize_doc_with_limit(
 
     let mut renderer = PageRenderer::new(std::sync::Arc::new(printed), config);
     renderer.with_cache(|renderer| -> Result<(), EditError> {
-        let mut probe_cache: Vec<(usize, Option<EncodedPrintPage>)> = Vec::new();
-        if pages.len() >= PROBE_MIN_PAGES {
-            let probe_positions = [0usize, pages.len() / 2, pages.len() - 1];
-            let mut probe_bytes: u128 = 0;
-            let mut probe_pixels: u128 = 0;
-            let mut min_density: Option<(u128, u128)> = None;
-            for (seen, &pos) in probe_positions.iter().enumerate() {
-                let page = pages[pos];
-                let scale = scales[pos];
-                let encoded = render_and_encode_page(renderer, page, scale, final_dpi, raster.grayscale)?;
-                let len = u128::try_from(encoded.raw_len()).unwrap_or(u128::MAX);
-                let px = u128::from(page_pixels[pos]);
-                probe_bytes = probe_bytes.saturating_add(len);
-                probe_pixels = probe_pixels.saturating_add(px);
-                if probe_bytes > u128::try_from(max_stream_bytes).unwrap_or(u128::MAX) {
-                    return Err(EditError::PrintMemoryLimit { limit_mib, page: page + 1, approx_pages: seen });
-                }
-                let is_smaller = min_density.is_none_or(|(mb, mp)| len.saturating_mul(mp) < mb.saturating_mul(px));
-                if is_smaller {
-                    min_density = Some((len, px));
-                }
-                probe_cache.push((pos, Some(encoded)));
-            }
-            // Reject early when even the most compressible of the 3 sampled pages (with a 25%
-            // safety margin) still projects above the memory cap. A single heavy colour cover page
-            // in an otherwise black-and-white document therefore never causes a false rejection.
-            if let Some((min_b, min_p)) = min_density
-                && min_p > 0
-                && probe_pixels > 0
-            {
-                let remaining_pixels = total_pixels.saturating_sub(probe_pixels);
-                let projected_remaining_min = remaining_pixels.saturating_mul(min_b) / min_p;
-                let conservative_total = probe_bytes.saturating_add(projected_remaining_min.saturating_mul(3) / 4);
-                let cap_u128 = u128::try_from(max_stream_bytes).unwrap_or(u128::MAX);
-                if conservative_total > cap_u128 {
-                    let approx_pages = estimate_fitting_pages(cap_u128, probe_bytes, probe_pixels, total_pixels, pages.len());
-                    let fail_idx = approx_pages.min(pages.len().saturating_sub(1));
-                    return Err(EditError::PrintMemoryLimit { limit_mib, page: pages[fail_idx] + 1, approx_pages });
-                }
-            }
-        }
-
         for (idx, (&page, &scale)) in pages.iter().zip(&scales).enumerate() {
-            let encoded = if let Some((_, slot)) = probe_cache.iter_mut().find(|(pos, _)| *pos == idx)
-                && let Some(cached) = slot.take()
-            {
-                cached
-            } else {
-                render_and_encode_page(renderer, page, scale, final_dpi, raster.grayscale)?
-            };
+            let encoded = render_and_encode_page(renderer, page, scale, final_dpi, raster.grayscale)?;
             let next = accumulated_bytes.checked_add(encoded.raw_len());
             if next.is_none_or(|n| n > max_stream_bytes) {
                 return Err(EditError::PrintMemoryLimit { limit_mib, page: page + 1, approx_pages: idx });
@@ -208,18 +152,6 @@ fn rasterize_doc_with_limit(
         })
         .map_err(|e| EditError::Print(e.to_string()))?;
     Ok(out_doc)
-}
-
-fn estimate_fitting_pages(cap_bytes: u128, probe_bytes: u128, probe_pixels: u128, total_pixels: u128, page_count: usize) -> usize {
-    if probe_bytes == 0 || probe_pixels == 0 || total_pixels == 0 || page_count == 0 {
-        return 0;
-    }
-    let projected_total = probe_bytes.saturating_mul(total_pixels) / probe_pixels;
-    if projected_total == 0 {
-        return page_count.saturating_sub(1);
-    }
-    let est = cap_bytes.saturating_mul(u128::try_from(page_count).unwrap_or(1)) / projected_total;
-    usize::try_from(est).unwrap_or(page_count).clamp(1, page_count.saturating_sub(1).max(1))
 }
 
 fn render_and_encode_page(
@@ -791,26 +723,29 @@ mod tests {
     }
 
     #[test]
-    fn early_probe_refuses_over_cap_multi_page_job_with_approx_pages() {
+    fn multi_page_memory_limit_reports_exact_fitting_page_count() {
         let mut s = Session::new();
-        // Build a 12-page PDF with distinct non-trivial content so each page takes several KiB.
-        let single = s.create_from_text("p", "Early probe memory budget test page content line 1\nline 2\nline 3").unwrap();
+        let single = s.create_from_text("p", "Memory budget test page content line 1\nline 2\nline 3").unwrap();
         let sources: Vec<(String, Arc<Vec<u8>>)> = (0..12).map(|i| (format!("p{i}.pdf"), single.clone())).collect();
         let multi = s.combine(&sources).unwrap();
         let id = s.open("multi.pdf", None, multi, None).unwrap();
         let doc = s.get(id).unwrap();
         let pages: Vec<usize> = (0..12).collect();
-        // Measure one page at 150 DPI, then set a cap that fits ~4 pages so the 3-page probe
-        // rejects the 12-page job up front and reports an actionable approx_pages count.
+        // Measure one page's encoded stream length, then set a cap that fits 4 pages exactly.
         let one_doc = rasterize_doc_with_limit(doc, &[0], &Raster { dpi: 150.0, grayscale: false }, Content::Document, 16 << 20).unwrap();
-        let one_bytes = write_full(&one_doc, &SaveOptions::default()).unwrap().len();
-        let cap = one_bytes * 4;
+        let one_stream_bytes: usize = one_doc
+            .scan_objects()
+            .filter_map(|(_, o)| match &*o {
+                Object::Stream(st) if st.dict.name(b"Subtype") == Some(b"Image") => Some(st.raw.len()),
+                _ => None,
+            })
+            .sum();
+        assert!(one_stream_bytes > 0);
+        let cap = one_stream_bytes * 4 + 1;
         let err = rasterize_doc_with_limit(doc, &pages, &Raster { dpi: 150.0, grayscale: false }, Content::Document, cap).unwrap_err();
-        match err {
-            EditError::PrintMemoryLimit { approx_pages, .. } => {
-                assert!((1..=8).contains(&approx_pages), "expected realistic approx_pages around 4, got {approx_pages}");
-            }
-            other => panic!("expected PrintMemoryLimit, got {other:?}"),
-        }
+        assert!(
+            matches!(err, EditError::PrintMemoryLimit { page: 5, approx_pages: 4, .. }),
+            "expected PrintMemoryLimit at page 5 with approx_pages=4, got {err:?}"
+        );
     }
 }
