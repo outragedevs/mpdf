@@ -400,14 +400,19 @@ fn source_pages(doc: &Document) -> Vec<pdfcraft_model::Page> {
 /// Build the print-ready PDF for `settings`. Encryption is not carried over (the file goes to a
 /// printer or is the user's own copy); callers must check the print permission first.
 pub fn impose(src: &Document, settings: &Settings) -> Result<Vec<u8>, PrintError> {
-    let pages = source_pages(src);
-    let sizes: Vec<(f64, f64)> = pages.iter().map(|p| p.display_size(src)).collect();
+    impose_owned(src.clone(), settings)
+}
+
+/// Like [`impose`], taking ownership of `doc` so callers that already hold a scratch document
+/// (such as Print as Image) do not clone every multi-megabyte stream before imposing sheets.
+pub fn impose_owned(mut doc: Document, settings: &Settings) -> Result<Vec<u8>, PrintError> {
+    let pages = source_pages(&doc);
+    let sizes: Vec<(f64, f64)> = pages.iter().map(|p| p.display_size(&doc)).collect();
     let sheets = layout(&sizes, settings)?;
-    let mut doc = src.clone();
     // One form per source page used (a page may appear on several sheets: posters).
     let mut forms: std::collections::HashMap<usize, ObjRef> = std::collections::HashMap::new();
     let mut promoted = std::collections::HashMap::new();
-    let views: Vec<[f64; 6]> = pages.iter().map(|p| p.view_matrix(src)).collect();
+    let views: Vec<[f64; 6]> = pages.iter().map(|p| p.view_matrix(&doc)).collect();
     let pages_root = doc.add(Object::Null);
     let mut kids = Vec::new();
     for sheet in &sheets {
@@ -480,7 +485,7 @@ pub fn impose(src: &Document, settings: &Settings) -> Result<Vec<u8>, PrintError
     cat.set(b"Pages".to_vec(), Object::Ref(pages_root));
     // Keep the layers' configuration, or a layer that is off in the document would print: the
     // pages' marked content still refers to its groups, and without this nothing says they are off.
-    let layers = src.trailer().get(b"Root").and_then(|r| src.resolve(r).as_dict().and_then(|root| root.get(b"OCProperties").cloned()));
+    let layers = doc.trailer().get(b"Root").and_then(|r| doc.resolve(r).as_dict().and_then(|root| root.get(b"OCProperties").cloned()));
     if let Some(layers) = layers {
         cat.set(b"OCProperties".to_vec(), layers);
     }
@@ -490,7 +495,9 @@ pub fn impose(src: &Document, settings: &Settings) -> Result<Vec<u8>, PrintError
     if doc.trailer().contains(b"Encrypt") {
         doc.remove_encryption();
     }
-    Ok(write_full(&doc, &SaveOptions::default())?)
+    let out = write_full(&doc, &SaveOptions::default())?;
+    drop(doc);
+    Ok(out)
 }
 
 /// Which source pages land on each sheet (for previews and the sheet count).

@@ -407,7 +407,7 @@ fn encode_bilevel_flate(gray: &[u8], width: usize, height: usize) -> Result<Vec<
 /// 2. The median per-strip compressed size scaled to the full raster (robust against multiple
 ///    narrow textured bands landing on sampled strips of an otherwise white digital page, while
 ///    scans with widespread noise stay well above JPEG size).
-fn estimate_flate_bytes(raw: &[u8], row_bytes: usize, height: usize) -> Option<usize> {
+pub(crate) fn estimate_flate_bytes(raw: &[u8], row_bytes: usize, height: usize) -> Option<usize> {
     if raw.len() > MAX_FLATE_TRY_BYTES || row_bytes == 0 {
         return None;
     }
@@ -468,7 +468,7 @@ fn estimate_flate_bytes(raw: &[u8], row_bytes: usize, height: usize) -> Option<u
 
 /// Whether `est` is small enough (within 10% margin of `jpeg_len`) to justify running full-page
 /// PNG-Up Flate compression.
-fn flate_may_beat_jpeg(est: Option<usize>, jpeg_len: usize) -> bool {
+pub(crate) fn flate_may_beat_jpeg(est: Option<usize>, jpeg_len: usize) -> bool {
     est.is_some_and(|e| e.saturating_mul(10) <= jpeg_len.saturating_mul(11))
 }
 

@@ -196,7 +196,7 @@ impl Session {
                 raster: None,
                 ..settings.clone()
             };
-            return pdfcraft_print::impose(&pictures, &remapped).map_err(|e| EditError::Print(e.to_string()));
+            return pdfcraft_print::impose_owned(pictures, &remapped).map_err(|e| EditError::Print(e.to_string()));
         }
         let mut cos = match doc.editor.as_ref() {
             Some(e) => e.cos.clone(),
@@ -226,7 +226,7 @@ impl Session {
         if doc.signatures.iter().any(|s| s.verdict_shown) {
             let _ = pdfcraft_sign::show_status_layers(&mut cos, &mut doc.signatures.to_vec(), &doc.captions);
         }
-        pdfcraft_print::impose(&cos, settings).map_err(|e| EditError::Print(e.to_string()))
+        pdfcraft_print::impose_owned(cos, settings).map_err(|e| EditError::Print(e.to_string()))
     }
 
     /// For each page, whether its text mostly runs bottom-to-top ([`pdfcraft_print::text_reads_up`]);

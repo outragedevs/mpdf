@@ -37,8 +37,10 @@ pub enum EditError {
     Redact(#[from] pdfcraft_redact::RedactError),
     #[error("{0}")]
     Print(String),
-    #[error("print as image exceeded the {limit_mib} MiB memory limit on page {page} (try a lower DPI or smaller page range)")]
-    PrintMemoryLimit { limit_mib: usize, page: usize },
+    #[error(
+        "print as image exceeded the {limit_mib} MiB memory limit on page {page} (about {approx_pages} pages fit; try a lower DPI or smaller page range)"
+    )]
+    PrintMemoryLimit { limit_mib: usize, page: usize, approx_pages: usize },
     #[error("enhancing scans exceeded the {limit_mib} MiB memory limit on page {page} (try a smaller page range)")]
     ScanCleanMemoryLimit { limit_mib: usize, page: usize },
     #[error("{0}")]
