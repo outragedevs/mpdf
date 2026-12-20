@@ -219,20 +219,67 @@ impl RecoveryStore {
         Ok(())
     }
 
+    /// Marker file written inside a Windows portable `mPDFData\Recovery` folder once
+    /// `restrict_dir_to_owner` has succeeded for the current host, user, and canonical path, so
+    /// subsequent portable launches skip spawning `whoami.exe` / `powershell.exe` altogether.
+    ///
+    /// Because the workspace forbids `unsafe` Win32 FFI, verifying an ACL requires spawning system
+    /// tools, which would otherwise re-run on every portable window start. Recording the verified
+    /// host/user/path here strictly improves on creation-only tightening (it also catches a copied
+    /// `mPDFData\Recovery` folder) without spawning helper processes on repeat launches; if another
+    /// local user already has write access to the portable folder beside `mpdf.exe`, they already
+    /// control the executable itself.
+    #[cfg(windows)]
+    const PORTABLE_ACL_MARKER: &'static str = ".acl-ok";
+
+    #[cfg(windows)]
+    fn portable_acl_marker_value(&self) -> String {
+        let host = std::env::var("COMPUTERNAME").unwrap_or_default();
+        let domain = std::env::var("USERDOMAIN").unwrap_or_default();
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        let dir = std::fs::canonicalize(&self.dir).unwrap_or_else(|_| self.dir.clone());
+        format!("v1|{host}|{domain}|{user}|{}\n", dir.display())
+    }
+
+    #[cfg(windows)]
+    fn has_valid_portable_acl_marker(&self) -> bool {
+        use std::io::Read as _;
+        let path = self.dir.join(Self::PORTABLE_ACL_MARKER);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { return false };
+        if !meta.is_file() || meta.len() > 4096 {
+            return false;
+        }
+        let mut buf = String::new();
+        if File::open(&path).and_then(|f| f.take(4097).read_to_string(&mut buf)).is_err() {
+            return false;
+        }
+        buf == self.portable_acl_marker_value()
+    }
+
     /// On Windows in portable mode (`mPDFData\Recovery`), tighten both new and pre-existing
-    /// folders to owner + SYSTEM once per store. `OnceLock` serializes concurrent callers so
-    /// a background startup pass and the first autosave/handoff write never race.
+    /// folders to owner + SYSTEM once per store (skipping child processes completely when
+    /// `.acl-ok` already records a successful pass for this host/user/folder). `OnceLock`
+    /// serializes concurrent callers so a background startup pass and the first write never race.
     #[cfg(windows)]
     fn ensure_portable_acl(&self) {
         let portable_recovery = crate::portable::data_dir().is_some_and(|p| self.dir.starts_with(p));
         if portable_recovery {
             self.acl_checked.get_or_init(|| {
+                if self.has_valid_portable_acl_marker() {
+                    return;
+                }
                 let restricted = cached_user_sid()
                     .ok_or_else(|| std::io::Error::other("current user SID is unavailable"))
                     .and_then(|me| pdfcraft_platform::owner_only::restrict_dir_to_owner(&self.dir, me));
-                if let Err(e) = restricted {
-                    static WARNED: std::sync::Once = std::sync::Once::new();
-                    WARNED.call_once(|| log::warn!("recovery folder {} can't be made owner-only: {e}", self.dir.display()));
+                match restricted {
+                    Ok(()) => {
+                        let marker = self.dir.join(Self::PORTABLE_ACL_MARKER);
+                        let _ = crate::editing::write_atomically(&marker.to_string_lossy(), self.portable_acl_marker_value().as_bytes());
+                    }
+                    Err(e) => {
+                        static WARNED: std::sync::Once = std::sync::Once::new();
+                        WARNED.call_once(|| log::warn!("recovery folder {} can't be made owner-only: {e}", self.dir.display()));
+                    }
                 }
             });
         }
@@ -259,7 +306,10 @@ impl RecoveryStore {
                 return None;
             }
             #[cfg(windows)]
-            if crate::portable::data_dir().is_some_and(|p| self.dir.starts_with(p)) && self.acl_checked.get().is_none() {
+            if crate::portable::data_dir().is_some_and(|p| self.dir.starts_with(p))
+                && self.acl_checked.get().is_none()
+                && !self.has_valid_portable_acl_marker()
+            {
                 let store = self.clone();
                 let _ = std::thread::Builder::new().name("recovery-acl".into()).spawn(move || {
                     store.ensure_portable_acl();
@@ -407,6 +457,37 @@ impl RecoveryStore {
     /// The name of this instance's lock file, for the snapshots it writes.
     pub fn instance(&self) -> Option<String> {
         self.own_lock().map(|l| l.name.clone())
+    }
+
+    /// Whether the named peer instance lock file is positively known to have exited (either
+    /// cleanly unlinked or unlocked on disk). Returns `false` when `instance` is `None`, invalid,
+    /// belongs to this store itself, is still locked, or cannot be checked reliably.
+    pub fn is_instance_definitely_exited(&self, instance: Option<&str>) -> bool {
+        let Some(name) = instance else { return false };
+        if self.own_lock().is_some_and(|l| l.name == name) {
+            return false;
+        }
+        let plain = name.starts_with("instance-")
+            && name.ends_with(".lock")
+            && !name.contains("..")
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
+        if !plain {
+            return false;
+        }
+        let path = self.dir.join(name);
+        match File::options().read(true).write(true).open(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+            Ok(file) => match file.try_lock() {
+                Ok(()) => {
+                    let _ = file.unlock();
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    true
+                }
+                Err(_) => false,
+            },
+        }
     }
 
     /// Whether `meta` was written by another instance that is still running. A lock file that
@@ -1112,6 +1193,17 @@ impl RecoveryStore {
         [HANDOFF_META_END, HANDOFF_BIN_END].iter().any(|end| std::fs::symlink_metadata(self.dir.join(format!("{name}{end}"))).is_ok())
     }
 
+    /// Whether a staged handoff bundle is positively absent (`NotFound` for its `.meta` or `.bin`
+    /// file), rather than inaccessible due to a permission or storage error.
+    pub fn is_handoff_definitely_missing(&self, name: &str) -> bool {
+        if !Self::is_handoff_name(name) {
+            return false;
+        }
+        [HANDOFF_META_END, HANDOFF_BIN_END]
+            .iter()
+            .any(|end| matches!(std::fs::symlink_metadata(self.dir.join(format!("{name}{end}"))), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+    }
+
     /// Remove an unconsumed handoff bundle (on spawn failure, child open failure, timeout or exit).
     /// Removes `.bin` BEFORE `.meta` so another window scanning `*.bin` mid-removal never sees a
     /// payload without its owner-instance metadata and mistakes it for an orphaned draft.
@@ -1664,8 +1756,7 @@ fn recovery_scan_retry_delay(step: u8) -> std::time::Duration {
         0 => 1,
         1 => 2,
         2 => 5,
-        3 => 15,
-        _ => 30,
+        _ => 10,
     };
     std::time::Duration::from_secs(secs)
 }
@@ -3374,12 +3465,11 @@ mod async_autosave_tests {
     }
 
     #[test]
-    fn recovery_scan_retry_delay_backs_off_to_30_seconds() {
+    fn recovery_scan_retry_delay_backs_off_to_10_seconds() {
         assert_eq!(recovery_scan_retry_delay(0), std::time::Duration::from_secs(1));
         assert_eq!(recovery_scan_retry_delay(1), std::time::Duration::from_secs(2));
         assert_eq!(recovery_scan_retry_delay(2), std::time::Duration::from_secs(5));
-        assert_eq!(recovery_scan_retry_delay(3), std::time::Duration::from_secs(15));
-        assert_eq!(recovery_scan_retry_delay(4), std::time::Duration::from_secs(30));
-        assert_eq!(recovery_scan_retry_delay(u8::MAX), std::time::Duration::from_secs(30));
+        assert_eq!(recovery_scan_retry_delay(3), std::time::Duration::from_secs(10));
+        assert_eq!(recovery_scan_retry_delay(u8::MAX), std::time::Duration::from_secs(10));
     }
 }

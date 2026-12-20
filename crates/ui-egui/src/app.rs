@@ -10,6 +10,7 @@ mod clipboard;
 mod commands;
 mod control;
 mod files;
+pub use files::HandoffOpenError;
 pub(crate) mod frame;
 mod input;
 mod keys;

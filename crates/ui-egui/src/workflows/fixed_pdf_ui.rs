@@ -157,7 +157,13 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> (boo
     ));
     if comments_hidden {
         ui.add_space(6.0);
-        ui.label(egui::RichText::new(tl!("Comments are currently hidden and will not be included in the copy.")).small().color(t.text_muted));
+        ui.label(
+            egui::RichText::new(tl!(
+                "Comments are currently hidden and will not be included in the copy. Your own Fill & Sign entries remain included."
+            ))
+            .small()
+            .color(t.text_muted),
+        );
     }
     ui.add_space(10.0);
 

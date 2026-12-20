@@ -52,4 +52,19 @@ pub struct Session {
     /// What the XFA scripts' time limits are multiplied by (`None`: 1); see
     /// [`Session::with_xfa_time_scale`].
     pub(crate) xfa_time_scale: Option<u32>,
+    /// Optional undo/redo extra-memory budget override for tests (`None` uses
+    /// `MAX_UNDO_EXTRA_BYTES`).
+    pub(crate) undo_budget: Option<usize>,
+}
+
+impl Session {
+    #[doc(hidden)]
+    pub fn with_undo_budget(mut self, bytes: usize) -> Self {
+        self.undo_budget = Some(bytes);
+        self
+    }
+
+    pub(crate) fn undo_budget_bytes(&self) -> usize {
+        self.undo_budget.unwrap_or(MAX_UNDO_EXTRA_BYTES)
+    }
 }

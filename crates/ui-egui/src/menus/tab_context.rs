@@ -124,6 +124,9 @@ pub(crate) enum Action {
 /// Translate known internal new-window / handoff error messages for UI notices while keeping
 /// raw English error strings on the programmatic `Result` APIs (control channel and tests).
 fn localize_new_window_error(err: &str) -> String {
+    if err.contains("handoff document is too large") {
+        return tl!("This document has unsaved changes over 256 MiB. Save it first before opening it in a new window.").to_owned();
+    }
     if let Some(rest) = err.strip_prefix("couldn't prepare document handoff: ") {
         return crate::i18n::fmt(tl!("couldn't prepare document handoff: {e}"), &[("e", rest)]);
     }
@@ -915,7 +918,12 @@ impl crate::PdfCraftApp {
         // (`drop_unlinked: true`) so deleted comments or cleared redaction marks cannot leak into
         // the handed-off baseline while keeping signed PDFs incremental.
         let max_bytes = usize::try_from(crate::recovery::MAX_HANDOFF_BYTES).unwrap_or(usize::MAX);
-        let bytes = self.session.handoff_bytes(id, max_bytes).map_err(|e| format!("couldn't prepare document handoff: {e}"))?;
+        let bytes = self.session.handoff_bytes(id, max_bytes).map_err(|e| match e {
+            pdfcraft_engine::EditError::Write(ref msg) if msg == "handoff document is too large" => {
+                "This document has unsaved changes over 256 MiB. Save it first before opening it in a new window.".to_owned()
+            }
+            other => format!("couldn't prepare document handoff: {other}"),
+        })?;
         let payload_bytes = bytes.len();
         let close_source_tab = self.views.len() > 1;
         let position_physical = position.is_some() && !cfg!(target_os = "macos");
@@ -1014,6 +1022,10 @@ impl crate::PdfCraftApp {
             }
             Err(e) if e == "Finish or discard the current text edit before opening in a new window." => {
                 self.notify_tr("Finish or discard the current text edit before opening in a new window.");
+                false
+            }
+            Err(e) if e == "This document has unsaved changes over 256 MiB. Save it first before opening it in a new window." => {
+                self.notify_tr("This document has unsaved changes over 256 MiB. Save it first before opening it in a new window.");
                 false
             }
             Err(e) if e == "New windows are not available here" => {
@@ -1663,7 +1675,7 @@ mod tests {
         let mut child = crate::PdfCraftApp::new();
         child.enable_recovery(store.clone());
         child.session.set_javascript(true);
-        child.set_open_ack(store.clone(), ack);
+        child.set_open_ack(store.clone(), ack.clone());
         child.open_handoff_with_launch_options(&handoff, None, Vec::new()).unwrap();
         let child_id = child.views[0].id;
         let child_doc = child.session.get(child_id).unwrap();
@@ -2733,20 +2745,55 @@ mod ui_tests {
         app.resolve_close(&ctx, Some(false));
         assert!(app.allow_quit, "Quit finishes after resolving the dirty tab");
         eframe::App::on_exit(&mut app, None);
+        drop(app);
+        store.release();
 
         // The launched handoff bundle and pending ack must survive so the child opens the edits!
         assert!(store.has_handoff(&handoff), "Quit + Don't save must preserve launched handoff bundle");
         assert_eq!(store.poll_open_ack(&ack), crate::OpenAckState::Pending, "open ack must remain pending for the child");
 
+        let child_store = crate::RecoveryStore::new(dir.join("recovery"));
         let mut child = PdfCraftApp::new();
-        child.enable_recovery(crate::RecoveryStore::new(dir.join("recovery")));
-        child.set_open_ack(store.clone(), ack);
+        child.enable_recovery(child_store.clone());
+        child.set_open_ack(child_store.clone(), ack.clone());
         child.open_handoff_with_launch_options(&handoff, None, Vec::new()).expect("child opens moved draft");
         assert_eq!(child.views.len(), 1);
         let child_id = child.views[0].id;
         assert!(child.session.get(child_id).unwrap().dirty, "child keeps the moved unsaved edits");
         assert_eq!(child.session.get(child_id).unwrap().info.pages[0].rotation, 90);
-        assert!(!store.has_handoff(&handoff), "child cleans up handoff bundle after opening");
+        assert!(!child_store.has_handoff(&handoff), "child cleans up handoff bundle after opening");
+        assert_eq!(
+            child_store.poll_open_ack(&ack),
+            crate::OpenAckState::Failed,
+            "child removes leftover open-ack file when the parent already exited"
+        );
+
+        // Cancelled / missing handoff returns CancelledOrMissing and leaves no stale ack file
+        // so a dedicated child window exits cleanly instead of opening an empty Home tab (P3).
+        let cancel_store = crate::RecoveryStore::new(dir.join("recovery-cancel"));
+        cancel_store.claim();
+        let cancel_ack = cancel_store.create_open_ack().unwrap();
+        cancel_store.cancel_open_ack(&cancel_ack);
+        let mut cancelled_child = PdfCraftApp::new();
+        cancelled_child.enable_recovery(cancel_store.clone());
+        cancelled_child.set_open_ack(cancel_store.clone(), cancel_ack.clone());
+        assert_eq!(
+            cancelled_child.open_handoff_with_launch_options("handoff-1-2-3", None, Vec::new()),
+            Err(crate::HandoffOpenError::CancelledOrMissing)
+        );
+        assert!(cancelled_child.views.is_empty());
+        assert_eq!(cancel_store.poll_open_ack(&cancel_ack), crate::OpenAckState::Failed, "cancelled ack cleaned up");
+
+        // Localize > 256 MiB dirty handoff refusal cleanly (English always, German when catalog is embedded; P4).
+        let en_msg = super::localize_new_window_error("couldn't prepare document handoff: handoff document is too large");
+        assert!(en_msg.contains("256 MiB") && en_msg.contains("Save it first"), "got {en_msg:?}");
+        if let Some(de) = crate::i18n::Lang::from_code("de") {
+            let prev_lang = crate::i18n::current();
+            crate::i18n::set_current(de);
+            let de_msg = super::localize_new_window_error("couldn't prepare document handoff: handoff document is too large");
+            crate::i18n::set_current(prev_lang);
+            assert!(de_msg.contains("256 MiB") && de_msg.contains("Speichere"), "got {de_msg:?}");
+        }
 
         // Close All + Don't save while move is pending, followed by child failure: parent stays
         // open, orphans the bundle, and offers Recovery immediately without needing a restart.

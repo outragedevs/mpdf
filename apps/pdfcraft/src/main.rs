@@ -323,6 +323,28 @@ fn main() -> eframe::Result {
         two_paged,
         ..
     } = startup;
+    // If this process was launched solely for a one-shot `--handoff` move whose bundle was
+    // already cancelled or removed by the source window (e.g. user chose Save or closed the tab
+    // before this process finished starting), exit cleanly without creating an empty window.
+    if let Some(ref handoff_name) = handoff
+        && restart_files.is_none()
+        && files.is_empty()
+        && let Some(dir) = pdfcraft_ui_egui::RecoveryStore::default_dir()
+    {
+        let store = pdfcraft_ui_egui::RecoveryStore::new(dir);
+        let cancelled = open_ack.as_deref().is_some_and(|ack| store.is_open_ack_cancelled(ack));
+        if cancelled || store.is_handoff_definitely_missing(handoff_name) {
+            if cancelled {
+                store.remove_handoff(handoff_name);
+                if let Some(ack) = open_ack.as_deref() {
+                    store.remove_open_ack(ack);
+                }
+            } else if let Some(ack) = open_ack.as_deref() {
+                store.write_open_ack(ack, false);
+            }
+            return Ok(());
+        }
+    }
     let integrated = cfg!(target_os = "macos");
     // Windows, Linux and the BSDs: a launch that only names files (an Outlook attachment, an
     // Explorer double-click, a file manager or `xdg-open`) hands them to the PdfCraft already

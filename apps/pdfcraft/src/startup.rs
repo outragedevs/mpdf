@@ -490,12 +490,21 @@ pub(super) fn open_handoff_with_options(
     }
     apply_options(app, &pre_open, false);
     let display_override = two_paged.then_some((pdfcraft_ui_egui::canvas::PageLayout::TwoUp, false));
-    let mut opened = false;
+    let mut outcome = Ok(());
     app.with_inline_context(ctx, |app| {
-        opened = app.open_handoff_with_launch_options(handoff, display_override, post_open).is_ok();
+        outcome = app.open_handoff_with_launch_options(handoff, display_override, post_open);
     });
-    if !opened && defer_layout {
-        apply_options(app, options, true);
+    match outcome {
+        Ok(()) => {}
+        Err(pdfcraft_ui_egui::HandoffOpenError::CancelledOrMissing) if app.views.is_empty() && !app.has_blocking_prompt() => {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            ctx.request_repaint();
+        }
+        Err(_) => {
+            if defer_layout {
+                apply_options(app, options, true);
+            }
+        }
     }
 }
 

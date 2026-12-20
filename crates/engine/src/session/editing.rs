@@ -502,6 +502,7 @@ impl Session {
 
     /// Undo the last edit of document `id`, keeping it for [`Session::redo`]. Returns its label.
     pub fn undo(&mut self, id: DocId) -> Result<Label, EditError> {
+        let budget = self.undo_budget_bytes();
         let doc = self.doc_mut(id)?;
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToUndo)?;
         let current_streams = editor.current_streams();
@@ -539,7 +540,7 @@ impl Session {
             sync_script_history(doc, previous, &editor.cos);
         }
         if let Some(ed) = doc.editor.as_mut()
-            && ed.trim_history_to_budget(MAX_UNDO_EXTRA_BYTES)
+            && ed.trim_history_to_budget(budget)
         {
             doc.edit_notices.push(EditNotice::HistoryTrimmed);
         }
@@ -551,6 +552,7 @@ impl Session {
 
     /// Redo the last edit of document `id` that [`Session::undo`] took back. Returns its label.
     pub fn redo(&mut self, id: DocId) -> Result<Label, EditError> {
+        let budget = self.undo_budget_bytes();
         let doc = self.doc_mut(id)?;
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToRedo)?;
         let current_streams = editor.current_streams();
@@ -588,7 +590,7 @@ impl Session {
             sync_script_history(doc, previous, &editor.cos);
         }
         if let Some(ed) = doc.editor.as_mut()
-            && ed.trim_history_to_budget(MAX_UNDO_EXTRA_BYTES)
+            && ed.trim_history_to_budget(budget)
         {
             doc.edit_notices.push(EditNotice::HistoryTrimmed);
         }
