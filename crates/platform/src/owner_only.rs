@@ -174,12 +174,64 @@ pub fn sid_lookups_on_this_thread() -> usize {
     SID_LOOKUPS.with(std::cell::Cell::get)
 }
 
+/// Maximum time any Windows ACL helper (`whoami.exe`, `powershell.exe`, `icacls.exe`) may run
+/// before it is terminated so a hung shell or EDR hook can never stall recovery or the UI thread.
+#[cfg(windows)]
+const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Run `command` with piped stdout/stderr and a hard wall-clock `timeout`. On timeout the child
+/// is killed and reaped and [`std::io::ErrorKind::TimedOut`] is returned immediately without
+/// blocking on grandchildren that may have inherited the pipe handles.
+#[cfg(windows)]
+fn run_with_timeout(command: &mut std::process::Command, timeout: std::time::Duration) -> std::io::Result<std::process::Output> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    const MAX_PIPE_BYTES: u64 = 4 << 20;
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = out_pipe {
+            let _ = pipe.take(MAX_PIPE_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = err_pipe {
+            let _ = pipe.take(MAX_PIPE_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "Windows ACL helper timed out"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15).min(deadline.saturating_duration_since(now)));
+            }
+        }
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Ok(std::process::Output { status, stdout, stderr })
+}
+
 /// The current user's SID (`whoami /user`). It starts a process, so a caller that needs it for
 /// several steps reads it once and passes it to each.
 #[cfg(windows)]
 pub fn current_user_sid() -> std::io::Result<String> {
     SID_LOOKUPS.with(|n| n.set(n.get().saturating_add(1)));
-    let out = system_tool(WHOAMI).args(["/user", "/fo", "csv", "/nh"]).output()?;
+    let mut cmd = system_tool(WHOAMI);
+    cmd.args(["/user", "/fo", "csv", "/nh"]);
+    let out = run_with_timeout(&mut cmd, TOOL_TIMEOUT)?;
     if !out.status.success() {
         return Err(std::io::Error::other("whoami /user failed"));
     }
@@ -294,11 +346,9 @@ fn set_access_list(path: &std::path::Path, me: &str, kind: Kind) -> std::io::Res
         Kind::File => FILE,
         Kind::Folder => FOLDER,
     };
-    let out = system_tool(POWERSHELL)
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("PDFCRAFT_ACL_PATH", path)
-        .env("PDFCRAFT_ACL_USER", me)
-        .output()?;
+    let mut cmd = system_tool(POWERSHELL);
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]).env("PDFCRAFT_ACL_PATH", path).env("PDFCRAFT_ACL_USER", me);
+    let out = run_with_timeout(&mut cmd, TOOL_TIMEOUT)?;
     if out.status.success() {
         Ok(())
     } else {
@@ -308,7 +358,9 @@ fn set_access_list(path: &std::path::Path, me: &str, kind: Kind) -> std::io::Res
 
 #[cfg(windows)]
 fn icacls(path: &std::path::Path, args: &[String]) -> std::io::Result<()> {
-    let out = system_tool(ICACLS).arg(path).args(args).output()?;
+    let mut cmd = system_tool(ICACLS);
+    cmd.arg(path).args(args);
+    let out = run_with_timeout(&mut cmd, TOOL_TIMEOUT)?;
     if out.status.success() {
         Ok(())
     } else {
@@ -347,11 +399,9 @@ pub fn read_with_sddl(path: &std::path::Path, max: u64) -> std::io::Result<(Stri
     );
     // Bounded so the script's `[int]` and buffer stay small; a control file is far below this.
     let max = max.min(1 << 20);
-    let out = system_tool(POWERSHELL)
-        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-        .env("PDFCRAFT_ACL_PATH", path)
-        .env("PDFCRAFT_ACL_MAX", max.to_string())
-        .output()?;
+    let mut cmd = system_tool(POWERSHELL);
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT]).env("PDFCRAFT_ACL_PATH", path).env("PDFCRAFT_ACL_MAX", max.to_string());
+    let out = run_with_timeout(&mut cmd, TOOL_TIMEOUT)?;
     let read = if out.status.success() { sddl_and_bytes(&String::from_utf8_lossy(&out.stdout)) } else { None };
     read.ok_or_else(|| std::io::Error::other("PowerShell could not read the file with its owner and access list"))
 }
@@ -367,7 +417,9 @@ pub fn sddl_of(path: &std::path::Path) -> std::io::Result<String> {
         describe_raw!(),
         "[Console]::Out.Write($sddl + [char]10)"
     );
-    let out = system_tool(POWERSHELL).args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT]).env("PDFCRAFT_ACL_PATH", path).output()?;
+    let mut cmd = system_tool(POWERSHELL);
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT]).env("PDFCRAFT_ACL_PATH", path);
+    let out = run_with_timeout(&mut cmd, TOOL_TIMEOUT)?;
     let read = if out.status.success() { sddl_and_bytes(&String::from_utf8_lossy(&out.stdout)) } else { None };
     read.map(|(sddl, _)| sddl).ok_or_else(|| std::io::Error::other("PowerShell could not read the file's owner and access list"))
 }

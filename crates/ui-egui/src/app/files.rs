@@ -16,6 +16,26 @@ pub(crate) fn same_file(a: &str, b: &str) -> bool {
     a == b || matches!((std::path::absolute(a), std::path::absolute(b)), (Ok(x), Ok(y)) if x == y)
 }
 
+/// Outcome error when a child process tries to open a one-shot `--handoff` bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandoffOpenError {
+    /// The source window cancelled the move (e.g. saved or closed the tab) or the bundle was
+    /// already removed/consumed; a dedicated `--handoff` child window should exit quietly instead
+    /// of showing an empty Home tab.
+    CancelledOrMissing,
+    /// Opening the handed-off bundle failed for another reason (a UI notice was already shown).
+    Failed(String),
+}
+
+impl std::fmt::Display for HandoffOpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CancelledOrMissing => f.write_str("handoff cancelled or already removed"),
+            Self::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
 impl PdfCraftApp {
     /// Open a document the way it asks to be opened: navigation panel, layout, magnification,
     /// page and the place on it (Document Properties ▸ Initial View, `/OpenAction`). With Always
@@ -1314,23 +1334,34 @@ impl PdfCraftApp {
         name: &str,
         display_override: Option<(canvas::PageLayout, bool)>,
         launch_options: Vec<(String, String)>,
-    ) -> Result<(), String> {
+    ) -> Result<(), HandoffOpenError> {
         let open_ack = self.startup_open_ack.take();
         if let Some((store, ack)) = &open_ack
             && store.is_open_ack_cancelled(ack)
         {
             self.remove_handoff(name);
-            return Err("handoff cancelled by source window".into());
+            store.remove_open_ack(ack);
+            return Err(HandoffOpenError::CancelledOrMissing);
         }
         let (meta, bytes) = match self.read_handoff(name) {
             Ok(bundle) => bundle,
             Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    if let Some((store, ack)) = open_ack {
+                        if store.is_open_ack_cancelled(&ack) {
+                            store.remove_open_ack(&ack);
+                        } else {
+                            store.write_open_ack(&ack, false);
+                        }
+                    }
+                    return Err(HandoffOpenError::CancelledOrMissing);
+                }
                 let msg = e.to_string();
                 if let Some((store, ack)) = open_ack {
                     store.write_open_ack(&ack, false);
                 }
                 self.notify_fmt("Couldn't open the handed-off document: {e}", &[("e", &msg)]);
-                return Err(msg);
+                return Err(HandoffOpenError::Failed(msg));
             }
         };
         let bytes = std::sync::Arc::new(bytes);
@@ -1350,7 +1381,7 @@ impl PdfCraftApp {
                 }
                 let msg = "encrypted documents cannot be handed off".to_string();
                 self.notify_fmt("Couldn't open the handed-off document: {e}", &[("e", &msg)]);
-                return Err(msg);
+                return Err(HandoffOpenError::Failed(msg));
             }
             Err(e) => {
                 let msg = e.to_string();
@@ -1358,7 +1389,7 @@ impl PdfCraftApp {
                     store.write_open_ack(&ack, false);
                 }
                 self.notify_fmt("Couldn't open the handed-off document: {e}", &[("e", &msg)]);
-                return Err(msg);
+                return Err(HandoffOpenError::Failed(msg));
             }
         };
         let id = match self.finish_open(&meta.name, None, bytes.len(), prepared, true) {
@@ -1368,7 +1399,7 @@ impl PdfCraftApp {
                     store.write_open_ack(&ack, false);
                 }
                 self.notify_fmt("Couldn't open the handed-off document: {e}", &[("e", &e)]);
-                return Err(e);
+                return Err(HandoffOpenError::Failed(e));
             }
         };
         let view_idx = self.views.iter().rposition(|v| v.id == id);
@@ -1386,10 +1417,10 @@ impl PdfCraftApp {
             }
             let msg = "encrypted documents cannot be handed off".to_string();
             self.notify_fmt("Couldn't open the handed-off document: {e}", &[("e", &msg)]);
-            return Err(msg);
+            return Err(HandoffOpenError::Failed(msg));
         }
         let Some(view_idx) = view_idx else {
-            return Err("the document could not be opened".into());
+            return Err(HandoffOpenError::Failed("the document could not be opened".into()));
         };
         let suggested_path = meta.path.filter(|p| !p.is_empty());
         // Every handed-off document (dirty OR pathless) has no confirmed on-disk file yet: clean
@@ -1417,7 +1448,8 @@ impl PdfCraftApp {
         {
             self.close_tab(view_idx);
             self.remove_handoff(name);
-            return Err("handoff cancelled by source window".into());
+            store.remove_open_ack(ack);
+            return Err(HandoffOpenError::CancelledOrMissing);
         }
         // Persist a durable recovery snapshot BEFORE removing the handoff bundle or confirming
         // `--open-ack` so there is never a crash-recovery gap after the parent closes its tab.
@@ -1431,7 +1463,7 @@ impl PdfCraftApp {
             }
             let msg = "couldn't persist crash-recovery snapshot".to_string();
             self.notify_fmt("Couldn't open the handed-off document: {e}", &[("e", &msg)]);
-            return Err(msg);
+            return Err(HandoffOpenError::Failed(msg));
         }
         let opened_fingerprint = self.session.get(id).map(|d| RecoveryStore::content_fingerprint(&d.bytes));
         // Atomically commit `--open-ack` under an exclusive file lock against parent cancellation:
@@ -1439,11 +1471,18 @@ impl PdfCraftApp {
         // back both the tab and its newly written recovery snapshot cleanly.
         if let Some((store, ack)) = open_ack {
             match store.commit_open_ack_if_pending(&ack, opened_fingerprint.as_deref()) {
-                crate::persist::recovery::OpenAckCommit::Committed => {}
+                crate::persist::recovery::OpenAckCommit::Committed => {
+                    // If the parent already exited (e.g. Quit during a move), nobody will poll
+                    // and unlink this ack file; clean it up right away so nothing is left behind.
+                    if !store.is_instance_live(meta.instance.as_deref()) {
+                        store.remove_open_ack(&ack);
+                    }
+                }
                 crate::persist::recovery::OpenAckCommit::Cancelled => {
                     self.close_tab(view_idx);
                     self.remove_handoff(name);
-                    return Err("handoff cancelled by source window".into());
+                    store.remove_open_ack(&ack);
+                    return Err(HandoffOpenError::CancelledOrMissing);
                 }
                 crate::persist::recovery::OpenAckCommit::Missing => {
                     // Marker is missing (e.g. swept > 1 h after a crashed parent or removed on
@@ -1455,7 +1494,7 @@ impl PdfCraftApp {
                     self.recovery_scan_backoff_step = 0;
                     self.last_recovery_scan_poll = None;
                     self.notify(tl!("Could not finish moving this document to a new window. Please try again from the original window."));
-                    return Err("handoff confirmation marker expired".into());
+                    return Err(HandoffOpenError::Failed("handoff confirmation marker expired".into()));
                 }
             }
         }

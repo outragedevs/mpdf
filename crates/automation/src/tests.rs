@@ -954,3 +954,40 @@ fn tools_put_the_first_script_on_top_of_the_document_scripts() {
         }
     }
 }
+
+#[test]
+fn edit_undo_and_redo_report_history_trimmed_warnings() {
+    let mut a = Automation::new();
+    let id = a.session.open("trim.pdf", None, Arc::new(numbered_pages(2)), None).unwrap();
+    // Add three incompressible attachments so two consecutive undos populate two unshared
+    // redo snapshots whose combined delta exceeds a small history budget.
+    for step in 0..3u32 {
+        let mut state = 0x1357_9bdfu32.wrapping_add(step.wrapping_mul(0x9e37_79b9));
+        let mut payload = Vec::with_capacity(24 * 1024);
+        for _ in 0..(24 * 1024) {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            payload.push((state >> 24) as u8);
+        }
+        a.session
+            .apply(
+                id,
+                pdfcraft_engine::Edit::AddAttachment {
+                    name: format!("blob-{step}.bin"),
+                    bytes: payload,
+                    description: None,
+                    mime: Some("application/octet-stream".into()),
+                },
+            )
+            .unwrap();
+    }
+    let first_undo = json(&mut a, "edit_undo", json!({ "doc": id.0 }));
+    assert!(first_undo.get("warnings").is_none());
+    // Lower the undo extra-byte budget so the second undo trims the oldest redo snapshot and
+    // surfaces `EditNotice::HistoryTrimmed` via `"warnings"` in the tool response.
+    a.session = std::mem::take(&mut a.session).with_undo_budget(4 * 1024);
+    let second_undo = json(&mut a, "edit_undo", json!({ "doc": id.0 }));
+    let warnings = second_undo["warnings"].as_array().expect("edit_undo must include warnings when history is trimmed");
+    assert!(warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains("discarded to save memory"))), "unexpected undo warnings: {warnings:?}");
+    let redone = json(&mut a, "edit_redo", json!({ "doc": id.0 }));
+    assert_eq!(redone["redone"], "Attach blob-1.bin");
+}

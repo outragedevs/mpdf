@@ -36,12 +36,15 @@ Bei Updates übernimmt das MSI für Desktop-Symbol und Kontextmenüs standardmä
 
 ### Deinstallation (MSI)
 
-Eine maschinenweite Installation wird in einer erhöhten PowerShell über die MSI-Datei oder über den jeweiligen `ProductCode` (aus `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\`) still entfernt – ebenfalls mit `/norestart`:
+Eine maschinenweite Installation wird in einer erhöhten PowerShell am zuverlässigsten über den jeweiligen `ProductCode` der installierten Version (aus `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\`, bei 32-Bit-Paketen unter `HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\`) still entfernt – ebenfalls mit `/norestart`:
 
 ```powershell
-$p = Start-Process msiexec.exe -ArgumentList "/x `"$msi`" /qn /norestart" -Wait -PassThru
-# Alternativ über den ProductCode der installierten Version:
-# $p = Start-Process msiexec.exe -ArgumentList "/x {PRODUCT-CODE-GUID} /qn /norestart" -Wait -PassThru
+# ProductCode der installierten mPDF-Version abfragen:
+$entry = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*" |
+    Where-Object { $_.DisplayName -eq "mPDF" }
+$p = Start-Process msiexec.exe -ArgumentList "/x $($entry.PSChildName) /qn /norestart" -Wait -PassThru
+# Alternativ mit genau derselben MSI-Datei der installierten Version (eine neuere MSI liefert ExitCode 1605):
+# $p = Start-Process msiexec.exe -ArgumentList "/x `"$msi`" /qn /norestart" -Wait -PassThru
 Write-Host "msiexec ExitCode: $($p.ExitCode)"
 ```
 
@@ -74,7 +77,7 @@ Die Spalte *Profil* gilt für klassische Windows-Roaming-Profile (bei denen `%LO
 | Bild-Zwischenablage (Originalformat) | `%LOCALAPPDATA%\mPDF\Clipboard\` | **Lokal** |
 | Einzelinstanz-Sperre / IPC | `%LOCALAPPDATA%\mPDF\` | **Lokal** |
 
-- **Log-Begrenzung:** Je Programmstart schreibt mPDF höchstens **16 MiB** und bewahrt bis zu drei Dateien (`mpdf.log`, `mpdf.1.log`, `mpdf.2.log`; maximal 3 × 16 MiB pro Benutzer) auf, sodass weder das Benutzerprofil noch das Laufwerk volllaufen. **Tipp für den Support:** Nach einem Fehler alle drei Dateien zeitnah einsammeln, da jeder weitere Programmstart die Logs rotiert und die älteste Datei verdrängt.
+- **Log-Begrenzung:** Jeder Programmstart rotiert bis zu zwei Vorgänger (`mpdf.1.log`, `mpdf.2.log`) und begrenzt seine eigene Log-Datei auf höchstens **16 MiB** (im regulären Einzelbetrieb bis zu 3 × 16 MiB pro Benutzer). **Tipp für den Support:** Nach einem Fehler alle drei Dateien zeitnah einsammeln, da jeder weitere Programmstart die Logs rotiert und die älteste Datei verdrängt.
 - **Zertifikate:** Unterstützte Signaturzertifikate im Windows-Zertifikatsspeicher (`CurrentUser\My`) mit zugreifbarem privatem Schlüssel (CNG) stehen direkt zum Signieren bereit, ohne Dateien zu kopieren; reine Anmelde- oder Verschlüsselungszertifikate werden dabei herausgefiltert.
 
 ## 3. Diagnose-Protokoll bei Bedarf einschalten
@@ -107,6 +110,6 @@ reg delete HKCU\Environment /v PDFCRAFT_DIAGNOSTICS /f
        <Association Identifier=".pdf" ProgId="PdfCraft.Document" ApplicationName="mPDF" />
      </DefaultAssociations>
      ```
-  2. Die XML-Datei auf einer für Computerkonten lesbaren Freigabe (oder lokal auf jedem RDS-Host) ablegen und per Gruppenrichtlinie unter *Computerkonfiguration → Administrative Vorlagen → Windows-Komponenten → Datei-Explorer → Standardzuordnungs-Konfigurationsdatei festlegen* eintragen. Windows wendet die Zuordnung bei der Anmeldung auf die Benutzerprofile an.
+  2. Die XML-Datei auf einer für Computerkonten lesbaren Freigabe (oder lokal auf jedem RDS-Host) ablegen und per Gruppenrichtlinie unter *Computerkonfiguration → Administrative Vorlagen → Windows-Komponenten → Datei-Explorer → Konfigurationsdatei für Standardzuordnungen festlegen* (engl. *Set a default associations configuration file*) eintragen. Windows wendet die Zuordnung bei der Anmeldung auf die Benutzerprofile an.
 - **Mehrere Fenster:** Wenn ein Benutzer mehrere mPDF-Fenster gleichzeitig nutzt, sperrt das erste Fenster die Einstellungsdatei (`settings.lock`). Änderungen an Einstellungen, angehefteten Werkzeugen und der Liste *Zuletzt geöffnet* werden nur im primären Fenster gespeichert; wird dieses geschlossen, übernimmt das nächste Fenster automatisch.
 - **Tab mit ungespeicherten Änderungen in neues Fenster ziehen:** Beim Herausziehen eines unverschlüsselten, bearbeiteten Tabs in ein eigenes Fenster wird der Bearbeitungsverlauf (Rückgängig/Wiederholen) für diesen Tab geleert; beim ersten `Strg+S` fragt das neue Fenster vorsorglich nach dem Speicherort (*Speichern unter*), damit das Original im alten Fenster nicht unbemerkt überschrieben wird. Verschlüsselte PDFs mit ungespeicherten Änderungen müssen vor dem Herausziehen im bisherigen Fenster gespeichert werden.

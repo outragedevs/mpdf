@@ -1101,10 +1101,6 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Every page is saved as a flat image so text, numbers, cover sheets and stamps cannot be edited or moved. The open document stays unchanged.",
         "Jede Seite wird als flaches Bild gespeichert, damit Text, Zahlen, Deckblätter und Stempel nicht mehr bearbeitet oder verschoben werden können. Das geöffnete Dokument bleibt unverändert.",
     ),
-    (
-        "Comments are currently hidden and will not be included in the copy.",
-        "Kommentare sind derzeit ausgeblendet und werden nicht in die Kopie übernommen.",
-    ),
     ("Standard (300 DPI — best sharpness)", "Standard (300 DPI – höchste Schärfe)"),
     ("Compact (200 DPI — usually smaller file for portals)", "Kompakt (200 DPI – meist kleinere Datei für Portale)"),
     ("Small (150 DPI — usually smallest file, e.g. for email)", "Klein (150 DPI – meist kleinste Datei, z. B. für E-Mail)"),
@@ -1300,6 +1296,14 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("Couldn't read {path}: {e}", "{path} konnte nicht gelesen werden: {e}"),
     ("TrueType / OpenType font", "TrueType- / OpenType-Schriftart"),
     ("Price * Quantity", "Preis * Menge"),
+    (
+        "This document has unsaved changes over 256 MiB. Save it first before opening it in a new window.",
+        "Dieses Dokument hat ungespeicherte Änderungen über 256 MiB. Speichere es zuerst, bevor du es in einem neuen Fenster öffnest.",
+    ),
+    (
+        "Comments are currently hidden and will not be included in the copy. Your own Fill & Sign entries remain included.",
+        "Kommentare sind derzeit ausgeblendet und werden nicht in die Kopie übernommen. Eigene Einträge aus „Ausfüllen & Unterschreiben“ bleiben enthalten.",
+    ),
     ("document handoff worker stopped unexpectedly", "Der Hintergrundprozess für die Dokumentübergabe wurde unerwartet beendet"),
     ("New windows are not available in the web version", "Neue Fenster sind in der Webversion nicht verfügbar"),
     ("couldn't prepare document handoff: {e}", "Dokumentübergabe konnte nicht vorbereitet werden: {e}"),

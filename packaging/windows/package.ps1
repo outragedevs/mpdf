@@ -4,8 +4,8 @@
 
 .DESCRIPTION
   Produces, in $env:DIST (default: dist/release):
-    pdfcraft-<version>-windows-<arch>.msi            per-machine installer (WiX v5)
-    pdfcraft-<version>-windows-<arch>-portable.zip   mpdf.exe + mpdf-cli.exe + models\ + portable.txt
+    mpdf-<version>-windows-<arch>.msi            per-machine installer (WiX v5)
+    mpdf-<version>-windows-<arch>-portable.zip   mpdf.exe + mpdf-cli.exe + models\ + portable.txt
 
   The binaries link the C runtime statically (+crt-static), so neither the MSI nor the portable
   zip needs the Visual C++ redistributable. Signing is delegated to sign.ps1 (skipped with a
