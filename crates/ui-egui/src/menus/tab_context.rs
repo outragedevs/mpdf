@@ -2784,12 +2784,16 @@ mod ui_tests {
         assert!(cancelled_child.views.is_empty());
         assert_eq!(cancel_store.poll_open_ack(&cancel_ack), crate::OpenAckState::Failed, "cancelled ack cleaned up");
 
-        // Localize > 256 MiB dirty handoff refusal cleanly in German (P4).
-        let prev_lang = crate::i18n::current();
-        crate::i18n::set_current(crate::i18n::Lang::from_pref("de"));
-        let de_msg = super::localize_new_window_error("couldn't prepare document handoff: handoff document is too large");
-        crate::i18n::set_current(prev_lang);
-        assert!(de_msg.contains("256 MiB") && de_msg.contains("Speichere"), "got {de_msg:?}");
+        // Localize > 256 MiB dirty handoff refusal cleanly (English always, German when catalog is embedded; P4).
+        let en_msg = super::localize_new_window_error("couldn't prepare document handoff: handoff document is too large");
+        assert!(en_msg.contains("256 MiB") && en_msg.contains("Save it first"), "got {en_msg:?}");
+        if let Some(de) = crate::i18n::Lang::from_code("de") {
+            let prev_lang = crate::i18n::current();
+            crate::i18n::set_current(de);
+            let de_msg = super::localize_new_window_error("couldn't prepare document handoff: handoff document is too large");
+            crate::i18n::set_current(prev_lang);
+            assert!(de_msg.contains("256 MiB") && de_msg.contains("Speichere"), "got {de_msg:?}");
+        }
 
         // Close All + Don't save while move is pending, followed by child failure: parent stays
         // open, orphans the bundle, and offers Recovery immediately without needing a restart.

@@ -1193,6 +1193,17 @@ impl RecoveryStore {
         [HANDOFF_META_END, HANDOFF_BIN_END].iter().any(|end| std::fs::symlink_metadata(self.dir.join(format!("{name}{end}"))).is_ok())
     }
 
+    /// Whether a staged handoff bundle is positively absent (`NotFound` for its `.meta` or `.bin`
+    /// file), rather than inaccessible due to a permission or storage error.
+    pub fn is_handoff_definitely_missing(&self, name: &str) -> bool {
+        if !Self::is_handoff_name(name) {
+            return false;
+        }
+        [HANDOFF_META_END, HANDOFF_BIN_END]
+            .iter()
+            .any(|end| matches!(std::fs::symlink_metadata(self.dir.join(format!("{name}{end}"))), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+    }
+
     /// Remove an unconsumed handoff bundle (on spawn failure, child open failure, timeout or exit).
     /// Removes `.bin` BEFORE `.meta` so another window scanning `*.bin` mid-removal never sees a
     /// payload without its owner-instance metadata and mistakes it for an orphaned draft.

@@ -175,9 +175,10 @@ pub fn sid_lookups_on_this_thread() -> usize {
 }
 
 /// Maximum time any Windows ACL helper (`whoami.exe`, `powershell.exe`, `icacls.exe`) may run
-/// before it is terminated so a hung shell or EDR hook can never stall recovery or the UI thread.
+/// before it is terminated so a hung shell or EDR hook can never stall recovery or the UI thread,
+/// while still giving a cold-starting PowerShell enough headroom on busy RDS hosts.
 #[cfg(windows)]
-const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Run `command` with piped stdout/stderr and a hard wall-clock `timeout`. On timeout the child
 /// is killed and reaped and [`std::io::ErrorKind::TimedOut`] is returned immediately without

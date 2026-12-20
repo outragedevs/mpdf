@@ -333,7 +333,7 @@ fn main() -> eframe::Result {
     {
         let store = pdfcraft_ui_egui::RecoveryStore::new(dir);
         let cancelled = open_ack.as_deref().is_some_and(|ack| store.is_open_ack_cancelled(ack));
-        if cancelled || !store.has_handoff(handoff_name) {
+        if cancelled || store.is_handoff_definitely_missing(handoff_name) {
             if cancelled {
                 store.remove_handoff(handoff_name);
                 if let Some(ack) = open_ack.as_deref() {
