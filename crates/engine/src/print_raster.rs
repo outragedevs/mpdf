@@ -80,7 +80,7 @@ fn rasterize_doc_with_limit(
     // cannot compress past the RFC 1951 ~1032:1 theoretical ceiling plus zlib framing. Reject
     // mathematically impossible jobs immediately before doing any work.
     let mut min_possible_bytes: usize = 0;
-    for (idx, (&page, &scale)) in pages.iter().zip(&scales).enumerate() {
+    for (&page, &scale) in pages.iter().zip(&scales) {
         let Some(&(w_pt, h_pt)) = src.sizes.get(page) else {
             return Err(EditError::Print(format!("page {} does not exist", page + 1)));
         };
